@@ -1,0 +1,372 @@
+export interface SerialConfig {
+  port: string;
+  baudrate: number;
+  timeout_sec: number;
+  auto_reconnect: boolean;
+  min_backoff_sec: number;
+  max_backoff_sec: number;
+  send_start_command: boolean;
+}
+
+export interface DisplayConfig {
+  display_type: 'LED_WALL' | 'PROJECTOR' | 'MONITOR' | 'CUSTOM';
+  physical_width: number;
+  physical_height: number;
+  unit: 'm' | 'cm' | 'mm';
+  resolution_width: number;
+  resolution_height: number;
+  aspect_ratio: string;
+  output_monitor_id: number;
+  window_mode: 'WINDOWED' | 'BORDERLESS' | 'FULLSCREEN';
+  orientation_deg: number;
+  touch_plane_offset_mm?: number;
+}
+
+export interface SensorPlacementConfig {
+  mount_position: 'TOP' | 'BOTTOM' | 'LEFT' | 'RIGHT' | 'CENTER' | 'CUSTOM';
+  offset_x_m: number;
+  offset_y_m: number;
+  distance_from_plane_m: number;
+  rotation_deg: number;
+  sensor_x_m?: number;
+  sensor_y_m?: number;
+  sensor_z_m?: number;
+  sensor_yaw_deg?: number;
+  sensor_pitch_deg?: number;
+  sensor_roll_deg?: number;
+  orientation: 'PARALLEL' | 'PERPENDICULAR' | 'ANGLED';
+  scan_direction: 'CLOCKWISE' | 'COUNTER_CLOCKWISE';
+  flip_x: boolean;
+  flip_y: boolean;
+  interaction_plane_offset_m: number;
+  min_range_m: number;
+  max_range_m: number;
+}
+
+export interface CalibrationConfig {
+  zone_shape: 'RECTANGLE' | 'CIRCLE';
+  rect_min_x: number;
+  rect_max_x: number;
+  rect_min_y: number;
+  rect_max_y: number;
+  circle_center_x: number;
+  circle_center_y: number;
+  circle_radius: number;
+  translation_x: number;
+  translation_y: number;
+  rotation_deg: number;
+  scale_x: number;
+  scale_y: number;
+  flip_x: boolean;
+  flip_y: boolean;
+  sensor_height_m: number;
+  homography_matrix?: number[] | null;
+  calibration_mode?: string;
+  calibration_quality?: string;
+  calibration_profile_name?: string;
+}
+
+export interface FilterConfig {
+  min_distance_m: number;
+  max_distance_m: number;
+  min_intensity: number;
+  near_noise_filter: boolean;
+}
+
+export interface TrackerConfig {
+  cluster_distance_m: number;
+  min_cluster_points: number;
+  max_cluster_radius_m: number;
+  smoothing_factor: number;
+  max_missed_frames: number;
+  dwell_time_trigger_sec: number;
+  hand_cluster_merge_distance_m?: number;
+  finger_cluster_distance_m?: number;
+  min_hand_points?: number;
+  max_hand_spread_m?: number;
+  hand_touch_mode?: 'FINGERTIP' | 'CENTROID';
+  touch_anchor_mode?: 'WRIST_CENTROID' | 'LEADING_EDGE' | 'FINGERTIP_PROXY';
+  confirmation_frames?: number;
+  lost_timeout_sec?: number;
+  adaptive_clustering_enabled?: boolean;
+  filter_type?: 'DEMA' | 'EMA' | 'MEDIAN';
+  filter_window?: number;
+  adaptive_deadzone_enabled?: boolean;
+  deadzone_base_m?: number;
+  deadzone_velocity_scale?: number;
+}
+
+export interface OutputConfig {
+  osc_enabled: boolean;
+  osc_host: string;
+  osc_port: number;
+  osc_prefix: string;
+  udp_enabled: boolean;
+  udp_host: string;
+  udp_port: number;
+  mouse_enabled: boolean;
+  mouse_track_id: number | null;
+  mouse_screen_width: number;
+  mouse_screen_height: number;
+  mouse_click_on_dwell: boolean;
+}
+
+export interface AppConfig {
+  preset_name: string;
+  serial: SerialConfig;
+  display: DisplayConfig;
+  sensor: SensorPlacementConfig;
+  calibration: CalibrationConfig;
+  filtering: FilterConfig;
+  tracker: TrackerConfig;
+  outputs: OutputConfig;
+}
+
+export interface TrackData {
+  id: number;
+  x: number;
+  y: number;
+  norm_x: number;
+  norm_y: number;
+  vx: number;
+  vy: number;
+  speed: number;
+  point_count: number;
+  radius: number;
+  state: 'NEW' | 'ACTIVE' | 'LOST';
+  age_frames: number;
+  dwell_time_sec: number;
+  triggered: boolean;
+  trail: [number, number][];
+}
+
+export interface ZoneData {
+  shape: 'RECTANGLE' | 'CIRCLE';
+  rect: [number, number, number, number];
+  circle: [number, number, number];
+  rotation: number;
+  scale: [number, number];
+  flip: [boolean, boolean];
+  homography?: number[] | null;
+  calibration_quality?: string;
+  profile_name?: string;
+}
+
+export interface CalibrationPointData {
+  id: number;
+  name: string;
+  norm_x: number;
+  norm_y: number;
+  screen_x: number;
+  screen_y: number;
+  captured: boolean;
+  captured_sensor_x: number;
+  captured_sensor_y: number;
+  pixel_error: number;
+  physical_error_mm: number;
+  is_validation: boolean;
+  samples_count: number;
+}
+
+export interface CalibrationMetricsData {
+  mean_pixel_error: number;
+  max_pixel_error: number;
+  rms_pixel_error?: number;
+  mean_physical_error_mm: number;
+  max_physical_error_mm: number;
+  rms_physical_error_mm?: number;
+  validation_pixel_error: number;
+  quality: 'EXCELLENT' | 'GOOD' | 'NEEDS_REVIEW' | 'FAILED' | 'PENDING';
+  passed: boolean;
+  failure_reason: string;
+  warning?: string;
+}
+
+export interface HandObservationData {
+  position_m: [number, number, number];
+  confidence: number;
+  point_count: number;
+  spread_m: number;
+  timestamp: number;
+  stable: boolean;
+  rejection_reason: string;
+  touch_point?: [number, number, number] | null;
+  centroid?: [number, number, number] | null;
+  cluster_count: number;
+  merged_points: [number, number, number][];
+  projected_points?: [number, number][];
+  norm_x: number;
+  norm_y: number;
+}
+
+export interface CalibrationSessionState {
+  active: boolean;
+  mode: string;
+  current_index: number;
+  total_points: number;
+  completed: boolean;
+  points: CalibrationPointData[];
+  metrics: CalibrationMetricsData;
+  has_matrix: boolean;
+  homography: number[] | null;
+  progress: number;
+  live_candidate?: [number, number] | null;
+  can_capture?: boolean;
+  auto_capture_enabled?: boolean;
+  min_separation_m?: number;
+  rejection_reason?: string;
+  hand_cluster_points?: [number, number][];
+  sample_count?: number;
+  target_samples?: number;
+  dispersion_mm?: number;
+  dispersion_threshold_mm?: number;
+  dispersion_quality?: 'EXCELLENT' | 'GOOD' | 'UNSTABLE';
+  phase?: 'WAITING_FOR_HAND' | 'ACCUMULATING' | 'STABLE_LOCKED';
+  recent_samples?: [number, number][];
+  display: {
+    width_mm: number;
+    height_mm: number;
+    res_width: number;
+    res_height: number;
+  };
+}
+
+export interface ProfileSummary {
+  name: string;
+  timestamp: string;
+  quality: string;
+  mean_pixel_error: number;
+  res_width: number;
+  res_height: number;
+  width_mm: number;
+  height_mm: number;
+  file_size: number;
+}
+
+export interface PointerEventLog {
+  time: number;
+  target_id: number | null;
+  state: string;
+  screen_x: number;
+  screen_y: number;
+  event_type: string;
+  reason: string;
+}
+
+export interface PointerState {
+  pointer_enabled: boolean;
+  click_enabled: boolean;
+  safe_test_mode: boolean;
+  emergency_stop: boolean;
+  interaction_state: 'HOVERING' | 'CANDIDATE' | 'PRESSED' | 'DRAGGING' | 'RELEASED' | 'STALE' | 'BLOCKED';
+  cursor_x: number;
+  cursor_y: number;
+  dwell_progress: number;
+  is_button_down: boolean;
+  active_track_id: number | null;
+  stats: {
+    moves: number;
+    clicks: number;
+    double_clicks: number;
+    drags: number;
+  };
+  recent_logs: PointerEventLog[];
+}
+
+export interface MonitorInfo {
+  id: number;
+  name: string;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+  is_primary: boolean;
+  aspect_ratio: string;
+}
+
+export interface EventData {
+  type: 'enter' | 'exit' | 'trigger';
+  track_id: number;
+  x?: number;
+  y?: number;
+  norm_x?: number;
+  norm_y?: number;
+  dwell_time?: number;
+  time: number;
+}
+
+export interface DiagnosticsData {
+  bytes_received: number;
+  packets_received: number;
+  packets_decoded: number;
+  crc_failures: number;
+  discarded_bytes: number;
+  invalid_samples: number;
+  dropped_packets: number;
+  last_speed_hz: number;
+  last_packet_time: number;
+  osc_sent: number;
+  udp_sent: number;
+  mouse_moves: number;
+  osc_error: string;
+  udp_error: string;
+}
+
+export interface ReplayState {
+  loaded_file: string;
+  total_frames: number;
+  current_frame: number;
+  progress_percent: number;
+  is_playing: boolean;
+  is_paused: boolean;
+  loop: boolean;
+  speed: number;
+}
+
+export interface RecordingState {
+  is_recording: boolean;
+  filename: string;
+  frames: number;
+}
+
+export interface LidarState {
+  type: string;
+  time: number;
+  fps: number;
+  latency_ms: number;
+  speed_hz: number;
+  source: 'serial' | 'mock' | 'replay';
+  connected: boolean;
+  is_serial_connected?: boolean;
+  is_streaming?: boolean;
+  port: string;
+  configured_port?: string;
+  baudrate?: number;
+  reconnect_count: number;
+  display?: DisplayConfig;
+  sensor?: SensorPlacementConfig;
+  zone: ZoneData;
+  calibration_session?: CalibrationSessionState;
+  hand_observation?: HandObservationData | null;
+  pointer?: PointerState;
+  points: [number, number, number, number][]; // [x, y, intensity, inside_zone]
+  point_count: number;
+  tracks: TrackData[];
+  events: EventData[];
+  diagnostics: DiagnosticsData;
+  recording: RecordingState;
+  replay: ReplayState;
+  background?: {
+    is_calibrated: boolean;
+    is_capturing: boolean;
+    progress: number;
+  };
+}
+
+export interface PortInfo {
+  port: string;
+  description: string;
+  hwid: string;
+}

@@ -1,0 +1,309 @@
+"""
+LidarStage - Pure 4-Tier Geometric Pipeline & Coordinate Transforms
+Transforms raw polar LiDAR points into physical exhibition Stage XY coordinates (meters),
+applies intrinsic SensorMaster hardware calibration, single physical mount transform (sensor_yaw_deg),
+background subtraction, and projective DLT Homography (+ local grid warp) to normalized [0..1]
+and physical millimeter exhibition coordinates.
+"""
+
+from dataclasses import dataclass
+import math
+from typing import List, Tuple, Optional, Any
+from backend.config import CalibrationConfig, FilterConfig, SensorPlacementConfig, DisplayConfig
+from backend.protocol import RawPoint
+from backend.sensor_master import SensorMasterCalibration
+from backend.background import BackgroundModel
+
+
+@dataclass
+class StagePoint:
+    # Sensor-local coordinate space (meters, optical center origin)
+    raw_x: float
+    raw_y: float
+    # Physical exhibition stage coordinate space (meters, display center origin)
+    x: float
+    y: float
+    # Normalized interaction display coordinate space [0.0, 1.0] (top-left=0,0, bottom-right=1,1)
+    norm_x: float
+    norm_y: float
+    # Sensor attributes
+    angle_deg: float
+    distance_m: float
+    intensity: int
+    inside_zone: bool
+    # Derived & Physical coordinates
+    stage_x: float = 0.0
+    stage_y: float = 0.0
+    mm_x: float = 0.0
+    mm_y: float = 0.0
+    pixel_x: int = 0
+    pixel_y: int = 0
+    is_background: bool = False
+    z: float = 0.0  # Interaction plane offset / height
+
+    def __post_init__(self):
+        if self.stage_x == 0.0 and self.x != 0.0:
+            self.stage_x = self.x
+        if self.stage_y == 0.0 and self.y != 0.0:
+            self.stage_y = self.y
+
+
+class StagePipeline:
+    """
+    Industrial-grade 4-tier coordinate pipeline.
+    Tier 1: Raw Polar Filter (range clipping, intensity, near-noise).
+    Tier 2: Sensor Master Calibration (intrinsic scale, angle offset, CCW reversal, flip).
+    Tier 3: Mount Transform (sensor_x, sensor_y, and single rotation sensor_yaw_deg) -> Stage XY (meters).
+    Tier 4: Projective Homography (+ optional local warp) -> Normalized [0..1], Wall mm, and Screen Pixels.
+    """
+    def __init__(
+        self,
+        calibration: CalibrationConfig,
+        filtering: FilterConfig,
+        sensor: Optional[SensorPlacementConfig] = None,
+        display: Optional[DisplayConfig] = None,
+        sensor_master: Optional[SensorMasterCalibration] = None,
+        background_model: Optional[BackgroundModel] = None,
+        local_warp: Optional[Any] = None
+    ):
+        self.cal = calibration
+        self.flt = filtering
+        self.sensor = sensor or SensorPlacementConfig()
+        self.display = display or DisplayConfig()
+        self.sensor_master = sensor_master or SensorMasterCalibration.load()
+        self.background_model = background_model
+        self.local_warp = local_warp
+        self._precompute_transforms()
+
+    def update_configs(
+        self,
+        calibration: CalibrationConfig,
+        filtering: FilterConfig,
+        sensor: Optional[SensorPlacementConfig] = None,
+        display: Optional[DisplayConfig] = None,
+        sensor_master: Optional[SensorMasterCalibration] = None,
+        background_model: Optional[BackgroundModel] = None,
+        local_warp: Optional[Any] = None
+    ):
+        self.cal = calibration
+        self.flt = filtering
+        if sensor is not None:
+            self.sensor = sensor
+        if display is not None:
+            self.display = display
+        if sensor_master is not None:
+            self.sensor_master = sensor_master
+        if background_model is not None:
+            self.background_model = background_model
+        if local_warp is not None:
+            self.local_warp = local_warp
+        self._precompute_transforms()
+
+    def _precompute_transforms(self):
+        # 1. Synchronize intrinsic sensor master properties (Scan Direction & Hardware Inversion)
+        if self.sensor_master is not None and self.sensor is not None:
+            if hasattr(self.sensor, "scan_direction") and self.sensor.scan_direction:
+                self.sensor_master.scan_direction = self.sensor.scan_direction
+            effective_flip_x = bool(getattr(self.sensor, "flip_x", False) or getattr(self.cal, "flip_x", False))
+            effective_flip_y = bool(getattr(self.sensor, "flip_y", False) or getattr(self.cal, "flip_y", False))
+            self.sensor_master.flip_x = effective_flip_x
+            self.sensor_master.flip_y = effective_flip_y
+
+        # 2. Tier 4: Check if homography is present
+        self.has_homography = False
+        if self.cal.homography_matrix and len(self.cal.homography_matrix) == 9:
+            self.h00, self.h01, self.h02 = self.cal.homography_matrix[0:3]
+            self.h10, self.h11, self.h12 = self.cal.homography_matrix[3:6]
+            self.h20, self.h21, self.h22 = self.cal.homography_matrix[6:9]
+            if any(abs(v) > 1e-6 for v in self.cal.homography_matrix):
+                self.has_homography = True
+
+        # 3. Tier 3: Physical Mount Transform
+        if self.has_homography:
+            # Single rotation in pose pipeline: sensor_yaw_deg (or legacy sensor.rotation_deg)
+            yaw_deg = self.sensor.sensor_yaw_deg if self.sensor.sensor_yaw_deg != 0.0 else self.sensor.rotation_deg
+            self.scale_x = 1.0
+            self.scale_y = 1.0
+            self.sensor_mount_x = self.sensor.sensor_x_m
+            self.sensor_mount_y = self.sensor.sensor_y_m
+        else:
+            # Fallback when homography is uncalibrated: support manual rotation, scale, translation
+            yaw_deg = self.sensor.sensor_yaw_deg + self.cal.rotation_deg
+            if yaw_deg == 0.0 and self.sensor.rotation_deg != 0.0:
+                yaw_deg = self.sensor.rotation_deg
+            # Note: flip_x and flip_y are handled in Tier 2 (sensor_master.to_cartesian),
+            # so scale_x and scale_y do not multiply by -1 to prevent double inversion.
+            self.scale_x = self.cal.scale_x
+            self.scale_y = self.cal.scale_y
+            self.sensor_mount_x = self.sensor.sensor_x_m + self.cal.translation_x
+            self.sensor_mount_y = self.sensor.sensor_y_m + self.cal.translation_y
+
+        rad_yaw = math.radians(yaw_deg)
+        self.cos_yaw = math.cos(rad_yaw)
+        self.sin_yaw = math.sin(rad_yaw)
+        self.interaction_offset_m = getattr(self.sensor, "distance_from_plane_m", 0.05)
+
+        # 3. Display Surface Dimensions (in mm and pixels)
+        self.disp_w_m = max(0.01, self.display.get_width_in_meters())
+        self.disp_h_m = max(0.01, self.display.get_height_in_meters())
+        self.disp_w_mm = self.disp_w_m * 1000.0
+        self.disp_h_mm = self.disp_h_m * 1000.0
+        self.res_w = max(1, self.display.resolution_width)
+        self.res_h = max(1, self.display.resolution_height)
+
+        # 4. Fallback Zone Dimensions (when homography is not yet calibrated)
+        min_zx = min(self.cal.rect_min_x, self.cal.rect_max_x)
+        max_zx = max(self.cal.rect_min_x, self.cal.rect_max_x)
+        min_zy = min(self.cal.rect_min_y, self.cal.rect_max_y)
+        max_zy = max(self.cal.rect_min_y, self.cal.rect_max_y)
+        if self.cal.zone_shape == "RECTANGLE":
+            self.zone_w = max(0.001, max_zx - min_zx)
+            self.zone_h = max(0.001, max_zy - min_zy)
+        else:
+            r = max(0.001, self.cal.circle_radius)
+            self.zone_w = max(0.001, 2.0 * r)
+            self.zone_h = max(0.001, 2.0 * r)
+
+    def process_frame(self, raw_points: List[RawPoint], is_calibrating: bool = False) -> List[StagePoint]:
+        """
+        Processes a raw LiDAR point frame through the strict 4-tier pipeline.
+        Returns transformed StagePoints in Stage XY (meters), Normalized [0..1],
+        Wall physical mm, and Screen pixels.
+        Strictly enforces the interaction zone geometry for noise and obstacle rejection.
+        """
+        stage_points: List[StagePoint] = []
+
+        min_dist_mm = int(self.flt.min_distance_m * 1000)
+        max_dist_mm = int(self.flt.max_distance_m * 1000)
+        min_int = self.flt.min_intensity
+
+        # Check if background model is currently capturing
+        if self.background_model and self.background_model.is_capturing:
+            raw_polar = [
+                (pt.distance * 0.001, pt.angle, pt.intensity)
+                for pt in raw_points
+                if pt.distance > 0
+            ]
+            self.background_model.feed_scan(raw_polar)
+
+        min_zx = min(self.cal.rect_min_x, self.cal.rect_max_x)
+        max_zx = max(self.cal.rect_min_x, self.cal.rect_max_x)
+        min_zy = min(self.cal.rect_min_y, self.cal.rect_max_y)
+        max_zy = max(self.cal.rect_min_y, self.cal.rect_max_y)
+        circle_cx = self.cal.circle_center_x
+        circle_cy = self.cal.circle_center_y
+        circle_r_sq = max(0.001, self.cal.circle_radius) ** 2
+
+        use_homography = self.has_homography and not is_calibrating
+
+        for pt in raw_points:
+            # ----------------------------------------------------------------
+            # Tier 1: Raw Polar Filter
+            # ----------------------------------------------------------------
+            if pt.distance <= 0 or pt.distance < min_dist_mm or pt.distance > max_dist_mm:
+                continue
+            if pt.intensity < min_int:
+                continue
+
+            # ----------------------------------------------------------------
+            # Tier 2: Intrinsic Sensor Master Calibration
+            # ----------------------------------------------------------------
+            dist_m, cal_angle = self.sensor_master.apply_polar(pt.distance, pt.angle)
+            raw_x, raw_y = self.sensor_master.to_cartesian(dist_m, cal_angle)
+
+            # ----------------------------------------------------------------
+            # Tier 3: Mount Transform -> Physical Stage XY (meters)
+            # ----------------------------------------------------------------
+            if use_homography:
+                # Single rotation applied: sensor_yaw_deg
+                stage_x = raw_x * self.cos_yaw - raw_y * self.sin_yaw + self.sensor_mount_x
+                stage_y = raw_x * self.sin_yaw + raw_y * self.cos_yaw + self.sensor_mount_y
+            else:
+                # Fallback uncalibrated mode with manual scale and flip
+                sx = raw_x * self.scale_x
+                sy = raw_y * self.scale_y
+                stage_x = sx * self.cos_yaw - sy * self.sin_yaw + self.sensor_mount_x
+                stage_y = sx * self.sin_yaw + sy * self.cos_yaw + self.sensor_mount_y
+
+            # Check static background model
+            is_bg = False
+            if self.background_model and self.background_model.is_calibrated:
+                is_bg = self.background_model.is_static(dist_m, cal_angle)
+
+            # ----------------------------------------------------------------
+            # Precision Interaction Zone Geometric Evaluation
+            # ----------------------------------------------------------------
+            if self.cal.zone_shape == "RECTANGLE":
+                in_physical_zone = (min_zx <= stage_x <= max_zx and min_zy <= stage_y <= max_zy)
+            else:
+                dx = stage_x - circle_cx
+                dy = stage_y - circle_cy
+                in_physical_zone = ((dx * dx + dy * dy) <= circle_r_sq)
+
+            # ----------------------------------------------------------------
+            # Tier 4: Homography & Projection -> Normalized [0..1], mm, Pixels
+            # ----------------------------------------------------------------
+            inside = False
+            norm_x = 0.5
+            norm_y = 0.5
+
+            if use_homography:
+                # Direct projective mapping from Stage XY (meters) to Normalized [0..1]
+                w = self.h20 * stage_x + self.h21 * stage_y + self.h22
+                if abs(w) > 1e-7 and w > 0:
+                    u = (self.h00 * stage_x + self.h01 * stage_y + self.h02) / w
+                    v = (self.h10 * stage_x + self.h11 * stage_y + self.h12) / w
+
+                    # Apply optional local grid warp residual
+                    if self.local_warp is not None:
+                        u, v = self.local_warp.apply(u, v)
+
+                    in_screen = (-0.005 <= u <= 1.005 and -0.005 <= v <= 1.005)
+                    inside = in_physical_zone and in_screen
+                    norm_x = max(0.0, min(1.0, u))
+                    norm_y = max(0.0, min(1.0, v))
+                else:
+                    inside = False
+                    norm_x = 0.5
+                    norm_y = 0.5
+            else:
+                # Fallback to display bounding box / zone
+                inside = in_physical_zone
+                if self.cal.zone_shape == "RECTANGLE":
+                    u = (stage_x - min_zx) / self.zone_w
+                    v = (stage_y - min_zy) / self.zone_h
+                else:
+                    u = (stage_x - (circle_cx - self.cal.circle_radius)) / self.zone_w
+                    v = (stage_y - (circle_cy - self.cal.circle_radius)) / self.zone_h
+
+                norm_x = max(0.0, min(1.0, u))
+                norm_y = max(0.0, min(1.0, v))
+
+            # Wall physical mm & screen pixel coordinates
+            mm_x = round(norm_x * self.disp_w_mm, 2)
+            mm_y = round(norm_y * self.disp_h_mm, 2)
+            px_x = int(round(norm_x * (self.res_w - 1)))
+            px_y = int(round(norm_y * (self.res_h - 1)))
+
+            stage_points.append(StagePoint(
+                raw_x=round(raw_x, 4),
+                raw_y=round(raw_y, 4),
+                x=round(stage_x, 4),
+                y=round(stage_y, 4),
+                stage_x=round(stage_x, 4),
+                stage_y=round(stage_y, 4),
+                norm_x=round(norm_x, 4),
+                norm_y=round(norm_y, 4),
+                mm_x=mm_x,
+                mm_y=mm_y,
+                pixel_x=px_x,
+                pixel_y=px_y,
+                angle_deg=pt.angle,
+                distance_m=round(dist_m, 4),
+                intensity=pt.intensity,
+                inside_zone=inside,
+                is_background=is_bg,
+                z=round(self.interaction_offset_m, 4)
+            ))
+
+        return stage_points

@@ -1,0 +1,1153 @@
+"""
+LidarStage - Spatial Clustering & Multi-Target Tracker
+Fast O(N) spatial-grid clustering, stable track association, Kalman/exponential smoothing,
+velocity estimation, dwell time tracking, and movement trail generation.
+"""
+
+from collections import deque
+from dataclasses import dataclass, field
+import math
+import statistics
+import threading
+import time
+from typing import List, Dict, Optional, Tuple, Any
+import numpy as np
+from backend.config import TrackerConfig
+from backend.pipeline import StagePoint
+
+
+class DEMAFilter:
+    """
+    Double Exponential Moving Average (DEMA) Filter.
+    Reduces lag significantly compared to standard EMA: 2 * S1 - S2.
+    Supports 2D and 3D coordinate inputs.
+    """
+    def __init__(self, alpha: float = 0.35):
+        self.alpha = max(0.01, min(1.0, alpha))
+        self.s1: Optional[Tuple[float, ...]] = None
+        self.s2: Optional[Tuple[float, ...]] = None
+
+    def update(self, *coords: float) -> Tuple[float, ...]:
+        if len(coords) == 1 and isinstance(coords[0], (tuple, list)):
+            coords = tuple(coords[0])
+        if self.s1 is None or self.s2 is None:
+            self.s1 = tuple(float(c) for c in coords)
+            self.s2 = tuple(float(c) for c in coords)
+            return tuple(float(c) for c in coords)
+
+        s1 = tuple(self.alpha * c + (1.0 - self.alpha) * s for c, s in zip(coords, self.s1))
+        s2 = tuple(self.alpha * c + (1.0 - self.alpha) * s for c, s in zip(s1, self.s2))
+        self.s1 = s1
+        self.s2 = s2
+        dema = tuple(2.0 * a - b for a, b in zip(s1, s2))
+        return dema
+
+    def reset(self):
+        self.s1 = None
+        self.s2 = None
+
+
+class TemporalMedianFilter:
+    """
+    Temporal Rolling Median Filter.
+    Computes median across the last N frames to reject sudden outlier spikes and jitter.
+    Especially suited for fingertip/point-cloud touch tracking.
+    """
+    def __init__(self, window: int = 5):
+        self.window = max(1, window)
+        self.deques: List[deque] = []
+
+    def update(self, *coords: float) -> Tuple[float, ...]:
+        if len(coords) == 1 and isinstance(coords[0], (tuple, list)):
+            coords = tuple(coords[0])
+        n = len(coords)
+        if len(self.deques) != n:
+            self.deques = [deque(maxlen=self.window) for _ in range(n)]
+        for i, val in enumerate(coords):
+            self.deques[i].append(float(val))
+        return tuple(float(statistics.median(d)) for d in self.deques)
+
+    def reset(self):
+        for d in self.deques:
+            d.clear()
+
+
+def adaptive_deadzone(
+    new_pos: Tuple[float, float],
+    last_pos: Tuple[float, float],
+    base_dead: float = 0.003,      # ~3mm on 1m
+    velocity_scale: float = 0.5,   # Higher velocity -> smaller deadzone
+    velocity: Tuple[float, float] = (0.0, 0.0),
+) -> Tuple[float, float]:
+    """
+    Adaptive Deadzone Filter for micro-jitter suppression:
+    When stationary: deadzone expands to eliminate sensor noise micro-jitter.
+    When moving fast: deadzone shrinks dynamically to preserve responsive tracking.
+    """
+    speed = math.hypot(velocity[0], velocity[1])
+    dead = base_dead / (1.0 + speed * velocity_scale)
+    dx = new_pos[0] - last_pos[0]
+    dy = new_pos[1] - last_pos[1]
+    if math.hypot(dx, dy) < dead:
+        return last_pos
+    return new_pos
+
+
+class FrameInterpolator:
+    """
+    Interpolates between real LiDAR frames (~10-15Hz) to provide smooth 30/60 FPS output.
+    Thread-safe, handles track addition/removal, and small extrapolation (up to 1.3x dt).
+    """
+    def __init__(self, target_fps: float = 30.0):
+        self.target_fps = max(1.0, float(target_fps))
+        self.target_interval = 1.0 / self.target_fps
+        self._prev: Dict[int, Tuple[float, ...]] = {}
+        self._curr: Dict[int, Tuple[float, ...]] = {}
+        self._prev_time: float = 0.0
+        self._curr_time: float = 0.0
+        self._lock = threading.Lock()
+
+    def push_frame(self, tracks: Dict[int, Tuple[float, ...]]):
+        """Called with each real LiDAR frame."""
+        with self._lock:
+            self._prev = self._curr.copy()
+            self._prev_time = self._curr_time
+            self._curr = tracks.copy()
+            self._curr_time = time.monotonic()
+
+    def get_interpolated(self) -> Dict[int, Tuple[float, ...]]:
+        """Called in the broadcast loop with target_fps."""
+        with self._lock:
+            now = time.monotonic()
+            dt = self._curr_time - self._prev_time
+            if dt < 1e-6 or not self._prev:
+                return self._curr.copy()
+            # t=0 -> prev, t=1 -> curr, t>1 -> extrapolate slightly (max 1.3)
+            t = min(max(0.0, (now - self._curr_time) / dt + 1.0), 1.3)
+            result = {}
+            for tid, curr_vals in self._curr.items():
+                if tid in self._prev:
+                    prev_vals = self._prev[tid]
+                    result[tid] = tuple(
+                        pv + (cv - pv) * t
+                        for pv, cv in zip(prev_vals, curr_vals)
+                    )
+                else:
+                    result[tid] = curr_vals
+            return result
+
+    def reset(self):
+        with self._lock:
+            self._prev.clear()
+            self._curr.clear()
+            self._prev_time = 0.0
+            self._curr_time = 0.0
+
+
+@dataclass
+class HandObservation:
+    position_m: Tuple[float, float, float]  # (x, y, z) in stage space (meters), selected by hand_touch_mode
+    confidence: float                       # 0.0 to 1.0
+    point_count: int                        # Total points in hand cluster
+    spread_m: float                         # Spatial dispersion / radius
+    timestamp: float                        # Timestamp of observation
+    stable: bool                            # True if temporally stable
+    rejection_reason: str = ""              # Reason code: "NO_POINTS", "NO_HAND_CLUSTER", "TOO_MANY_CLUSTERS", "SPREAD_TOO_LARGE", "OUT_OF_RANGE", "LOW_CONFIDENCE", etc.
+    touch_point: Optional[Tuple[float, float, float]] = None # Fingertip (closest to interaction plane / screen)
+    centroid: Optional[Tuple[float, float, float]] = None    # Median centroid (x, y, z)
+    cluster_count: int = 0                  # Number of sub-clusters merged
+    merged_points: List[Tuple[float, float, float]] = field(default_factory=list) # 3D stage points
+    projected_points: List[Tuple[float, float]] = field(default_factory=list)      # 2D stage plane points
+    norm_x: float = 0.5                     # Normalized display coordinates [0..1]
+    norm_y: float = 0.5
+
+    def to_dict(self) -> dict:
+        return {
+            "position_m": [round(v, 4) for v in self.position_m],
+            "confidence": round(self.confidence, 2),
+            "point_count": self.point_count,
+            "spread_m": round(self.spread_m, 4),
+            "timestamp": round(self.timestamp, 3),
+            "stable": self.stable,
+            "rejection_reason": self.rejection_reason,
+            "touch_point": [round(v, 4) for v in self.touch_point] if self.touch_point else None,
+            "centroid": [round(v, 4) for v in self.centroid] if self.centroid else None,
+            "cluster_count": self.cluster_count,
+            "merged_points": [[round(p[0], 4), round(p[1], 4), round(p[2], 4)] for p in self.merged_points],
+            "projected_points": [[round(p[0], 4), round(p[1], 4)] for p in self.projected_points],
+            "norm_x": round(self.norm_x, 4),
+            "norm_y": round(self.norm_y, 4),
+        }
+
+
+
+def kuhn_munkres(cost_matrix: np.ndarray) -> List[Tuple[int, int]]:
+    """
+    Pure NumPy implementation of the Hungarian algorithm (Kuhn-Munkres)
+    for minimum-weight bipartite matching.
+    Supports rectangular cost matrices (N x M).
+    Returns list of (row, col) index pairs of the optimal assignment.
+    """
+    if cost_matrix.size == 0:
+        return []
+
+    n_rows, n_cols = cost_matrix.shape
+    dim = max(n_rows, n_cols)
+
+    # Pad to square matrix with large cost
+    max_val = float(np.max(cost_matrix)) if np.max(cost_matrix) > 0 else 1.0
+    pad_cost = max_val * 100.0 + 1000.0
+    cost = np.full((dim, dim), pad_cost, dtype=np.float64)
+    cost[:n_rows, :n_cols] = cost_matrix
+
+    # Step 1: Subtract row minima
+    cost -= cost.min(axis=1, keepdims=True)
+    # Step 2: Subtract column minima
+    cost -= cost.min(axis=0, keepdims=True)
+
+    # Label arrays for dual variables
+    u = np.zeros(dim + 1)
+    v = np.zeros(dim + 1)
+    p = np.zeros(dim + 1, dtype=int)
+    way = np.zeros(dim + 1, dtype=int)
+
+    c_pad = np.zeros((dim + 1, dim + 1), dtype=np.float64)
+    c_pad[1:, 1:] = cost
+
+    for i in range(1, dim + 1):
+        p[0] = i
+        j0 = 0
+        minv = np.full(dim + 1, np.inf)
+        used = np.zeros(dim + 1, dtype=bool)
+
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = np.inf
+            j1 = 0
+
+            for j in range(1, dim + 1):
+                if not used[j]:
+                    cur = c_pad[i0, j] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+
+            for j in range(dim + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+
+            j0 = j1
+            if p[j0] == 0:
+                break
+
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    assignment = []
+    for j in range(1, dim + 1):
+        i = p[j]
+        if i <= n_rows and j <= n_cols:
+            assignment.append((i - 1, j - 1))
+
+    assignment.sort(key=lambda x: x[0])
+    return assignment
+
+
+@dataclass
+class Cluster:
+    x: float
+    y: float
+    norm_x: float
+    norm_y: float
+    point_count: int
+    radius: float
+    mm_x: float = 0.0
+    mm_y: float = 0.0
+    wrist_centroid: Tuple[float, float] = (0.0, 0.0)
+    leading_edge: Tuple[float, float] = (0.0, 0.0)
+    fingertip_proxy: Tuple[float, float] = (0.0, 0.0)
+    points: List[Tuple[float, float]] = field(default_factory=list)
+
+
+@dataclass
+class Track:
+    id: int
+    x: float
+    y: float
+    norm_x: float
+    norm_y: float
+    mm_x: float = 0.0
+    mm_y: float = 0.0
+    vx: float = 0.0
+    vy: float = 0.0
+    speed: float = 0.0
+    confidence: float = 0.5
+    point_count: int = 0
+    radius: float = 0.3
+    state: str = "NEW"   # "NEW", "CONFIRMING", "ACTIVE", "LOST", "ENDED"
+    confirm_count: int = 1
+    age_frames: int = 0
+    missed_frames: int = 0
+    dwell_time_sec: float = 0.0
+    triggered: bool = False
+    trail: List[Tuple[float, float]] = field(default_factory=list)
+    created_time: float = field(default_factory=time.time)
+    last_seen_time: float = field(default_factory=time.time)
+    filter_stage: Any = field(default=None, repr=False)
+    filter_norm: Any = field(default=None, repr=False)
+
+    def init_filters(self, filter_type: str = "DEMA", alpha: float = 0.35, window: int = 5):
+        if filter_type == "DEMA":
+            self.filter_stage = DEMAFilter(alpha=alpha)
+            self.filter_norm = DEMAFilter(alpha=alpha)
+        elif filter_type == "MEDIAN":
+            self.filter_stage = TemporalMedianFilter(window=window)
+            self.filter_norm = TemporalMedianFilter(window=window)
+        else:
+            self.filter_stage = None
+            self.filter_norm = None
+        if self.filter_stage is not None:
+            self.filter_stage.update(self.x, self.y)
+        if self.filter_norm is not None:
+            self.filter_norm.update(self.norm_x, self.norm_y)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "x": round(self.x, 3),
+            "y": round(self.y, 3),
+            "norm_x": round(self.norm_x, 3),
+            "norm_y": round(self.norm_y, 3),
+            "mm_x": round(self.mm_x, 1),
+            "mm_y": round(self.mm_y, 1),
+            "vx": round(self.vx, 3),
+            "vy": round(self.vy, 3),
+            "speed": round(self.speed, 3),
+            "confidence": round(self.confidence, 2),
+            "point_count": self.point_count,
+            "radius": round(self.radius, 3),
+            "state": self.state,
+            "age_frames": self.age_frames,
+            "dwell_time_sec": round(self.dwell_time_sec, 2),
+            "triggered": self.triggered,
+            "trail": [[round(p[0], 3), round(p[1], 3)] for p in self.trail[-15:]],
+        }
+
+
+class StageTracker:
+    def __init__(self, config: TrackerConfig):
+        self.config = config
+        self._next_id = 1
+        self.tracks: Dict[int, Track] = {}
+        self.last_update_time = time.time()
+        self.max_trail_points = 20
+
+    def update_config(self, config: TrackerConfig):
+        self.config = config
+        for track in self.tracks.values():
+            track.init_filters(
+                filter_type=getattr(self.config, "filter_type", "DEMA"),
+                alpha=self.config.smoothing_factor,
+                window=getattr(self.config, "filter_window", 5)
+            )
+
+    def cluster_points(self, points: List[StagePoint]) -> List[Cluster]:
+        """
+        Spatial clustering with two modes:
+        1. BFS (default): Fast connected-component clustering with range-dependent adaptive spacing.
+        2. DBSCAN (config.use_dbscan=True): Sklearn DBSCAN for superior noise rejection.
+           Uses epsilon=dbscan_epsilon_m (default 80mm), min_samples=dbscan_min_samples.
+        Filters out background points and points outside interaction zone.
+        """
+        active_pts = [p for p in points if p.inside_zone and not getattr(p, "is_background", False)]
+        if not active_pts:
+            return []
+
+        use_dbscan = getattr(self.config, "use_dbscan", False)
+        if use_dbscan:
+            raw_clusters = self._cluster_dbscan(active_pts)
+        else:
+            raw_clusters = self._cluster_bfs(active_pts)
+
+        clusters: List[Cluster] = []
+        for cluster_pts in raw_clusters:
+            if len(cluster_pts) < self.config.min_cluster_points:
+                continue
+
+            xs = [pt.x for pt in cluster_pts]
+            ys = [pt.y for pt in cluster_pts]
+            nxs = [pt.norm_x for pt in cluster_pts]
+            nys = [pt.norm_y for pt in cluster_pts]
+            mmxs = [getattr(pt, "mm_x", pt.norm_x * 2000.0) for pt in cluster_pts]
+            mmys = [getattr(pt, "mm_y", pt.norm_y * 1125.0) for pt in cluster_pts]
+
+            # 1. WRIST_CENTROID (median of hand cluster)
+            wrist_x = float(np.median(xs))
+            wrist_y = float(np.median(ys))
+            wrist_nx = float(np.median(nxs))
+            wrist_ny = float(np.median(nys))
+            wrist_mmx = float(np.median(mmxs))
+            wrist_mmy = float(np.median(mmys))
+
+            # 2. LEADING_EDGE (point closest to screen perimeter)
+            edge_pt = min(cluster_pts, key=lambda pt: min(pt.norm_x, 1.0 - pt.norm_x, pt.norm_y, 1.0 - pt.norm_y))
+            leading_edge = (edge_pt.x, edge_pt.y)
+
+            # 3. FINGERTIP_PROXY
+            fingertip_proxy = (wrist_x, wrist_y)
+
+            max_r = max(math.hypot(pt.x - wrist_x, pt.y - wrist_y) for pt in cluster_pts)
+            if max_r <= self.config.max_cluster_radius_m:
+                anchor_mode = getattr(self.config, "touch_anchor_mode", "WRIST_CENTROID")
+                if anchor_mode == "LEADING_EDGE":
+                    cx, cy = leading_edge
+                    cn_x, cn_y = edge_pt.norm_x, edge_pt.norm_y
+                    cm_x, cm_y = getattr(edge_pt, "mm_x", edge_pt.norm_x * 2000.0), getattr(edge_pt, "mm_y", edge_pt.norm_y * 1125.0)
+                else:
+                    cx, cy = wrist_x, wrist_y
+                    cn_x, cn_y = wrist_nx, wrist_ny
+                    cm_x, cm_y = wrist_mmx, wrist_mmy
+
+                clusters.append(Cluster(
+                    x=cx,
+                    y=cy,
+                    norm_x=cn_x,
+                    norm_y=cn_y,
+                    mm_x=cm_x,
+                    mm_y=cm_y,
+                    point_count=len(cluster_pts),
+                    radius=max(0.04, max_r),
+                    wrist_centroid=(wrist_x, wrist_y),
+                    leading_edge=leading_edge,
+                    fingertip_proxy=fingertip_proxy,
+                    points=[(pt.x, pt.y) for pt in cluster_pts]
+                ))
+
+        return clusters
+
+    def _cluster_dbscan(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
+        """
+        DBSCAN clustering using sklearn for superior noise rejection.
+        Returns list of cluster point lists (noise points excluded).
+        """
+        try:
+            from sklearn.cluster import DBSCAN as SklearnDBSCAN
+
+            epsilon = getattr(self.config, "dbscan_epsilon_m", 0.08)
+            min_samples = getattr(self.config, "dbscan_min_samples", 3)
+
+            coords = np.array([[p.x, p.y] for p in active_pts], dtype=np.float64)
+            db = SklearnDBSCAN(eps=epsilon, min_samples=min_samples, algorithm="ball_tree", metric="euclidean")
+            labels = db.fit_predict(coords)
+
+            clusters: List[List[StagePoint]] = []
+            unique_labels = set(labels)
+            for label in unique_labels:
+                if label == -1:
+                    continue  # Noise points
+                cluster_pts = [active_pts[i] for i, lbl in enumerate(labels) if lbl == label]
+                clusters.append(cluster_pts)
+            return clusters
+        except ImportError:
+            # sklearn not available — fall back silently to BFS
+            return self._cluster_bfs(active_pts)
+
+    def _cluster_bfs(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
+        """
+        Fast BFS spatial connected-component clustering with range-dependent adaptive spacing.
+        """
+        use_adaptive = getattr(self.config, "adaptive_clustering_enabled", False)
+
+        def adaptive_spacing(dist_m: float) -> float:
+            if not use_adaptive:
+                return self.config.cluster_distance_m
+            # Angular resolution delta_theta approx 0.5 deg = 0.008726 rad
+            s = dist_m * 0.008726
+            return max(0.040, min(0.120, s * 1.75))
+
+        cell_size = 0.120 if use_adaptive else max(0.04, self.config.cluster_distance_m)
+        grid: Dict[Tuple[int, int], List[StagePoint]] = {}
+        for p in active_pts:
+            gx = int(math.floor(p.x / cell_size))
+            gy = int(math.floor(p.y / cell_size))
+            grid.setdefault((gx, gy), []).append(p)
+
+        visited = set()
+        clusters: List[List[StagePoint]] = []
+
+        for p in active_pts:
+            p_key = (p.x, p.y)
+            if p_key in visited:
+                continue
+
+            cluster_pts: List[StagePoint] = []
+            queue = [p]
+            visited.add(p_key)
+
+            while queue:
+                curr = queue.pop()
+                cluster_pts.append(curr)
+                thresh_curr = adaptive_spacing(curr.distance_m)
+                cgx = int(math.floor(curr.x / cell_size))
+                cgy = int(math.floor(curr.y / cell_size))
+
+                for nx in (cgx - 1, cgx, cgx + 1):
+                    for ny in (cgy - 1, cgy, cgy + 1):
+                        if (nx, ny) in grid:
+                            for neighbor in grid[(nx, ny)]:
+                                n_key = (neighbor.x, neighbor.y)
+                                if n_key not in visited:
+                                    eff_thresh = max(thresh_curr, adaptive_spacing(neighbor.distance_m))
+                                    dist_sq = (curr.x - neighbor.x)**2 + (curr.y - neighbor.y)**2
+                                    if dist_sq <= (eff_thresh * eff_thresh):
+                                        visited.add(n_key)
+                                        queue.append(neighbor)
+
+            clusters.append(cluster_pts)
+
+        return clusters
+
+
+    def update(self, clusters: List[Cluster]) -> Tuple[List[Track], List[dict]]:
+        """
+        Updates tracking state with new frame clusters using Kuhn-Munkres optimal assignment.
+        Dispatches multi-touch lifecycle events: touch_down, touch_move, touch_up,
+        while maintaining backward compatibility with enter, exit, trigger events.
+        """
+        now = time.time()
+        dt = max(0.001, now - self.last_update_time)
+        self.last_update_time = now
+
+        events: List[dict] = []
+        track_ids = list(self.tracks.keys())
+        n_tracks = len(track_ids)
+        n_clusters = len(clusters)
+
+        gate_dist = self.config.association_max_distance_m
+        confirmation_frames = getattr(self.config, "confirmation_frames", 2)
+        lost_timeout_sec = getattr(self.config, "lost_timeout_sec", 0.12)
+
+        matched_tracks = set()
+        matched_clusters = set()
+
+        if n_tracks > 0 and n_clusters > 0:
+            # Construct cost matrix with velocity prediction
+            cost_matrix = np.full((n_tracks, n_clusters), 1e6, dtype=np.float64)
+            for i, tid in enumerate(track_ids):
+                t = self.tracks[tid]
+                pred_x = t.x + t.vx * dt
+                pred_y = t.y + t.vy * dt
+                speed = math.hypot(t.vx, t.vy)
+
+                for j, c in enumerate(clusters):
+                    dist = math.hypot(pred_x - c.x, pred_y - c.y)
+                    if dist <= gate_dist:
+                        cost = dist
+                        # Velocity alignment consistency penalty: penalize swapping with oncoming crossing hands
+                        if speed > 0.05:
+                            impl_vx = max(-10.0, min(10.0, (c.x - t.x) / dt))
+                            impl_vy = max(-10.0, min(10.0, (c.y - t.y) / dt))
+                            impl_speed = math.hypot(impl_vx, impl_vy)
+                            if impl_speed > 0.05:
+                                cos_align = (t.vx * impl_vx + t.vy * impl_vy) / (speed * impl_speed)
+                                if cos_align < 0.2:
+                                    cost += (0.2 - cos_align) * 0.15
+                        cost_matrix[i, j] = cost
+
+            # Solve optimal global assignment
+            assignments = kuhn_munkres(cost_matrix)
+            for r_idx, c_idx in assignments:
+                if cost_matrix[r_idx, c_idx] <= gate_dist * 1.5:
+                    tid = track_ids[r_idx]
+                    matched_tracks.add(tid)
+                    matched_clusters.add(c_idx)
+
+                    track = self.tracks[tid]
+                    c = clusters[c_idx]
+
+                    # Velocity update (clamped to prevent division by microsecond dt)
+                    inst_vx = max(-10.0, min(10.0, (c.x - track.x) / dt))
+                    inst_vy = max(-10.0, min(10.0, (c.y - track.y) / dt))
+                    track.vx = (1.0 - self.config.smoothing_factor) * track.vx + self.config.smoothing_factor * inst_vx
+                    track.vy = (1.0 - self.config.smoothing_factor) * track.vy + self.config.smoothing_factor * inst_vy
+                    track.speed = math.hypot(track.vx, track.vy)
+
+                    # Micro-jitter adaptive deadzone
+                    if getattr(self.config, "adaptive_deadzone_enabled", True):
+                        base_dead = getattr(self.config, "deadzone_base_m", 0.004)
+                        v_scale = getattr(self.config, "deadzone_velocity_scale", 0.5)
+                        tgt_x, tgt_y = adaptive_deadzone(
+                            (c.x, c.y),
+                            (track.x, track.y),
+                            base_dead=base_dead,
+                            velocity_scale=v_scale,
+                            velocity=(track.vx, track.vy),
+                        )
+                        norm_dead = base_dead / 4.0
+                        tgt_nx, tgt_ny = adaptive_deadzone(
+                            (c.norm_x, c.norm_y),
+                            (track.norm_x, track.norm_y),
+                            base_dead=norm_dead,
+                            velocity_scale=v_scale,
+                            velocity=(track.vx, track.vy),
+                        )
+                    else:
+                        tgt_x, tgt_y = c.x, c.y
+                        tgt_nx, tgt_ny = c.norm_x, c.norm_y
+
+                    # Position smoothing
+                    if track.filter_stage is None or track.filter_norm is None:
+                        track.init_filters(
+                            filter_type=getattr(self.config, "filter_type", "DEMA"),
+                            alpha=self.config.smoothing_factor,
+                            window=getattr(self.config, "filter_window", 5)
+                        )
+
+                    if track.filter_stage is not None and track.filter_norm is not None:
+                        track.x, track.y = track.filter_stage.update(tgt_x, tgt_y)
+                        track.norm_x, track.norm_y = track.filter_norm.update(tgt_nx, tgt_ny)
+                    else:
+                        track.x = (1.0 - self.config.smoothing_factor) * track.x + self.config.smoothing_factor * tgt_x
+                        track.y = (1.0 - self.config.smoothing_factor) * track.y + self.config.smoothing_factor * tgt_y
+                        track.norm_x = (1.0 - self.config.smoothing_factor) * track.norm_x + self.config.smoothing_factor * tgt_nx
+                        track.norm_y = (1.0 - self.config.smoothing_factor) * track.norm_y + self.config.smoothing_factor * tgt_ny
+
+                    track.mm_x = c.mm_x
+                    track.mm_y = c.mm_y
+                    track.point_count = c.point_count
+                    track.radius = c.radius
+                    track.missed_frames = 0
+                    track.age_frames += 1
+                    track.confirm_count += 1
+                    track.dwell_time_sec += dt
+                    track.last_seen_time = now
+                    track.confidence = min(1.0, 0.4 + 0.15 * track.confirm_count)
+
+                    # Trail
+                    track.trail.append((track.x, track.y))
+                    if len(track.trail) > self.max_trail_points:
+                        track.trail.pop(0)
+
+                    # State machine: NEW/CONFIRMING -> ACTIVE
+                    if track.state in ("NEW", "CONFIRMING"):
+                        if track.confirm_count >= confirmation_frames:
+                            track.state = "ACTIVE"
+                            events.append({
+                                "type": "touch_down",
+                                "track_id": track.id,
+                                "x": track.x, "y": track.y,
+                                "norm_x": track.norm_x, "norm_y": track.norm_y,
+                                "mm_x": track.mm_x, "mm_y": track.mm_y,
+                                "confidence": track.confidence,
+                                "timestamp": now
+                            })
+                        else:
+                            track.state = "CONFIRMING"
+
+                    elif track.state == "ACTIVE":
+                        events.append({
+                            "type": "touch_move",
+                            "track_id": track.id,
+                            "x": track.x, "y": track.y,
+                            "norm_x": track.norm_x, "norm_y": track.norm_y,
+                            "mm_x": track.mm_x, "mm_y": track.mm_y,
+                            "confidence": track.confidence,
+                            "timestamp": now
+                        })
+
+                    # Dwell trigger
+                    if not track.triggered and track.dwell_time_sec >= self.config.dwell_time_trigger_sec:
+                        track.triggered = True
+                        events.append({
+                            "type": "trigger",
+                            "track_id": track.id,
+                            "x": track.x, "y": track.y,
+                            "norm_x": track.norm_x, "norm_y": track.norm_y,
+                            "dwell_time": track.dwell_time_sec
+                        })
+
+        # Process unmatched tracks (Missed / Lost / Ended)
+        for tid in track_ids:
+            if tid not in matched_tracks:
+                track = self.tracks[tid]
+                track.missed_frames += 1
+                # Apply LOST state only after 2+ missed frames to prevent single-frame flicker
+                if track.missed_frames >= 2:
+                    track.state = "LOST"
+                track.x += track.vx * dt * 0.5
+                track.y += track.vy * dt * 0.5
+
+                time_since_seen = now - track.last_seen_time
+                if track.missed_frames > self.config.max_missed_frames or time_since_seen > lost_timeout_sec:
+                    track.state = "ENDED"
+                    if track.confirm_count >= confirmation_frames:
+                        events.append({
+                            "type": "touch_up",
+                            "track_id": track.id,
+                            "x": track.x, "y": track.y,
+                            "norm_x": track.norm_x, "norm_y": track.norm_y,
+                            "mm_x": track.mm_x, "mm_y": track.mm_y,
+                            "confidence": 0.0,
+                            "timestamp": now
+                        })
+                        events.append({
+                            "type": "exit",
+                            "track_id": track.id,
+                            "x": track.x, "y": track.y,
+                            "dwell_time": track.dwell_time_sec
+                        })
+                        events.append({
+                            "type": "leave",
+                            "track_id": track.id,
+                            "x": track.x, "y": track.y,
+                            "dwell_time": track.dwell_time_sec
+                        })
+                    del self.tracks[tid]
+
+        # Process unmatched clusters (Create new tracks)
+        for c_idx in range(n_clusters):
+            if c_idx not in matched_clusters:
+                c = clusters[c_idx]
+                new_id = self._next_id
+                self._next_id += 1
+
+                init_state = "ACTIVE" if confirmation_frames <= 1 else "NEW"
+                new_track = Track(
+                    id=new_id,
+                    x=c.x,
+                    y=c.y,
+                    norm_x=c.norm_x,
+                    norm_y=c.norm_y,
+                    mm_x=c.mm_x,
+                    mm_y=c.mm_y,
+                    point_count=c.point_count,
+                    radius=c.radius,
+                    state=init_state,
+                    confirm_count=1,
+                    trail=[(c.x, c.y)]
+                )
+                new_track.init_filters(
+                    filter_type=getattr(self.config, "filter_type", "DEMA"),
+                    alpha=self.config.smoothing_factor,
+                    window=getattr(self.config, "filter_window", 5)
+                )
+                self.tracks[new_id] = new_track
+
+                events.append({
+                    "type": "enter",
+                    "track_id": new_id,
+                    "x": c.x, "y": c.y,
+                    "norm_x": c.norm_x, "norm_y": c.norm_y
+                })
+                if init_state == "ACTIVE":
+                    events.append({
+                        "type": "touch_down",
+                        "track_id": new_id,
+                        "x": c.x, "y": c.y,
+                        "norm_x": c.norm_x, "norm_y": c.norm_y,
+                        "mm_x": c.mm_x, "mm_y": c.mm_y,
+                        "confidence": 0.5,
+                        "timestamp": now
+                    })
+
+        return list(self.tracks.values()), events
+
+
+class HandTracker:
+    """
+    Precision hand aggregator and touch-point tracker.
+    Performs fine-grained feature clustering (fingers/knuckles), merges nearby
+    clusters into unified hand candidates, extracts fingertip (touch point) or centroid,
+    and temporally stabilizes the result.
+    """
+    def __init__(self, config: TrackerConfig):
+        self.config = config
+        self.history: List[Tuple[float, float, float, float]] = []  # (x, y, z, timestamp)
+        self.smoothed_position: Optional[Tuple[float, float, float]] = None
+        self.last_valid_time: float = 0.0
+        self.filter_pos: Optional[Any] = None
+        self._init_filter()
+
+    def _init_filter(self):
+        ft = getattr(self.config, "filter_type", "DEMA")
+        if ft == "MEDIAN":
+            self.filter_pos = TemporalMedianFilter(window=getattr(self.config, "filter_window", 5))
+        elif ft == "DEMA":
+            self.filter_pos = DEMAFilter(alpha=getattr(self.config, "smoothing_factor", 0.35))
+        else:
+            self.filter_pos = None
+
+    def update_config(self, config: TrackerConfig):
+        self.config = config
+        self._init_filter()
+
+    def reset(self):
+        self.history.clear()
+        self.smoothed_position = None
+        self.last_valid_time = 0.0
+        if self.filter_pos is not None:
+            self.filter_pos.reset()
+
+    def process_hand(
+        self,
+        points: List[StagePoint],
+        target_hint: Optional[Tuple[float, float]] = None,
+        interaction_box: Optional[Tuple[float, float, float, float]] = None
+    ) -> HandObservation:
+        now = time.time()
+
+        # 1. Filter points in interaction volume (excluding static background)
+        if interaction_box:
+            min_bx = min(interaction_box[0], interaction_box[1])
+            max_bx = max(interaction_box[0], interaction_box[1])
+            min_by = min(interaction_box[2], interaction_box[3])
+            max_by = max(interaction_box[2], interaction_box[3])
+            cand_pts = [
+                p for p in points
+                if min_bx <= p.x <= max_bx and min_by <= p.y <= max_by
+                and not getattr(p, "is_background", False)
+            ]
+        else:
+            cand_pts = [
+                p for p in points
+                if p.inside_zone and not getattr(p, "is_background", False)
+            ]
+
+        if not cand_pts:
+            self._prune_history(now)
+            return HandObservation(
+                position_m=(0.0, 0.0, 0.0),
+                confidence=0.0,
+                point_count=0,
+                spread_m=0.0,
+                timestamp=now,
+                stable=False,
+                rejection_reason="NO_POINTS"
+            )
+
+        # 2. Fine-grained clustering (finger / component level)
+        cell_size = max(0.02, getattr(self.config, "finger_cluster_distance_m", 0.05))
+        grid: Dict[Tuple[int, int], List[StagePoint]] = {}
+        for p in cand_pts:
+            gx = int(math.floor(p.x / cell_size))
+            gy = int(math.floor(p.y / cell_size))
+            grid.setdefault((gx, gy), []).append(p)
+
+        visited = set()
+        sub_clusters: List[List[StagePoint]] = []
+
+        for p in cand_pts:
+            p_key = (p.x, p.y)
+            if p_key in visited:
+                continue
+            curr_cl: List[StagePoint] = []
+            queue = [p]
+            visited.add(p_key)
+
+            while queue:
+                curr = queue.pop()
+                curr_cl.append(curr)
+                cgx = int(math.floor(curr.x / cell_size))
+                cgy = int(math.floor(curr.y / cell_size))
+                for nx in (cgx - 1, cgx, cgx + 1):
+                    for ny in (cgy - 1, cgy, cgy + 1):
+                        if (nx, ny) in grid:
+                            for neighbor in grid[(nx, ny)]:
+                                n_key = (neighbor.x, neighbor.y)
+                                if n_key not in visited:
+                                    dist_sq = (curr.x - neighbor.x)**2 + (curr.y - neighbor.y)**2
+                                    if dist_sq <= (cell_size * cell_size):
+                                        visited.add(n_key)
+                                        queue.append(neighbor)
+            if curr_cl:
+                sub_clusters.append(curr_cl)
+
+        if not sub_clusters:
+            self._prune_history(now)
+            return HandObservation(
+                position_m=(0.0, 0.0, 0.0),
+                confidence=0.0,
+                point_count=len(cand_pts),
+                spread_m=0.0,
+                timestamp=now,
+                stable=False,
+                rejection_reason="NO_HAND_CLUSTER"
+            )
+
+        # 3. Hand Aggregation: Merge sub-clusters using multi-criteria checks:
+        # - Point-to-point minimum distance <= hand_cluster_merge_distance_m
+        # - Sub-cluster centroid distance <= merge_dist * 1.35
+        # - Combined bounding span <= max_hand_spread_m (prevents merging separate hands)
+        merge_dist = getattr(self.config, "hand_cluster_merge_distance_m", 0.16)
+        max_spread = getattr(self.config, "max_hand_spread_m", 0.22)
+        num_sc = len(sub_clusters)
+
+        sc_centroids = [
+            (float(np.mean([p.x for p in cl])), float(np.mean([p.y for p in cl])))
+            for cl in sub_clusters
+        ]
+
+        # Build adjacency graph
+        adj = [[] for _ in range(num_sc)]
+        for i in range(num_sc):
+            for j in range(i + 1, num_sc):
+                # Check centroid distance
+                c_dist = math.hypot(sc_centroids[i][0] - sc_centroids[j][0], sc_centroids[i][1] - sc_centroids[j][1])
+                if c_dist > merge_dist * 1.35:
+                    continue
+
+                # Check combined bounding span
+                all_xs = [p.x for p in sub_clusters[i]] + [p.x for p in sub_clusters[j]]
+                all_ys = [p.y for p in sub_clusters[i]] + [p.y for p in sub_clusters[j]]
+                if (max(all_xs) - min(all_xs)) > max_spread * 1.25 or (max(all_ys) - min(all_ys)) > max_spread * 1.25:
+                    continue
+
+                # Check point-to-point min distance
+                min_d_sq = min(
+                    (p1.x - p2.x)**2 + (p1.y - p2.y)**2
+                    for p1 in sub_clusters[i]
+                    for p2 in sub_clusters[j]
+                )
+                if min_d_sq <= (merge_dist * merge_dist):
+                    adj[i].append(j)
+                    adj[j].append(i)
+
+        # Find connected components (each component is an aggregated hand candidate)
+        visited_sc = set()
+        hand_candidates: List[List[StagePoint]] = []
+        hand_sc_counts: List[int] = []
+
+        for i in range(num_sc):
+            if i not in visited_sc:
+                comp_pts: List[StagePoint] = []
+                sc_count = 0
+                q = [i]
+                visited_sc.add(i)
+                while q:
+                    curr_i = q.pop()
+                    comp_pts.extend(sub_clusters[curr_i])
+                    sc_count += 1
+                    for neighbor_i in adj[curr_i]:
+                        if neighbor_i not in visited_sc:
+                            visited_sc.add(neighbor_i)
+                            q.append(neighbor_i)
+                hand_candidates.append(comp_pts)
+                hand_sc_counts.append(sc_count)
+
+        # 4. Filter and select best hand candidate
+        min_pts = getattr(self.config, "min_hand_points", 3)
+        max_spread = getattr(self.config, "max_hand_spread_m", 0.22)
+
+        valid_hands = []
+        for h_pts, sc_cnt in zip(hand_candidates, hand_sc_counts):
+            if len(h_pts) < min_pts:
+                continue
+            xs = [p.x for p in h_pts]
+            ys = [p.y for p in h_pts]
+            zs = [p.z for p in h_pts]
+            cx = float(np.median(xs))
+            cy = float(np.median(ys))
+            cz = float(np.median(zs))
+            spread = float(np.sqrt(np.mean([(p.x - cx)**2 + (p.y - cy)**2 for p in h_pts])))
+            valid_hands.append({
+                "points": h_pts,
+                "sub_cluster_count": sc_cnt,
+                "centroid": (cx, cy, cz),
+                "spread": spread
+            })
+
+        if not valid_hands:
+            self._prune_history(now)
+            return HandObservation(
+                position_m=(0.0, 0.0, 0.0),
+                confidence=0.0,
+                point_count=len(cand_pts),
+                spread_m=0.0,
+                timestamp=now,
+                stable=False,
+                rejection_reason="NO_HAND_CLUSTER"
+            )
+
+        # If target_hint is given, pick hand closest to target
+        if target_hint is not None:
+            chosen = min(
+                valid_hands,
+                key=lambda h: math.hypot(h["centroid"][0] - target_hint[0], h["centroid"][1] - target_hint[1])
+            )
+        else:
+            if self.smoothed_position is not None:
+                chosen = min(
+                    valid_hands,
+                    key=lambda h: math.hypot(h["centroid"][0] - self.smoothed_position[0], h["centroid"][1] - self.smoothed_position[1])
+                )
+            else:
+                chosen = max(valid_hands, key=lambda h: len(h["points"]))
+
+        chosen_pts = chosen["points"]
+        centroid = chosen["centroid"]
+        spread = chosen["spread"]
+        sc_count = chosen["sub_cluster_count"]
+
+        # Check spread limit
+        if spread > max_spread:
+            self._prune_history(now)
+            return HandObservation(
+                position_m=centroid,
+                confidence=0.2,
+                point_count=len(chosen_pts),
+                spread_m=spread,
+                timestamp=now,
+                stable=False,
+                rejection_reason="SPREAD_TOO_LARGE",
+                centroid=centroid,
+                cluster_count=sc_count,
+                merged_points=[(p.x, p.y, p.z) for p in chosen_pts],
+                projected_points=[(p.x, p.y) for p in chosen_pts]
+            )
+
+        # 5. Extract Touch Point (Fingertip)
+        if target_hint is not None:
+            sorted_by_hint = sorted(
+                chosen_pts,
+                key=lambda p: (p.x - target_hint[0])**2 + (p.y - target_hint[1])**2
+            )
+            top_k = sorted_by_hint[:min(3, len(sorted_by_hint))]
+            tip_x = float(np.median([p.x for p in top_k]))
+            tip_y = float(np.median([p.y for p in top_k]))
+            tip_z = float(np.median([p.z for p in top_k]))
+            touch_pt = (tip_x, tip_y, tip_z)
+        else:
+            sorted_by_z = sorted(chosen_pts, key=lambda p: abs(p.z))
+            top_k = sorted_by_z[:min(3, len(sorted_by_z))]
+            tip_x = float(np.median([p.x for p in top_k]))
+            tip_y = float(np.median([p.y for p in top_k]))
+            tip_z = float(np.median([p.z for p in top_k]))
+            touch_pt = (tip_x, tip_y, tip_z)
+
+        touch_mode = getattr(self.config, "hand_touch_mode", "FINGERTIP")
+        selected_pos = touch_pt if touch_mode == "FINGERTIP" else centroid
+
+        norm_x = float(np.median([p.norm_x for p in chosen_pts]))
+        norm_y = float(np.median([p.norm_y for p in chosen_pts]))
+
+        # 6. Temporal Stabilization
+        self.history.append((selected_pos[0], selected_pos[1], selected_pos[2], now))
+        self._prune_history(now, window_sec=1.2)
+
+        stable = False
+        confidence = 0.5
+        rejection_reason = "ACCUMULATING"
+
+        if len(self.history) >= 4:
+            hist_xs = [h[0] for h in self.history]
+            hist_ys = [h[1] for h in self.history]
+            hist_disp = math.hypot(float(np.std(hist_xs)), float(np.std(hist_ys)))
+
+            if self.smoothed_position is not None:
+                jump = math.hypot(selected_pos[0] - self.smoothed_position[0], selected_pos[1] - self.smoothed_position[1])
+                if jump > 0.08:
+                    self.history = [(selected_pos[0], selected_pos[1], selected_pos[2], now)]
+                    self.smoothed_position = selected_pos
+                    if self.filter_pos is not None:
+                        self.filter_pos.reset()
+                        self.filter_pos.update(*selected_pos)
+                    return HandObservation(
+                        position_m=selected_pos,
+                        confidence=0.3,
+                        point_count=len(chosen_pts),
+                        spread_m=spread,
+                        timestamp=now,
+                        stable=False,
+                        rejection_reason="LOW_CONFIDENCE",
+                        touch_point=touch_pt,
+                        centroid=centroid,
+                        cluster_count=sc_count,
+                        merged_points=[(p.x, p.y, p.z) for p in chosen_pts],
+                        projected_points=[(p.x, p.y) for p in chosen_pts],
+                        norm_x=norm_x,
+                        norm_y=norm_y
+                    )
+
+            if hist_disp <= 0.020:
+                stable = len(self.history) >= 8
+                confidence = min(1.0, 0.4 + 0.08 * len(self.history))
+                rejection_reason = "STABLE_LOCKED" if stable else "ACCUMULATING"
+            else:
+                rejection_reason = "ACCUMULATING"
+                confidence = max(0.2, 0.8 - hist_disp * 10)
+
+        # Micro-jitter deadzone for fingertip/hand
+        target_pos = selected_pos
+        if self.smoothed_position is not None and getattr(self.config, "adaptive_deadzone_enabled", True):
+            base_dead = getattr(self.config, "deadzone_base_m", 0.003)
+            vel = (0.0, 0.0)
+            if len(self.history) >= 2:
+                dt_h = max(0.001, self.history[-1][3] - self.history[-2][3])
+                vel = (
+                    (self.history[-1][0] - self.history[-2][0]) / dt_h,
+                    (self.history[-1][1] - self.history[-2][1]) / dt_h,
+                )
+            dz_x, dz_y = adaptive_deadzone(
+                (selected_pos[0], selected_pos[1]),
+                (self.smoothed_position[0], self.smoothed_position[1]),
+                base_dead=base_dead,
+                velocity_scale=getattr(self.config, "deadzone_velocity_scale", 0.5),
+                velocity=vel
+            )
+            target_pos = (dz_x, dz_y, selected_pos[2])
+
+        if self.smoothed_position is None:
+            self.smoothed_position = target_pos
+            if self.filter_pos is not None:
+                self.filter_pos.update(*target_pos)
+        else:
+            if self.filter_pos is not None:
+                res = self.filter_pos.update(*target_pos)
+                self.smoothed_position = (res[0], res[1], res[2])
+            else:
+                alpha = getattr(self.config, "smoothing_factor", 0.35)
+                self.smoothed_position = (
+                    (1.0 - alpha) * self.smoothed_position[0] + alpha * target_pos[0],
+                    (1.0 - alpha) * self.smoothed_position[1] + alpha * target_pos[1],
+                    (1.0 - alpha) * self.smoothed_position[2] + alpha * target_pos[2],
+                )
+
+        self.last_valid_time = now
+
+        return HandObservation(
+            position_m=self.smoothed_position,
+            confidence=round(confidence, 2),
+            point_count=len(chosen_pts),
+            spread_m=round(spread, 4),
+            timestamp=now,
+            stable=stable,
+            rejection_reason=rejection_reason,
+            touch_point=touch_pt,
+            centroid=centroid,
+            cluster_count=sc_count,
+            merged_points=[(p.x, p.y, p.z) for p in chosen_pts],
+            projected_points=[(p.x, p.y) for p in chosen_pts],
+            norm_x=norm_x,
+            norm_y=norm_y
+        )
+
+    def _prune_history(self, now: float, window_sec: float = 1.2):
+        self.history = [h for h in self.history if now - h[3] <= window_sec]
+        if now - self.last_valid_time > window_sec:
+            self.smoothed_position = None
+
+
+# Backward-compatible alias
+HandAggregator = HandTracker
+

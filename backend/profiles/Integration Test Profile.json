@@ -1,0 +1,267 @@
+{
+  "profile_name": "Integration Test Profile",
+  "timestamp": "2026-09-22T05:25:57.090485",
+  "software_version": "2.0.0",
+  "sensor_model": "LD19 / STL-19P / D500",
+  "fingerprint": "71b2f9b837c6090f",
+  "display": {
+    "width_mm": 720.0,
+    "height_mm": 400.0,
+    "res_width": 1920,
+    "res_height": 1080
+  },
+  "sensor_placement": {
+    "mount_position": "CUSTOM",
+    "sensor_x_m": -0.01,
+    "sensor_y_m": 0.3,
+    "sensor_z_m": 0.05,
+    "sensor_yaw_deg": 0,
+    "sensor_pitch_deg": 0,
+    "sensor_roll_deg": 0,
+    "offset_x_m": -0.01,
+    "offset_y_m": 0.3,
+    "distance_from_plane_m": 0.05,
+    "rotation_deg": 0,
+    "orientation": "PARALLEL",
+    "scan_direction": "CLOCKWISE",
+    "flip_x": true,
+    "flip_y": false,
+    "interaction_plane_offset_m": 0.08,
+    "min_range_m": 0.1,
+    "max_range_m": 4
+  },
+  "calibration": {
+    "mode": "4_POINT",
+    "points": [
+      {
+        "id": 1,
+        "name": "Top-Left",
+        "norm_x": 0.06,
+        "norm_y": 0.06,
+        "screen_x": 115,
+        "screen_y": 65,
+        "captured": true,
+        "captured_sensor_x": -1.0,
+        "captured_sensor_y": 1.0,
+        "pixel_error": 0.3,
+        "physical_error_mm": 0.11,
+        "is_validation": false,
+        "samples_count": 1
+      },
+      {
+        "id": 2,
+        "name": "Top-Right",
+        "norm_x": 0.94,
+        "norm_y": 0.06,
+        "screen_x": 1804,
+        "screen_y": 65,
+        "captured": true,
+        "captured_sensor_x": 1.0,
+        "captured_sensor_y": 1.0,
+        "pixel_error": 0.3,
+        "physical_error_mm": 0.11,
+        "is_validation": false,
+        "samples_count": 1
+      },
+      {
+        "id": 3,
+        "name": "Bottom-Right",
+        "norm_x": 0.94,
+        "norm_y": 0.94,
+        "screen_x": 1804,
+        "screen_y": 1014,
+        "captured": true,
+        "captured_sensor_x": 1.0,
+        "captured_sensor_y": -1.0,
+        "pixel_error": 0.3,
+        "physical_error_mm": 0.11,
+        "is_validation": false,
+        "samples_count": 1
+      },
+      {
+        "id": 4,
+        "name": "Bottom-Left",
+        "norm_x": 0.06,
+        "norm_y": 0.94,
+        "screen_x": 115,
+        "screen_y": 1014,
+        "captured": true,
+        "captured_sensor_x": -1.0,
+        "captured_sensor_y": -1.0,
+        "pixel_error": 0.3,
+        "physical_error_mm": 0.11,
+        "is_validation": false,
+        "samples_count": 1
+      }
+    ],
+    "homography_matrix": [
+      0.4399999999999997,
+      -2.9229032833030164e-16,
+      0.5,
+      -5.821821550922627e-17,
+      -0.4400000000000001,
+      0.5000000000000001,
+      -9.614813431917817e-17,
+      -2.884444029575345e-16,
+      1.0
+    ],
+    "local_warp": [
+      {
+        "u": 0.06,
+        "v": 0.06,
+        "du": -1.3877787807814457e-17,
+        "dv": -6.938893903907228e-17
+      },
+      {
+        "u": 0.94,
+        "v": 0.06,
+        "du": 1.1102230246251565e-16,
+        "dv": 3.469446951953614e-17
+      },
+      {
+        "u": 0.94,
+        "v": 0.94,
+        "du": 2.220446049250313e-16,
+        "dv": 0.0
+      },
+      {
+        "u": 0.06,
+        "v": 0.94,
+        "du": -5.273559366969494e-16,
+        "dv": 1.1102230246251565e-16
+      }
+    ],
+    "metrics": {
+      "mean_pixel_error": 0.3,
+      "max_pixel_error": 0.3,
+      "rms_pixel_error": 0.3,
+      "p95_pixel_error": 0.3,
+      "mean_physical_error_mm": 0.11,
+      "max_physical_error_mm": 0.11,
+      "rms_physical_error_mm": 0.11,
+      "p95_physical_error_mm": 0.11,
+      "val_mean_mm": 0.0,
+      "val_rms_mm": 0.0,
+      "val_p95_mm": 0.0,
+      "val_max_mm": 0.0,
+      "val_mean_px": 0.0,
+      "val_rms_px": 0.0,
+      "validation_pixel_error": 0.0,
+      "error_map": [
+        {
+          "id": 1,
+          "name": "Top-Left",
+          "is_validation": false,
+          "target_norm": [
+            0.06,
+            0.06
+          ],
+          "actual_norm": [
+            0.06,
+            0.06
+          ],
+          "target_mm": [
+            43.2,
+            24.0
+          ],
+          "actual_mm": [
+            43.2,
+            24.0
+          ],
+          "error_mm": 0.11,
+          "error_px": 0.3,
+          "vector_px": [
+            0.1,
+            -0.3
+          ]
+        },
+        {
+          "id": 2,
+          "name": "Top-Right",
+          "is_validation": false,
+          "target_norm": [
+            0.94,
+            0.06
+          ],
+          "actual_norm": [
+            0.94,
+            0.06
+          ],
+          "target_mm": [
+            676.8,
+            24.0
+          ],
+          "actual_mm": [
+            676.8,
+            24.0
+          ],
+          "error_mm": 0.11,
+          "error_px": 0.3,
+          "vector_px": [
+            -0.1,
+            -0.3
+          ]
+        },
+        {
+          "id": 3,
+          "name": "Bottom-Right",
+          "is_validation": false,
+          "target_norm": [
+            0.94,
+            0.94
+          ],
+          "actual_norm": [
+            0.94,
+            0.94
+          ],
+          "target_mm": [
+            676.8,
+            376.0
+          ],
+          "actual_mm": [
+            676.8,
+            376.0
+          ],
+          "error_mm": 0.11,
+          "error_px": 0.3,
+          "vector_px": [
+            -0.1,
+            0.3
+          ]
+        },
+        {
+          "id": 4,
+          "name": "Bottom-Left",
+          "is_validation": false,
+          "target_norm": [
+            0.06,
+            0.94
+          ],
+          "actual_norm": [
+            0.06,
+            0.94
+          ],
+          "target_mm": [
+            43.2,
+            376.0
+          ],
+          "actual_mm": [
+            43.2,
+            376.0
+          ],
+          "error_mm": 0.11,
+          "error_px": 0.3,
+          "vector_px": [
+            0.1,
+            0.3
+          ]
+        }
+      ],
+      "quality": "EXCELLENT",
+      "passed": true,
+      "failure_reason": "",
+      "warning": ""
+    }
+  },
+  "metadata": {}
+}

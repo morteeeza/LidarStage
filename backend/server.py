@@ -1,0 +1,1172 @@
+"""
+LidarStage - Central Application Server & WebSocket/HTTP Bridge
+Connects the real-time processing pipeline to the interactive UI.
+Features a zero-dependency RFC 6455 WebSocket server, static HTTP file server,
+calibration session state machine, profile manager, and Windows pointer control.
+"""
+
+import asyncio
+import base64
+import hashlib
+import json
+import math
+import mimetypes
+import os
+import struct
+import threading
+import time
+import urllib.parse
+from dataclasses import asdict
+from typing import Set, Dict, Any, List, Optional, Tuple
+import numpy as np
+
+from backend.config import load_config, save_config, apply_preset, AppConfig, PRESETS
+from backend.protocol import LdLidarPacketFramer, FrameAssembler, RawPoint
+from backend.transport import LidarTransport, SerialPortInfo
+from backend.pipeline import StagePipeline, StagePoint
+from backend.tracker import StageTracker, HandTracker, HandObservation, FrameInterpolator
+from backend.outputs import OutputDispatcher
+from backend.recording import SessionRecorder, ReplayEngine
+from backend.calibration import CalibrationSession, ProfileManager, LocalGridWarp
+from backend.pointer import PointerEngine, PointerConfig
+from backend.display import enumerate_monitors
+from backend.sensor_master import SensorMasterCalibration
+from backend.background import BackgroundModel
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class LidarStageCore:
+    def __init__(self):
+        self.config = load_config()
+        self.framer = LdLidarPacketFramer()
+        self.assembler = FrameAssembler(on_frame=self.on_lidar_frame)
+        self.sensor_master = SensorMasterCalibration.load()
+
+        # Smart merge: if sensor_master has been previously calibrated (calibrated_at != ""),
+        # trust its values over config defaults — preserves calibration across restarts.
+        # Only sync from config on first-ever run (calibrated_at == "").
+        if not self.sensor_master.calibrated_at:
+            # First run: initialize sensor_master from config
+            if hasattr(self.config.sensor, "scan_direction") and self.config.sensor.scan_direction:
+                self.sensor_master.scan_direction = self.config.sensor.scan_direction
+            effective_flip_x = bool(getattr(self.config.sensor, "flip_x", False) or getattr(self.config.calibration, "flip_x", False))
+            effective_flip_y = bool(getattr(self.config.sensor, "flip_y", False) or getattr(self.config.calibration, "flip_y", False))
+            self.sensor_master.flip_x = effective_flip_x
+            self.sensor_master.flip_y = effective_flip_y
+        else:
+            # Calibrated sensor_master already loaded — keep its values, sync back to config
+            self.config.sensor.scan_direction = self.sensor_master.scan_direction
+            self.config.sensor.flip_x = self.sensor_master.flip_x
+            self.config.sensor.flip_y = self.sensor_master.flip_y
+            self.config.calibration.flip_x = self.sensor_master.flip_x
+            self.config.calibration.flip_y = self.sensor_master.flip_y
+
+        # Thread locks: protect shared mutable state accessed from both
+        # the LiDAR transport thread and the asyncio WebSocket handler thread.
+        self._calib_lock = threading.RLock()   # Protects calibration_session
+        self._sensor_lock = threading.RLock()  # Protects sensor_master writes
+
+        self.background_model = BackgroundModel()
+        self.pipeline = StagePipeline(
+            self.config.calibration,
+            self.config.filtering,
+            self.config.sensor,
+            self.config.display,
+            sensor_master=self.sensor_master,
+            background_model=self.background_model
+        )
+        self.tracker = StageTracker(self.config.tracker)
+        self.hand_tracker = HandTracker(self.config.tracker)
+        self.pointer_engine = PointerEngine(PointerConfig(
+            screen_width=self.config.display.resolution_width,
+            screen_height=self.config.display.resolution_height,
+            pointer_enabled=self.config.outputs.mouse_enabled,
+            click_enabled=self.config.outputs.mouse_click_on_dwell,
+        ))
+        self.outputs = OutputDispatcher(self.config.outputs, pointer_engine=self.pointer_engine)
+        self.recorder = SessionRecorder()
+        self.replay = ReplayEngine(on_frame=self.on_lidar_frame)
+
+        self.calibration_session = CalibrationSession()
+        self.profile_manager = ProfileManager()
+
+        self.transport = LidarTransport(self.config.serial, on_bytes_received=self.on_serial_bytes)
+
+        # Diagnostics & Metrics
+        self.frame_counter = 0
+        self.fps = 0.0
+        self.last_fps_time = time.time()
+        self.latency_ms = 0.0
+        self.recent_events: List[dict] = []
+        self.active_source = "mock"  # "serial", "mock", "replay"
+
+        # Latest state snapshot for broadcast
+        self.last_state: Dict[str, Any] = {}
+        self.state_lock = threading.Lock()
+        self.interpolator = FrameInterpolator(target_fps=30.0)
+
+        # Callbacks
+        self.broadcast_callback = None
+
+
+    def start(self, source: Optional[str] = None):
+        if source is None:
+            # Auto-detect if physical COM ports exist and serial is available
+            ports = SerialPortInfo.list_ports()
+            has_real_port = any(p.get("port", "").upper().startswith("COM") for p in ports)
+            if has_real_port and self.config.serial.port != "MOCK":
+                source = "serial"
+            else:
+                source = "mock"
+        self.set_source(source)
+
+    def set_source(self, source: str, file_path: str = ""):
+        self.transport.stop()
+        self.replay.stop()
+        self.active_source = source
+        if source == "serial":
+            self.transport.config = self.config.serial
+            self.transport.start(mock_mode=False)
+        elif source == "mock":
+            self.transport.start(mock_mode=True)
+        elif source == "replay":
+            if file_path:
+                self.replay.load_recording(file_path)
+            self.replay.play()
+        elif source == "disconnected":
+            pass
+
+    def on_serial_bytes(self, chunk: bytes):
+        if self.active_source != "replay":
+            packets = self.framer.feed(chunk)
+            for pkt in packets:
+                self.assembler.add_packet(pkt)
+
+    def on_lidar_frame(self, raw_points: List[RawPoint], speed_hz: float):
+        t0 = time.perf_counter()
+        now = time.time()
+
+        # Record if active
+        if self.recorder.is_recording:
+            self.recorder.record_frame(raw_points, speed_hz)
+
+        # 1. Pipeline: Cartesian transform, filtering, zone checking, homography projection
+        is_cal = self.calibration_session.is_active and not self.calibration_session.is_completed
+        stage_points = self.pipeline.process_frame(raw_points, is_calibrating=is_cal)
+
+        # 2. Tracking: Clustering & Track Association
+        clusters = self.tracker.cluster_points(stage_points)
+        tracks, events = self.tracker.update(clusters)
+
+        # 3. Live Calibration Target Feeding via Precision HandTracker:
+        hand_obs = None
+        if is_cal:
+            try:
+                cal_cfg = self.config.calibration
+                # Strictly isolate calibration hand detection to the user-configured interaction zone.
+                # Avoid expanding by arbitrary large room-scale margins that catch bystanders and ambient clutter.
+                if cal_cfg.zone_shape == "RECTANGLE":
+                    min_x = min(cal_cfg.rect_min_x, cal_cfg.rect_max_x)
+                    max_x = max(cal_cfg.rect_min_x, cal_cfg.rect_max_x)
+                    min_y = min(cal_cfg.rect_min_y, cal_cfg.rect_max_y)
+                    max_y = max(cal_cfg.rect_min_y, cal_cfg.rect_max_y)
+                    edge_m = 0.04  # 4cm margin for natural touches on display bezel
+                    interaction_box = (min_x - edge_m, max_x + edge_m, min_y - edge_m, max_y + edge_m)
+                else:
+                    interaction_box = None
+
+                # Process hand during calibration without artificial target_hint
+                # (since stage-to-display mapping is uncalibrated)
+                hand_obs = self.hand_tracker.process_hand(
+                    stage_points,
+                    target_hint=None,
+                    interaction_box=interaction_box
+                )
+
+                with self._calib_lock:
+                    res = self.calibration_session.feed_hand_observation(hand_obs)
+                    if self.calibration_session.auto_capture_enabled and res.get("is_stable") and res.get("can_capture"):
+                        self.calibration_session.capture_current_point()
+            except Exception as e:
+                print(f"[Calibration Error in on_lidar_frame]: {e}")
+        else:
+            self.hand_tracker.reset()
+
+        # 4. Output Dispatch (OSC, UDP, Pointer Engine)
+        diag_dict = self.framer.diagnostics.to_dict()
+        self.outputs.dispatch_frame(tracks, events, diag_dict)
+
+        # Calculate Latency & FPS
+        t_proc = (time.perf_counter() - t0) * 1000.0
+        self.latency_ms = round(t_proc, 2)
+        self.frame_counter += 1
+        if now - self.last_fps_time >= 1.0:
+            self.fps = round(self.frame_counter / (now - self.last_fps_time), 1)
+            self.frame_counter = 0
+            self.last_fps_time = now
+
+        # Add to recent events
+        if events:
+            for ev in events:
+                ev["time"] = round(now, 2)
+                self.recent_events.append(ev)
+            if len(self.recent_events) > 30:
+                self.recent_events = self.recent_events[-30:]
+
+        # Downsample points for efficient web transmission (~300 points max),
+        # prioritizing inside-zone points so touches are dense and responsive
+        inside_pts = [p for p in stage_points if p.inside_zone]
+        outside_pts = [p for p in stage_points if not p.inside_zone]
+        in_stride = max(1, len(inside_pts) // 200)
+        out_stride = max(1, len(outside_pts) // 120)
+
+        display_points = [
+            [round(p.x, 2), round(p.y, 2), p.intensity, 1]
+            for i, p in enumerate(inside_pts) if i % in_stride == 0
+        ] + [
+            [round(p.x, 2), round(p.y, 2), p.intensity, 0]
+            for i, p in enumerate(outside_pts) if i % out_stride == 0
+        ]
+
+        # Assemble full state snapshot
+        state = {
+            "type": "state",
+            "time": round(now, 3),
+            "fps": self.fps,
+            "latency_ms": self.latency_ms,
+            "speed_hz": round(speed_hz, 1),
+            "source": self.active_source,
+            "connected": self.transport.is_connected or self.active_source == "mock",
+            "is_serial_connected": self.transport.is_connected,
+            "is_streaming": self.transport.is_streaming,
+            "port": self.transport.connected_port or ("Virtual Mock" if self.active_source == "mock" else "Disconnected"),
+            "configured_port": self.config.serial.port,
+            "baudrate": self.config.serial.baudrate,
+            "reconnect_count": self.transport.reconnect_count,
+            "display": asdict(self.config.display),
+            "sensor": asdict(self.config.sensor),
+            "zone": {
+                "shape": self.config.calibration.zone_shape,
+                "rect": [self.config.calibration.rect_min_x, self.config.calibration.rect_max_x,
+                         self.config.calibration.rect_min_y, self.config.calibration.rect_max_y],
+                "circle": [self.config.calibration.circle_center_x, self.config.calibration.circle_center_y,
+                           self.config.calibration.circle_radius],
+                "rotation": self.config.calibration.rotation_deg,
+                "scale": [self.config.calibration.scale_x, self.config.calibration.scale_y],
+                "flip": [self.config.calibration.flip_x, self.config.calibration.flip_y],
+                "homography": self.config.calibration.homography_matrix,
+                "calibration_quality": self.config.calibration.calibration_quality,
+                "profile_name": self.config.calibration.calibration_profile_name
+            },
+            "calibration_session": self.calibration_session.to_state_dict(),
+            "hand_observation": hand_obs.to_dict() if hand_obs else None,
+            "pointer": self.pointer_engine.get_state_dict(),
+            "points": display_points,
+            "point_count": len(stage_points),
+            "tracks": [t.to_dict() for t in tracks],
+            "touches": [
+                {
+                    "id": t.id,
+                    "norm_x": round(t.norm_x, 4),
+                    "norm_y": round(t.norm_y, 4),
+                    "mm_x": round(t.mm_x, 1),
+                    "mm_y": round(t.mm_y, 1),
+                    "state": t.state,
+                    "confidence": round(t.confidence, 2)
+                }
+                for t in tracks if t.state in ("CONFIRMING", "ACTIVE")
+            ],
+            "background": {
+                "is_calibrated": self.background_model.is_calibrated,
+                "is_capturing": self.background_model.is_capturing,
+                "progress": round(self.background_model.capture_progress, 2)
+            },
+            "events": self.recent_events[-10:],
+            "diagnostics": {
+                **self.framer.diagnostics.to_dict(),
+                "osc_sent": self.outputs.osc_messages_sent,
+                "udp_sent": self.outputs.udp_packets_sent,
+                "mouse_moves": self.outputs.mouse_moves_count,
+                "osc_error": self.outputs.last_osc_error,
+                "udp_error": self.outputs.last_udp_error,
+            },
+            "recording": {
+                "is_recording": self.recorder.is_recording,
+                "filename": self.recorder.current_filename,
+                "frames": self.recorder.frame_count
+            },
+            "replay": self.replay.get_state()
+        }
+
+        with self.state_lock:
+            self.last_state = state
+
+        # Feed frame into interpolator for smooth high frame-rate broadcast
+        self.interpolator.push_frame({
+            t.id: (t.x, t.y, t.norm_x, t.norm_y) for t in tracks
+        })
+
+        if self.broadcast_callback:
+            self.broadcast_callback(state)
+
+    def get_interpolated_state(self) -> Optional[Dict[str, Any]]:
+        """Returns the latest state snapshot with temporally interpolated track positions."""
+        with self.state_lock:
+            if not self.last_state:
+                return None
+            state = dict(self.last_state)
+
+        interpolated = self.interpolator.get_interpolated()
+        if "tracks" in state and interpolated:
+            updated_tracks = []
+            for trk in state["tracks"]:
+                tid = trk.get("id")
+                if tid in interpolated:
+                    vals = interpolated[tid]
+                    t_copy = dict(trk)
+                    t_copy["x"] = round(vals[0], 3)
+                    t_copy["y"] = round(vals[1], 3)
+                    t_copy["norm_x"] = round(vals[2], 3)
+                    t_copy["norm_y"] = round(vals[3], 3)
+                    updated_tracks.append(t_copy)
+                else:
+                    updated_tracks.append(trk)
+            state["tracks"] = updated_tracks
+            state["time"] = round(time.time(), 3)
+        return state
+
+    def handle_command(self, cmd: dict) -> dict:
+        action = cmd.get("action")
+
+        if action == "get_config":
+            return {
+                "status": "ok",
+                "config": self.config.to_dict(),
+                "presets": list(PRESETS.keys()),
+                "monitors": [m.to_dict() for m in enumerate_monitors()],
+                "profiles": self.profile_manager.list_profiles()
+            }
+
+        elif action == "set_preset":
+            name = cmd.get("name", "Exhibition")
+            apply_preset(self.config, name)
+            if hasattr(self.config.sensor, "scan_direction") and self.config.sensor.scan_direction:
+                self.sensor_master.scan_direction = self.config.sensor.scan_direction
+            effective_flip_x = bool(getattr(self.config.sensor, "flip_x", False) or getattr(self.config.calibration, "flip_x", False))
+            effective_flip_y = bool(getattr(self.config.sensor, "flip_y", False) or getattr(self.config.calibration, "flip_y", False))
+            self.sensor_master.flip_x = effective_flip_x
+            self.sensor_master.flip_y = effective_flip_y
+            self.pipeline.update_configs(
+                self.config.calibration,
+                self.config.filtering,
+                self.config.sensor,
+                self.config.display,
+                sensor_master=self.sensor_master,
+                background_model=self.background_model
+            )
+            self.tracker.update_config(self.config.tracker)
+            self.hand_tracker.update_config(self.config.tracker)
+            self.outputs.update_config(self.config.outputs)
+            save_config(self.config)
+            with self.state_lock:
+                if self.last_state:
+                    self.last_state["display"] = asdict(self.config.display)
+                    self.last_state["sensor"] = asdict(self.config.sensor)
+                    if "zone" in self.last_state:
+                        self.last_state["zone"]["flip"] = [effective_flip_x, effective_flip_y]
+            return {"status": "ok", "config": self.config.to_dict()}
+
+        elif action == "update_config":
+            new_data = cmd.get("config", {})
+            old_serial = (self.config.serial.port, self.config.serial.baudrate)
+            self.config = AppConfig.from_dict(new_data)
+            # Synchronize sensor_master with sensor placement and calibration config
+            if hasattr(self.config.sensor, "scan_direction") and self.config.sensor.scan_direction:
+                self.sensor_master.scan_direction = self.config.sensor.scan_direction
+            effective_flip_x = bool(getattr(self.config.sensor, "flip_x", False) or getattr(self.config.calibration, "flip_x", False))
+            effective_flip_y = bool(getattr(self.config.sensor, "flip_y", False) or getattr(self.config.calibration, "flip_y", False))
+            self.sensor_master.flip_x = effective_flip_x
+            self.sensor_master.flip_y = effective_flip_y
+            self.config.calibration.flip_x = effective_flip_x
+            self.config.calibration.flip_y = effective_flip_y
+            self.config.sensor.flip_x = effective_flip_x
+            self.config.sensor.flip_y = effective_flip_y
+            try:
+                self.sensor_master.save()
+            except Exception as e:
+                print(f"[Warning] Failed to save sensor_master: {e}")
+
+            self.pipeline.update_configs(
+                self.config.calibration,
+                self.config.filtering,
+                self.config.sensor,
+                self.config.display,
+                sensor_master=self.sensor_master,
+                background_model=self.background_model
+            )
+            self.tracker.update_config(self.config.tracker)
+            self.hand_tracker.update_config(self.config.tracker)
+            self.outputs.update_config(self.config.outputs)
+            self.transport.config = self.config.serial
+            # Sync pointer engine screen dimensions
+            self.pointer_engine.config.screen_width = self.config.display.resolution_width
+            self.pointer_engine.config.screen_height = self.config.display.resolution_height
+            save_config(self.config)
+
+            # Update live cached state snapshot immediately
+            with self.state_lock:
+                if self.last_state:
+                    self.last_state["display"] = asdict(self.config.display)
+                    self.last_state["sensor"] = asdict(self.config.sensor)
+                    if "zone" in self.last_state:
+                        self.last_state["zone"]["flip"] = [effective_flip_x, effective_flip_y]
+                    self.last_state["configured_port"] = self.config.serial.port
+                    self.last_state["baudrate"] = self.config.serial.baudrate
+
+            # Auto-reconnect if serial configuration changed
+            new_serial = (self.config.serial.port, self.config.serial.baudrate)
+            if self.active_source == "serial" and new_serial != old_serial:
+                self.set_source("serial")
+
+            return {"status": "ok", "config": self.config.to_dict()}
+
+        elif action == "list_ports":
+            ports = SerialPortInfo.list_ports()
+            return {"status": "ok", "ports": ports}
+
+        elif action == "connect_serial":
+            port = cmd.get("port")
+            baud = cmd.get("baudrate")
+            if port:
+                self.config.serial.port = str(port)
+            if baud:
+                self.config.serial.baudrate = int(baud)
+            self.transport.config = self.config.serial
+            save_config(self.config)
+            self.set_source("serial")
+            return {
+                "status": "ok",
+                "source": "serial",
+                "port": self.config.serial.port,
+                "baudrate": self.config.serial.baudrate,
+                "is_connected": self.transport.is_connected,
+                "config": self.config.to_dict(),
+            }
+
+        elif action == "disconnect_serial":
+            self.set_source("disconnected")
+            return {"status": "ok", "source": "disconnected"}
+
+        elif action == "list_monitors":
+            monitors = [m.to_dict() for m in enumerate_monitors()]
+            return {"status": "ok", "monitors": monitors}
+
+        elif action == "set_source":
+            src = cmd.get("source", "mock")
+            file_path = cmd.get("file_path", "")
+            if src == "serial":
+                port = cmd.get("port")
+                baud = cmd.get("baudrate")
+                if port:
+                    self.config.serial.port = str(port)
+                if baud:
+                    self.config.serial.baudrate = int(baud)
+                self.transport.config = self.config.serial
+                save_config(self.config)
+            self.set_source(src, file_path)
+            return {"status": "ok", "source": src, "config": self.config.to_dict()}
+
+        # --------------------------------------------------------------------
+        # Calibration Session Commands
+        # --------------------------------------------------------------------
+        elif action == "cal_start":
+            mode = cmd.get("mode", "4_POINT")
+            res_w = int(cmd.get("res_width", self.config.display.resolution_width))
+            res_h = int(cmd.get("res_height", self.config.display.resolution_height))
+            width_mm = float(cmd.get("display_width_mm", self.config.display.get_width_in_mm()))
+            height_mm = float(cmd.get("display_height_mm", self.config.display.get_height_in_mm()))
+            tolerances = cmd.get("tolerances", None)
+
+            # Pointer safety: disable pointer while calibrating!
+            self.pointer_engine.release_all()
+
+            self.calibration_session.start(
+                mode=mode,
+                res_width=res_w,
+                res_height=res_h,
+                display_width_mm=width_mm,
+                display_height_mm=height_mm,
+                tolerances=tolerances
+            )
+            return {"status": "ok", "session": self.calibration_session.to_state_dict()}
+
+        elif action == "cal_feed_point":
+            mx = cmd.get("sensor_x", None)
+            my = cmd.get("sensor_y", None)
+            # If no manual coordinate was sent, and session has no candidate, fallback to current hand or track
+            if mx is None or my is None:
+                if not self.calibration_session.live_candidate and not self.calibration_session.stability.get_filtered_coordinate():
+                    if self.hand_tracker.smoothed_position is not None:
+                        mx = float(self.hand_tracker.smoothed_position[0])
+                        my = float(self.hand_tracker.smoothed_position[1])
+                    elif self.tracker.tracks:
+                        active_trks = [t for t in self.tracker.tracks.values() if t.state in ("ACTIVE", "NEW", "CONFIRMING")]
+                        if active_trks:
+                            closest_trk = min(active_trks, key=lambda t: math.hypot(t.x, t.y))
+                            mx = float(closest_trk.x)
+                            my = float(closest_trk.y)
+
+            ok = self.calibration_session.capture_current_point(manual_x=mx, manual_y=my)
+            state_dict = self.calibration_session.to_state_dict()
+            msg = "Target captured successfully." if ok else (
+                "Touch too close to previous target. Please touch the highlighted target corner."
+                if not self.calibration_session.can_capture else "No stable touch detected. Touch the corner target and press SPACE."
+            )
+            return {"status": "ok" if ok else "error", "message": msg, "session": state_dict}
+
+        elif action == "cal_toggle_auto_capture":
+            enabled = bool(cmd.get("enabled", not self.calibration_session.auto_capture_enabled))
+            self.calibration_session.auto_capture_enabled = enabled
+            return {"status": "ok", "auto_capture_enabled": enabled, "session": self.calibration_session.to_state_dict()}
+
+        elif action == "cal_retry_point":
+            target_idx = cmd.get("index", None)
+            self.calibration_session.retry_point(target_index=target_idx)
+            return {"status": "ok", "session": self.calibration_session.to_state_dict()}
+
+        elif action == "cal_cancel":
+            self.calibration_session.cancel()
+            return {"status": "ok", "session": self.calibration_session.to_state_dict()}
+
+        elif action == "cal_compute":
+            metrics = self.calibration_session.compute_transformation()
+            return {"status": "ok", "metrics": metrics.to_dict(), "session": self.calibration_session.to_state_dict()}
+
+        elif action == "cal_accept":
+            if not self.calibration_session.homography_matrix:
+                self.calibration_session.compute_transformation()
+
+            if not self.calibration_session.homography_matrix:
+                return {"status": "error", "message": "Cannot accept calibration without valid transformation matrix."}
+
+            self.config.calibration.homography_matrix = self.calibration_session.homography_matrix
+            self.config.calibration.calibration_mode = self.calibration_session.mode
+            self.config.calibration.calibration_quality = self.calibration_session.metrics.quality
+
+            profile_name = cmd.get("profile_name", self.config.calibration.calibration_profile_name)
+            self.config.calibration.calibration_profile_name = profile_name
+
+            # Update geometry pipeline with homography and local warp
+            if self.calibration_session.local_warp:
+                self.pipeline.local_warp = self.calibration_session.local_warp
+            self.pipeline.update_configs(
+                self.config.calibration,
+                self.config.filtering,
+                self.config.sensor,
+                self.config.display,
+                sensor_master=self.sensor_master,
+                background_model=self.background_model
+            )
+            save_config(self.config)
+
+            # Auto-save named profile with background model and local warp
+            extra_meta = {}
+            if self.background_model.is_calibrated:
+                extra_meta["background"] = self.background_model.to_dict()
+
+            self.profile_manager.save_profile(
+                name=profile_name,
+                session=self.calibration_session,
+                sensor_placement=asdict(self.config.sensor),
+                extra_metadata=extra_meta
+            )
+
+            self.calibration_session.is_active = False
+            return {
+                "status": "ok",
+                "config": self.config.to_dict(),
+                "metrics": self.calibration_session.metrics.to_dict(),
+                "profiles": self.profile_manager.list_profiles()
+            }
+
+        # --------------------------------------------------------------------
+        # Background Subtraction & Dynamic Segmentation Commands
+        # --------------------------------------------------------------------
+        elif action == "bg_start_capture":
+            duration = float(cmd.get("duration_sec", 3.0))
+            self.background_model.start_capture(duration_sec=duration)
+            return {"status": "ok", "capturing": True, "duration_sec": duration}
+
+        elif action == "bg_clear":
+            self.background_model.clear()
+            return {"status": "ok", "cleared": True}
+
+        elif action == "bg_status":
+            return {
+                "status": "ok",
+                "is_calibrated": self.background_model.is_calibrated,
+                "is_capturing": self.background_model.is_capturing,
+                "progress": round(self.background_model.capture_progress, 2)
+            }
+
+        # --------------------------------------------------------------------
+        # Sensor Master Hardware Calibration Commands
+        # --------------------------------------------------------------------
+        elif action == "sensor_master_get":
+            return {"status": "ok", "calibration": self.sensor_master.to_dict()}
+
+        elif action == "sensor_master_set":
+            cal_dict = cmd.get("calibration", {})
+            with self._sensor_lock:
+                if "range_scale_factor" in cal_dict:
+                    self.sensor_master.range_scale_factor = float(cal_dict["range_scale_factor"])
+                if "angle_offset_deg" in cal_dict:
+                    self.sensor_master.angle_offset_deg = float(cal_dict["angle_offset_deg"])
+                if "scan_direction" in cal_dict:
+                    sd = str(cal_dict["scan_direction"])
+                    self.sensor_master.scan_direction = sd
+                    self.config.sensor.scan_direction = sd
+                if "flip_x" in cal_dict:
+                    fx = bool(cal_dict["flip_x"])
+                    self.sensor_master.flip_x = fx
+                    self.config.sensor.flip_x = fx
+                    self.config.calibration.flip_x = fx
+                if "flip_y" in cal_dict:
+                    fy = bool(cal_dict["flip_y"])
+                    self.sensor_master.flip_y = fy
+                    self.config.sensor.flip_y = fy
+                    self.config.calibration.flip_y = fy
+            self.sensor_master.save()
+            save_config(self.config)
+            self.pipeline.update_configs(
+                self.config.calibration,
+                self.config.filtering,
+                self.config.sensor,
+                self.config.display,
+                sensor_master=self.sensor_master,
+                background_model=self.background_model
+            )
+            with self.state_lock:
+                if self.last_state:
+                    self.last_state["sensor"] = asdict(self.config.sensor)
+                    if "zone" in self.last_state:
+                        self.last_state["zone"]["flip"] = [self.sensor_master.flip_x, self.sensor_master.flip_y]
+            return {"status": "ok", "calibration": self.sensor_master.to_dict()}
+
+        # --------------------------------------------------------------------
+        # Named Profile Commands
+        # --------------------------------------------------------------------
+        elif action == "profile_save":
+            name = cmd.get("name", "Default Setup")
+            extra_meta = {}
+            if self.background_model.is_calibrated:
+                extra_meta["background"] = self.background_model.to_dict()
+            ok = self.profile_manager.save_profile(
+                name=name,
+                session=self.calibration_session,
+                sensor_placement=asdict(self.config.sensor),
+                extra_metadata=extra_meta
+            )
+            return {"status": "ok" if ok else "error", "profiles": self.profile_manager.list_profiles()}
+
+        elif action == "profile_load":
+            name = cmd.get("name", "")
+            data = self.profile_manager.load_profile(name)
+            if not data:
+                return {"status": "error", "message": f"Profile '{name}' not found."}
+
+            warnings = self.profile_manager.compare_setup(
+                data,
+                {
+                    "res_width": self.config.display.resolution_width,
+                    "res_height": self.config.display.resolution_height,
+                    "width_mm": self.config.display.get_width_in_mm(),
+                    "height_mm": self.config.display.get_height_in_mm(),
+                },
+                current_sensor=asdict(self.config.sensor)
+            )
+
+            # Apply homography matrix and optional local warp
+            cal_data = data.get("calibration", {})
+            h_matrix = cal_data.get("homography_matrix")
+            if h_matrix:
+                self.config.calibration.homography_matrix = h_matrix
+                self.config.calibration.calibration_mode = cal_data.get("mode", "4_POINT")
+                self.config.calibration.calibration_quality = cal_data.get("metrics", {}).get("quality", "GOOD")
+                self.config.calibration.calibration_profile_name = name
+                self.config.calibration.profile_fingerprint = data.get("fingerprint", "")
+                self.config.calibration.profile_status = "INVALIDATED" if any("mismatch" in w.lower() for w in warnings) else "VALID"
+
+                local_warp_pts = cal_data.get("local_warp", [])
+                if local_warp_pts:
+                    self.pipeline.local_warp = LocalGridWarp.from_dict(local_warp_pts)
+                else:
+                    self.pipeline.local_warp = None
+
+                # Restore background baseline if stored
+                bg_data = data.get("metadata", {}).get("background")
+                if bg_data:
+                    self.background_model = BackgroundModel.from_dict(bg_data)
+                    self.pipeline.background_model = self.background_model
+
+                self.pipeline.update_configs(
+                    self.config.calibration,
+                    self.config.filtering,
+                    self.config.sensor,
+                    self.config.display,
+                    sensor_master=self.sensor_master,
+                    background_model=self.background_model
+                )
+                save_config(self.config)
+
+            return {"status": "ok", "profile": data, "warnings": warnings, "config": self.config.to_dict()}
+
+        elif action == "profile_list":
+            return {"status": "ok", "profiles": self.profile_manager.list_profiles()}
+
+        elif action == "profile_delete":
+            name = cmd.get("name", "")
+            ok = self.profile_manager.delete_profile(name)
+            return {"status": "ok" if ok else "error", "profiles": self.profile_manager.list_profiles()}
+
+        # --------------------------------------------------------------------
+        # Windows Pointer Mode & Emergency Stop Commands
+        # --------------------------------------------------------------------
+        elif action == "pointer_set_mode":
+            cfg = self.pointer_engine.config
+            if "pointer_enabled" in cmd:
+                cfg.pointer_enabled = bool(cmd["pointer_enabled"])
+            if "click_enabled" in cmd:
+                cfg.click_enabled = bool(cmd["click_enabled"])
+            if "safe_test_mode" in cmd:
+                cfg.safe_test_mode = bool(cmd["safe_test_mode"])
+            if "smoothing_factor" in cmd:
+                cfg.smoothing_factor = float(cmd["smoothing_factor"])
+            if "pointer_speed" in cmd:
+                cfg.pointer_speed = float(cmd["pointer_speed"])
+            if "dwell_duration_sec" in cmd:
+                cfg.dwell_duration_sec = float(cmd["dwell_duration_sec"])
+            if "edge_dead_zone_px" in cmd:
+                cfg.edge_dead_zone_px = int(cmd["edge_dead_zone_px"])
+            if "allow_edge_clicks" in cmd:
+                cfg.allow_edge_clicks = bool(cmd["allow_edge_clicks"])
+
+            self.outputs.config.mouse_enabled = cfg.pointer_enabled
+            self.outputs.config.mouse_click_on_dwell = cfg.click_enabled
+
+            return {"status": "ok", "pointer": self.pointer_engine.get_state_dict()}
+
+        elif action == "pointer_emergency_stop":
+            reason = cmd.get("reason", "Operator Triggered Emergency Stop")
+            self.pointer_engine.emergency_stop(reason=reason)
+            self.outputs.config.mouse_enabled = False
+            self.outputs.config.mouse_click_on_dwell = False
+            return {"status": "ok", "pointer": self.pointer_engine.get_state_dict()}
+
+        elif action == "pointer_reset_emergency":
+            self.pointer_engine.reset_emergency_stop()
+            return {"status": "ok", "pointer": self.pointer_engine.get_state_dict()}
+
+        elif action == "pointer_get_logs":
+            return {"status": "ok", "logs": [l.to_dict() for l in self.pointer_engine.event_logs]}
+
+        # --------------------------------------------------------------------
+        # Existing Output Tests & Replay Commands
+        # --------------------------------------------------------------------
+        elif action == "test_osc":
+            ok = self.outputs.send_test_osc()
+            return {"status": "ok" if ok else "error", "message": "OSC message dispatched" if ok else self.outputs.last_osc_error}
+
+        elif action == "test_udp":
+            ok = self.outputs.send_test_udp()
+            return {"status": "ok" if ok else "error", "message": "UDP test packet sent" if ok else self.outputs.last_udp_error}
+
+        elif action == "start_recording":
+            prefix = cmd.get("prefix", "exhibition")
+            fn = self.recorder.start(prefix)
+            return {"status": "ok", "filename": fn}
+
+        elif action == "stop_recording":
+            res = self.recorder.stop()
+            return {"status": "ok", "result": res}
+
+        elif action == "list_recordings":
+            recs = []
+            if os.path.exists("recordings"):
+                for f in os.listdir("recordings"):
+                    if f.endswith(".ldf"):
+                        path = os.path.join("recordings", f)
+                        recs.append({"filename": f, "size": os.path.getsize(path), "path": path})
+            return {"status": "ok", "recordings": recs}
+
+        elif action == "replay_load":
+            fn = cmd.get("filename", "")
+            path = os.path.join("recordings", fn) if not os.path.isabs(fn) else fn
+            ok = self.replay.load_recording(path)
+            return {"status": "ok" if ok else "error", "filename": fn}
+
+        elif action == "replay_play":
+            self.set_source("replay")
+            self.replay.play()
+            return {"status": "ok"}
+
+        elif action == "replay_pause":
+            self.replay.pause()
+            return {"status": "ok"}
+
+        elif action == "replay_resume":
+            self.replay.resume()
+            return {"status": "ok"}
+
+        elif action == "replay_stop":
+            self.replay.stop()
+            return {"status": "ok"}
+
+        elif action == "replay_seek":
+            pct = float(cmd.get("percent", 0.0))
+            self.replay.seek_percent(pct)
+            return {"status": "ok"}
+
+        elif action == "replay_speed":
+            speed = float(cmd.get("speed", 1.0))
+            self.replay.set_speed(speed)
+            return {"status": "ok"}
+
+        return {"status": "error", "message": f"Unknown action: {action}"}
+
+
+class WebSocketClientHandler:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, core: LidarStageCore):
+        self.reader = reader
+        self.writer = writer
+        self.core = core
+        self.is_connected = False
+
+    async def handle_handshake(self, request_lines: List[str]) -> bool:
+        headers = {}
+        for line in request_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        sec_key = headers.get("sec-websocket-key")
+        if not sec_key:
+            return False
+
+        accept_val = base64.b64encode(hashlib.sha1((sec_key + WS_GUID).encode()).digest()).decode()
+        response = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
+        )
+        self.writer.write(response.encode())
+        await self.writer.drain()
+        self.is_connected = True
+        return True
+
+    async def send_text(self, text: str):
+        if not self.is_connected:
+            return
+        payload = text.encode("utf-8")
+        n = len(payload)
+        header = bytearray([0x81])  # FIN + text opcode
+
+        if n <= 125:
+            header.append(n)
+        elif n <= 65535:
+            header.append(126)
+            header.extend(struct.pack("!H", n))
+        else:
+            header.append(127)
+            header.extend(struct.pack("!Q", n))
+
+        try:
+            self.writer.write(header + payload)
+            await self.writer.drain()
+        except Exception:
+            self.is_connected = False
+
+    async def send_pong(self, payload: bytes):
+        if not self.is_connected:
+            return
+        header = bytearray([0x8A])  # FIN + Pong opcode (0x0A)
+        n = min(len(payload), 125)
+        header.append(n)
+        try:
+            self.writer.write(header + payload[:n])
+            await self.writer.drain()
+        except Exception:
+            self.is_connected = False
+
+    async def send_ping(self, payload: bytes = b""):
+        if not self.is_connected:
+            return
+        header = bytearray([0x89])  # FIN + Ping opcode (0x09)
+        n = min(len(payload), 125)
+        header.append(n)
+        try:
+            self.writer.write(header + payload[:n])
+            await self.writer.drain()
+        except Exception:
+            self.is_connected = False
+
+    async def read_frame(self) -> Optional[str]:
+        while self.is_connected:
+            try:
+                data = await self.reader.readexactly(2)
+            except Exception:
+                self.is_connected = False
+                return None
+
+            opcode = data[0] & 0x0F
+            if opcode == 0x08:  # Close
+                try:
+                    self.writer.write(bytearray([0x88, 0x00]))
+                    await self.writer.drain()
+                except Exception:
+                    pass
+                self.is_connected = False
+                return None
+
+            masked = bool(data[1] & 0x80)
+            payload_len = data[1] & 0x7F
+
+            if payload_len == 126:
+                ext = await self.reader.readexactly(2)
+                payload_len = struct.unpack("!H", ext)[0]
+            elif payload_len == 127:
+                ext = await self.reader.readexactly(8)
+                payload_len = struct.unpack("!Q", ext)[0]
+
+            mask = None
+            if masked:
+                mask = await self.reader.readexactly(4)
+
+            payload = await self.reader.readexactly(payload_len)
+            if masked:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+            if opcode == 0x09:  # Ping -> Reply with Pong
+                await self.send_pong(payload)
+                continue
+
+            if opcode == 0x0A:  # Pong -> Keepalive Ack
+                continue
+
+            if opcode == 0x01:  # Text
+                return payload.decode("utf-8")
+
+            # Unhandled frame type: continue
+            continue
+
+        return None
+
+
+class LidarStageServer:
+    def __init__(self, core: LidarStageCore, host: str = "0.0.0.0", port: int = 8080, static_dir: str = "frontend/dist"):
+        self.core = core
+        self.host = host
+        self.port = port
+        self.static_dir = static_dir
+        self.clients: Set[WebSocketClientHandler] = set()
+        self.loop = None
+        self._server = None
+
+    async def handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            request_data = await reader.readuntil(b"\r\n\r\n")
+            lines = request_data.decode("utf-8", errors="ignore").split("\r\n")
+            req_line = lines[0]
+            parts = req_line.split()
+            if len(parts) < 2:
+                writer.close()
+                return
+            method, path = parts[0], parts[1]
+
+            # Check if WebSocket upgrade
+            if "upgrade" in request_data.decode("utf-8", errors="ignore").lower() and "/ws" in path:
+                ws_handler = WebSocketClientHandler(reader, writer, self.core)
+                if await ws_handler.handle_handshake(lines):
+                    self.clients.add(ws_handler)
+                    # Send initial config immediately
+                    await ws_handler.send_text(json.dumps({
+                        "type": "init",
+                        "config": self.core.config.to_dict(),
+                        "presets": list(PRESETS.keys()),
+                        "monitors": [m.to_dict() for m in enumerate_monitors()],
+                        "profiles": self.core.profile_manager.list_profiles()
+                    }))
+
+                    try:
+                        while ws_handler.is_connected:
+                            msg = await ws_handler.read_frame()
+                            if msg is None:
+                                break
+                            try:
+                                cmd = json.loads(msg)
+                                res = self.core.handle_command(cmd)
+                                res["action"] = cmd.get("action")
+                                await ws_handler.send_text(json.dumps(res))
+                            except Exception as e:
+                                await ws_handler.send_text(json.dumps({"status": "error", "error": str(e)}))
+                    finally:
+                        self.clients.discard(ws_handler)
+                        try:
+                            writer.close()
+                        except Exception:
+                            pass
+            else:
+                # HTTP Static File Serving
+                await self.serve_http(writer, path)
+        except Exception:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def serve_http(self, writer: asyncio.StreamWriter, path: str):
+        if path == "/" or path == "":
+            path = "/index.html"
+
+        # Sanitize and decode URL path to prevent directory traversal
+        clean_url = urllib.parse.unquote(path.split("?")[0].split("#")[0])
+        clean_rel = clean_url.lstrip("/\\")
+
+        base_dir = os.path.abspath(self.static_dir)
+        full_path = os.path.abspath(os.path.join(base_dir, clean_rel))
+
+        # Path Traversal Check: enforce sandboxing strictly inside base_dir
+        try:
+            common = os.path.commonpath([base_dir, full_path])
+            if common != base_dir:
+                forbidden = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden"
+                writer.write(forbidden)
+                await writer.drain()
+                writer.close()
+                return
+        except (ValueError, Exception):
+            forbidden = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden"
+            writer.write(forbidden)
+            await writer.drain()
+            writer.close()
+            return
+
+        if not os.path.exists(full_path) or os.path.isdir(full_path):
+            full_path = os.path.join(base_dir, "index.html")
+
+        if os.path.exists(full_path) and os.path.isfile(full_path):
+            content_type, _ = mimetypes.guess_type(full_path)
+            content_type = content_type or "application/octet-stream"
+            with open(full_path, "rb") as f:
+                content = f.read()
+
+            header = (
+                f"HTTP/1.1 200 OK\r\n"
+                f"Content-Type: {content_type}\r\n"
+                f"Content-Length: {len(content)}\r\n"
+                f"Access-Control-Allow-Origin: *\r\n"
+                f"Connection: close\r\n\r\n"
+            )
+            writer.write(header.encode() + content)
+        else:
+            not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 13\r\n\r\n404 Not Found"
+            writer.write(not_found)
+        await writer.drain()
+        writer.close()
+
+    async def _broadcast_loop(self):
+        """Asynchronous broadcast loop serving temporally interpolated tracks at 30 FPS."""
+        interval = 1.0 / 30.0
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                if not self.clients:
+                    continue
+                state = self.core.get_interpolated_state()
+                if state:
+                    msg = json.dumps(state)
+                    await self._async_broadcast(msg)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
+
+    def broadcast_state(self, state: dict):
+        if getattr(self, "enable_interpolation_broadcast", True):
+            # 30 FPS broadcast loop handles interpolated delivery
+            return
+        if not self.clients or self.loop is None:
+            return
+        msg = json.dumps(state)
+        # Schedule sending to all connected websocket clients
+        asyncio.run_coroutine_threadsafe(self._async_broadcast(msg), self.loop)
+
+    async def _async_broadcast(self, msg: str):
+        dead = []
+        for client in list(self.clients):
+            if client.is_connected:
+                try:
+                    await client.send_text(msg)
+                except Exception:
+                    dead.append(client)
+            else:
+                dead.append(client)
+        for d in dead:
+            self.clients.discard(d)
+
+    def run(self):
+        """Blocking event loop runner for the server."""
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.core.broadcast_callback = self.broadcast_state
+
+        if getattr(self, "enable_interpolation_broadcast", True):
+            self._broadcast_task = self.loop.create_task(self._broadcast_loop())
+
+        # Bind server with SO_REUSEADDR and graceful retries for TIME_WAIT states
+        for attempt in range(4):
+            try:
+                server_coro = asyncio.start_server(
+                    self.handle_connection, self.host, self.port, reuse_address=True
+                )
+                self._server = self.loop.run_until_complete(server_coro)
+                print(f"[Server] LidarStage server running at http://{self.host}:{self.port} (WebSocket at /ws)")
+                break
+            except OSError as err:
+                if err.errno == 10048 and attempt < 3:
+                    print(f"[Server] Port {self.port} in TIME_WAIT. Re-attempting bind in 1s ({attempt + 1}/4)...")
+                    time.sleep(1.0)
+                else:
+                    raise err
+
+        self.loop.run_forever()
+
+    def start(self) -> threading.Thread:
+        t = threading.Thread(target=self.run, name="LidarServerThread", daemon=True)
+        t.start()
+        return t
+
+    def stop(self):
+        if hasattr(self, "_broadcast_task") and self._broadcast_task and not self._broadcast_task.done():
+            self.loop.call_soon_threadsafe(self._broadcast_task.cancel)
+        if self._server:
+            try:
+                self._server.close()
+            except Exception:
+                pass
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(self.loop.stop)
+
+
+if __name__ == "__main__":
+    core = LidarStageCore()
+    core.start()  # Auto-detects physical sensor e.g. COM3 or falls back to mock
+    srv = LidarStageServer(core, host="0.0.0.0", port=8080)
+    srv.start()
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        print("Shutting down LidarStage.")
