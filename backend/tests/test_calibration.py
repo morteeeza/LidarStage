@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import tempfile
+import time
 import unittest
 import numpy as np
 
@@ -21,7 +22,9 @@ from backend.calibration import (
     ProfileManager,
     CalibrationPoint
 )
-from backend.config import DisplayConfig, SensorPlacementConfig
+from backend.config import DisplayConfig, SensorPlacementConfig, CalibrationConfig, TrackerConfig
+from backend.tracker import HandTracker, StageTracker
+from backend.pipeline import StagePoint
 
 
 class TestCalibrationEngine(unittest.TestCase):
@@ -564,6 +567,107 @@ class TestCalibrationEngine(unittest.TestCase):
         self.assertTrue(session.is_completed, "Session must complete after 4 points")
         self.assertIsNotNone(session.homography_matrix, "Homography matrix must be computed")
         self.assertEqual(session.metrics.quality, "EXCELLENT")
+
+    def test_session_id_lifecycle_and_atomic_cancel(self):
+        session = CalibrationSession()
+        session.start("4_POINT", 1920, 1080, 2000.0, 1125.0)
+        sess_id1 = session.session_id
+        self.assertIsNotNone(sess_id1)
+        self.assertEqual(len(sess_id1), 8)
+        self.assertEqual(session.current_point_index, 0)
+        self.assertEqual(len(session.points), 4)
+
+        # Capture first point
+        session.capture_current_point(manual_x=-0.5, manual_y=0.3)
+        self.assertTrue(session.points[0].captured)
+        self.assertEqual(session.points[0].session_id, sess_id1)
+        self.assertGreater(session.points[0].captured_at, 0.0)
+
+        # Atomic Cancel
+        session.cancel()
+        self.assertIsNone(session.session_id)
+        self.assertFalse(session.is_active)
+        self.assertEqual(len(session.points), 0)
+        self.assertEqual(session.current_point_index, 0)
+        self.assertIsNone(session.homography_matrix)
+        self.assertEqual(session.rejection_reason, "CANCELLED")
+
+        # State dict reflects clean state
+        st = session.to_state_dict()
+        self.assertIsNone(st["session_id"])
+        self.assertFalse(st["active"])
+        self.assertEqual(len(st["points"]), 0)
+
+        # Start new session
+        session.start("4_POINT", 1920, 1080, 2000.0, 1125.0)
+        sess_id2 = session.session_id
+        self.assertIsNotNone(sess_id2)
+        self.assertNotEqual(sess_id1, sess_id2)
+        self.assertEqual(len(session.points), 4)
+        self.assertFalse(session.points[0].captured)
+
+    def test_hand_tracker_session_isolation_and_filtering(self):
+        ht = HandTracker(TrackerConfig())
+        pts_a = [
+            StagePoint(raw_x=0.1, raw_y=0.1, x=0.1, y=0.1, norm_x=0.5, norm_y=0.5,
+                       angle_deg=0.0, distance_m=1.0, intensity=100, inside_zone=True, timestamp=time.time())
+        ]
+        obs_a = ht.process_hand(pts_a, session_id="sess_1")
+        self.assertEqual(ht.current_session_id, "sess_1")
+
+        # Switching to sess_2 must atomically reset hand tracker
+        obs_b = ht.process_hand(pts_a, session_id="sess_2")
+        self.assertEqual(ht.current_session_id, "sess_2")
+
+        # Non-finite coordinates must be rejected
+        nan_pts = [
+            StagePoint(raw_x=float("nan"), raw_y=0.1, x=float("nan"), y=0.1, norm_x=0.5, norm_y=0.5,
+                       angle_deg=0.0, distance_m=1.0, intensity=100, inside_zone=True, timestamp=time.time()),
+            StagePoint(raw_x=0.1, raw_y=float("inf"), x=0.1, y=float("inf"), norm_x=0.5, norm_y=0.5,
+                       angle_deg=0.0, distance_m=1.0, intensity=100, inside_zone=True, timestamp=time.time())
+        ]
+        obs_nan = ht.process_hand(nan_pts, session_id="sess_2")
+        self.assertEqual(obs_nan.rejection_reason, "NO_POINTS")
+
+        # Stale points (older than 0.5s) must be rejected
+        stale_pts = [
+            StagePoint(raw_x=0.1, raw_y=0.1, x=0.1, y=0.1, norm_x=0.5, norm_y=0.5,
+                       angle_deg=0.0, distance_m=1.0, intensity=100, inside_zone=True, timestamp=time.time() - 2.0)
+        ]
+        obs_stale = ht.process_hand(stale_pts, session_id="sess_2")
+        self.assertEqual(obs_stale.rejection_reason, "NO_POINTS")
+
+    def test_stage_tracker_reset(self):
+        st = StageTracker(TrackerConfig())
+        pts = [
+            StagePoint(raw_x=0.1 + i * 0.01, raw_y=0.1 + i * 0.01, x=0.1 + i * 0.01, y=0.1 + i * 0.01, norm_x=0.5, norm_y=0.5,
+                       angle_deg=0.0, distance_m=1.0, intensity=100, inside_zone=True)
+            for i in range(6)
+        ]
+        clusters = st.cluster_points(pts)
+        tracks, _ = st.update(clusters)
+        self.assertGreater(len(st.tracks), 0)
+
+        # Call reset
+        st.reset()
+        self.assertEqual(len(st.tracks), 0)
+        self.assertEqual(st._next_id, 1)
+
+    def test_zone_normalization_and_validation(self):
+        cal = CalibrationConfig(
+            rect_min_x=1.0, rect_max_x=-1.0,  # Inverted X
+            rect_min_y=0.5, rect_max_y=-0.5   # Inverted Y
+        )
+        rev_before = cal.zone_revision
+        is_valid, warnings = cal.normalize_and_validate_zone(2.0, 1.125)
+        self.assertTrue(cal.rect_min_x < cal.rect_max_x)
+        self.assertTrue(cal.rect_min_y < cal.rect_max_y)
+        self.assertEqual(cal.rect_min_x, -1.0)
+        self.assertEqual(cal.rect_max_x, 1.0)
+        self.assertEqual(cal.rect_min_y, -0.5)
+        self.assertEqual(cal.rect_max_y, 0.5)
+        self.assertGreater(cal.zone_revision, rev_before)
+        self.assertGreater(len(warnings), 0)
 
 
 if __name__ == "__main__":

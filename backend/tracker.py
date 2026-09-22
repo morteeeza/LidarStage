@@ -93,6 +93,102 @@ def adaptive_deadzone(
     return new_pos
 
 
+def extract_fingertip_coordinate(
+    points: List[StagePoint],
+    target_hint: Optional[Tuple[float, float]] = None
+) -> Tuple[float, float, float, float, float, float]:
+    """
+    Extracts the precise fingertip touch coordinate from a cluster of StagePoints.
+    Uses 2D principal component axis analysis and taper variance to distinguish
+    the narrow fingertip extremity from the palm and forearm.
+    Returns: (tip_x, tip_y, tip_norm_x, tip_norm_y, tip_mm_x, tip_mm_y)
+    """
+    points = [p for p in points if math.isfinite(p.x) and math.isfinite(p.y)]
+    n = len(points)
+    if n == 0:
+        return 0.0, 0.0, 0.5, 0.5, 0.0, 0.0
+
+    xs = np.array([p.x for p in points], dtype=np.float64)
+    ys = np.array([p.y for p in points], dtype=np.float64)
+    nxs = np.array([p.norm_x for p in points], dtype=np.float64)
+    nys = np.array([p.norm_y for p in points], dtype=np.float64)
+    mmxs = np.array([getattr(p, "mm_x", p.norm_x * 2000.0) for p in points], dtype=np.float64)
+    mmys = np.array([getattr(p, "mm_y", p.norm_y * 1125.0) for p in points], dtype=np.float64)
+
+    if n <= 3:
+        return (
+            float(np.median(xs)), float(np.median(ys)),
+            float(np.median(nxs)), float(np.median(nys)),
+            float(np.median(mmxs)), float(np.median(mmys))
+        )
+
+    # If target hint is provided (e.g. during calibration), isolate points closest to target
+    if target_hint is not None:
+        dists_sq = (xs - target_hint[0]) ** 2 + (ys - target_hint[1]) ** 2
+        min_idx = int(np.argmin(dists_sq))
+        min_d = math.sqrt(float(dists_sq[min_idx]))
+        # Collect points within 25mm of closest contact point to target
+        tip_mask = dists_sq <= (max(0.015, min_d + 0.025) ** 2)
+        if np.any(tip_mask):
+            return (
+                float(np.median(xs[tip_mask])), float(np.median(ys[tip_mask])),
+                float(np.median(nxs[tip_mask])), float(np.median(nys[tip_mask])),
+                float(np.median(mmxs[tip_mask])), float(np.median(mmys[tip_mask]))
+            )
+
+    # Check total spatial span
+    span = math.hypot(float(np.ptp(xs)), float(np.ptp(ys)))
+    # If cluster is small (< 40mm), the entire cluster is the fingertip!
+    if span < 0.040:
+        return (
+            float(np.median(xs)), float(np.median(ys)),
+            float(np.median(nxs)), float(np.median(nys)),
+            float(np.median(mmxs)), float(np.median(mmys))
+        )
+
+    # Hand/arm is present: compute 2D covariance to find pointing axis
+    mx, my = float(np.mean(xs)), float(np.mean(ys))
+    dx = xs - mx
+    dy = ys - my
+    cov = np.cov(dx, dy)
+    if np.all(np.isfinite(cov)):
+        evals, evecs = np.linalg.eigh(cov)
+        axis = evecs[:, np.argmax(evals)]  # [vx, vy]
+        proj = dx * axis[0] + dy * axis[1]
+        ortho = -dx * axis[1] + dy * axis[0]
+
+        # Evaluate lateral spread at both extremities
+        p75 = float(np.percentile(proj, 75))
+        p25 = float(np.percentile(proj, 25))
+        end1_mask = proj >= p75
+        end2_mask = proj <= p25
+
+        spread1 = float(np.std(ortho[end1_mask])) if np.sum(end1_mask) > 1 else 1e9
+        spread2 = float(np.std(ortho[end2_mask])) if np.sum(end2_mask) > 1 else 1e9
+
+        # Fingertip is the narrower end
+        if spread1 <= spread2:
+            max_p = float(np.max(proj))
+            tip_mask = proj >= (max_p - 0.025)
+        else:
+            min_p = float(np.min(proj))
+            tip_mask = proj <= (min_p + 0.025)
+
+        if np.any(tip_mask):
+            return (
+                float(np.median(xs[tip_mask])), float(np.median(ys[tip_mask])),
+                float(np.median(nxs[tip_mask])), float(np.median(nys[tip_mask])),
+                float(np.median(mmxs[tip_mask])), float(np.median(mmys[tip_mask]))
+            )
+
+    # Fallback to median
+    return (
+        float(np.median(xs)), float(np.median(ys)),
+        float(np.median(nxs)), float(np.median(nys)),
+        float(np.median(mmxs)), float(np.median(mmys))
+    )
+
+
 class FrameInterpolator:
     """
     Interpolates between real LiDAR frames (~10-15Hz) to provide smooth 30/60 FPS output.
@@ -353,6 +449,11 @@ class StageTracker:
         self.last_update_time = time.time()
         self.max_trail_points = 20
 
+    def reset(self):
+        self.tracks.clear()
+        self._next_id = 1
+        self.last_update_time = time.time()
+
     def update_config(self, config: TrackerConfig):
         self.config = config
         for track in self.tracks.values():
@@ -400,21 +501,26 @@ class StageTracker:
             wrist_mmx = float(np.median(mmxs))
             wrist_mmy = float(np.median(mmys))
 
-            # 2. LEADING_EDGE (point closest to screen perimeter)
+            # 2. FINGERTIP (geometric fingertip contact point)
+            tip_x, tip_y, tip_nx, tip_ny, tip_mmx, tip_mmy = extract_fingertip_coordinate(cluster_pts)
+            fingertip_proxy = (tip_x, tip_y)
+
+            # 3. LEADING_EDGE (point closest to screen perimeter)
             edge_pt = min(cluster_pts, key=lambda pt: min(pt.norm_x, 1.0 - pt.norm_x, pt.norm_y, 1.0 - pt.norm_y))
             leading_edge = (edge_pt.x, edge_pt.y)
 
-            # 3. FINGERTIP_PROXY
-            fingertip_proxy = (wrist_x, wrist_y)
-
             max_r = max(math.hypot(pt.x - wrist_x, pt.y - wrist_y) for pt in cluster_pts)
             if max_r <= self.config.max_cluster_radius_m:
-                anchor_mode = getattr(self.config, "touch_anchor_mode", "WRIST_CENTROID")
-                if anchor_mode == "LEADING_EDGE":
+                anchor_mode = getattr(self.config, "touch_anchor_mode", "FINGERTIP")
+                if anchor_mode in ("FINGERTIP", "FINGERTIP_PROXY"):
+                    cx, cy = tip_x, tip_y
+                    cn_x, cn_y = tip_nx, tip_ny
+                    cm_x, cm_y = tip_mmx, tip_mmy
+                elif anchor_mode == "LEADING_EDGE":
                     cx, cy = leading_edge
                     cn_x, cn_y = edge_pt.norm_x, edge_pt.norm_y
                     cm_x, cm_y = getattr(edge_pt, "mm_x", edge_pt.norm_x * 2000.0), getattr(edge_pt, "mm_y", edge_pt.norm_y * 1125.0)
-                else:
+                else:  # WRIST_CENTROID
                     cx, cy = wrist_x, wrist_y
                     cn_x, cn_y = wrist_nx, wrist_ny
                     cm_x, cm_y = wrist_mmx, wrist_mmy
@@ -773,6 +879,8 @@ class HandTracker:
     """
     def __init__(self, config: TrackerConfig):
         self.config = config
+        self.current_session_id: Optional[str] = None
+        self.current_generation: int = 0
         self.history: List[Tuple[float, float, float, float]] = []  # (x, y, z, timestamp)
         self.smoothed_position: Optional[Tuple[float, float, float]] = None
         self.last_valid_time: float = 0.0
@@ -803,11 +911,32 @@ class HandTracker:
         self,
         points: List[StagePoint],
         target_hint: Optional[Tuple[float, float]] = None,
-        interaction_box: Optional[Tuple[float, float, float, float]] = None
+        interaction_box: Optional[Tuple[float, float, float, float]] = None,
+        session_id: Optional[str] = None,
+        zone_revision: Optional[int] = None,
+        generation: Optional[int] = None
     ) -> HandObservation:
+        now_mono = time.monotonic()
         now = time.time()
+        if session_id != self.current_session_id or (generation is not None and generation != self.current_generation):
+            self.reset()
+            self.current_session_id = session_id
+            if generation is not None:
+                self.current_generation = generation
 
-        # 1. Filter points in interaction volume (excluding static background)
+        def _is_valid_cand(p: StagePoint) -> bool:
+            if not math.isfinite(p.x) or not math.isfinite(p.y):
+                return False
+            if getattr(p, "is_background", False):
+                return False
+            pt_ts = getattr(p, "timestamp", 0.0)
+            if pt_ts != 0.0:
+                age = now_mono - pt_ts
+                if age < 0.0 or age > 0.40:
+                    return False
+            return True
+
+        # 1. Filter points in interaction volume (excluding static background, non-finite, stale points)
         if interaction_box:
             min_bx = min(interaction_box[0], interaction_box[1])
             max_bx = max(interaction_box[0], interaction_box[1])
@@ -816,12 +945,12 @@ class HandTracker:
             cand_pts = [
                 p for p in points
                 if min_bx <= p.x <= max_bx and min_by <= p.y <= max_by
-                and not getattr(p, "is_background", False)
+                and _is_valid_cand(p)
             ]
         else:
             cand_pts = [
                 p for p in points
-                if p.inside_zone and not getattr(p, "is_background", False)
+                if p.inside_zone and _is_valid_cand(p)
             ]
 
         if not cand_pts:
@@ -1017,29 +1146,16 @@ class HandTracker:
             )
 
         # 5. Extract Touch Point (Fingertip)
-        if target_hint is not None:
-            sorted_by_hint = sorted(
-                chosen_pts,
-                key=lambda p: (p.x - target_hint[0])**2 + (p.y - target_hint[1])**2
-            )
-            top_k = sorted_by_hint[:min(3, len(sorted_by_hint))]
-            tip_x = float(np.median([p.x for p in top_k]))
-            tip_y = float(np.median([p.y for p in top_k]))
-            tip_z = float(np.median([p.z for p in top_k]))
-            touch_pt = (tip_x, tip_y, tip_z)
-        else:
-            sorted_by_z = sorted(chosen_pts, key=lambda p: abs(p.z))
-            top_k = sorted_by_z[:min(3, len(sorted_by_z))]
-            tip_x = float(np.median([p.x for p in top_k]))
-            tip_y = float(np.median([p.y for p in top_k]))
-            tip_z = float(np.median([p.z for p in top_k]))
-            touch_pt = (tip_x, tip_y, tip_z)
+        tip_x, tip_y, tip_nx, tip_ny, tip_mmx, tip_mmy = extract_fingertip_coordinate(
+            chosen_pts, target_hint=target_hint
+        )
+        touch_pt = (tip_x, tip_y, getattr(chosen_pts[0], "z", 0.05))
 
         touch_mode = getattr(self.config, "hand_touch_mode", "FINGERTIP")
         selected_pos = touch_pt if touch_mode == "FINGERTIP" else centroid
 
-        norm_x = float(np.median([p.norm_x for p in chosen_pts]))
-        norm_y = float(np.median([p.norm_y for p in chosen_pts]))
+        norm_x = tip_nx if touch_mode == "FINGERTIP" else float(np.median([p.norm_x for p in chosen_pts]))
+        norm_y = tip_ny if touch_mode == "FINGERTIP" else float(np.median([p.norm_y for p in chosen_pts]))
 
         # 6. Temporal Stabilization
         self.history.append((selected_pos[0], selected_pos[1], selected_pos[2], now))

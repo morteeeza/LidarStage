@@ -60,11 +60,11 @@ def cal_crc8(data: bytes, length: Optional[int] = None) -> int:
 
 @dataclass
 class RawPoint:
-    angle: float       # Degrees [0.0, 360.0)
-    distance: int      # Millimeters
-    intensity: int     # 0 - 255
-    timestamp_ns: int  # Host monotonic timestamp in nanoseconds
-    is_valid: bool     # True if distance > 0
+    angle: float                 # Degrees [0.0, 360.0)
+    distance: int                # Millimeters
+    intensity: int               # 0 - 255
+    timestamp_ns: int = 0        # Host monotonic timestamp in nanoseconds
+    is_valid: bool = True        # True if distance > 0
 
 
 @dataclass
@@ -236,29 +236,77 @@ class LdLidarPacketFramer:
         )
 
 
+@dataclass
+class FrameEnvelope:
+    points: List[RawPoint]
+    speed_hz: float
+    arrival_mono: float
+    session_id: Optional[str] = None
+    generation: int = 0
+
+
 class FrameAssembler:
     """
     Assembles raw packets into a coherent 360° laser scan revolution.
     Triggers when angle wraps from > 340° to < 20° (as in SDK AssemblePacket).
+    Guarantees arrival_mono monotonic timestamp and discards partial scans across session transitions.
     """
-    def __init__(self, on_frame: Optional[Callable[[List[RawPoint], float], None]] = None):
+    def __init__(
+        self,
+        on_frame: Optional[Callable[..., None]] = None,
+        get_session_meta: Optional[Callable[[], Tuple[Optional[str], int]]] = None
+    ):
         self.accumulated_points: List[RawPoint] = []
         self.last_angle: float = 0.0
         self.on_frame = on_frame
+        self.get_session_meta = get_session_meta
         self.current_speed_hz: float = 10.0
+        self.scan_session_id: Optional[str] = None
+        self.scan_generation: int = 0
+
+    def reset_scan(self):
+        """Discards in-flight partial scan on session or generation change."""
+        self.accumulated_points.clear()
+        self.last_angle = 0.0
+        self.scan_session_id = None
+        self.scan_generation = 0
 
     def add_packet(self, packet: DecodedPacket) -> Optional[List[RawPoint]]:
         self.current_speed_hz = packet.speed_dps / 360.0 if packet.speed_dps > 0 else 10.0
         completed_frame: Optional[List[RawPoint]] = None
 
+        if self.get_session_meta:
+            curr_sid, curr_gen = self.get_session_meta()
+            # If session or generation changed mid-scan, discard stale in-flight scan
+            if self.accumulated_points and (self.scan_generation != curr_gen or self.scan_session_id != curr_sid):
+                self.accumulated_points.clear()
+                self.scan_session_id = curr_sid
+                self.scan_generation = curr_gen
+            elif not self.accumulated_points:
+                self.scan_session_id = curr_sid
+                self.scan_generation = curr_gen
+
         for pt in packet.points:
             # Check 360° boundary transition: > 340 to < 20
             if pt.angle < 20.0 and self.last_angle > 340.0:
                 if len(self.accumulated_points) >= 100:  # Minimum reasonable point count for full scan
+                    arrival_mono = time.monotonic()
                     completed_frame = list(self.accumulated_points)
+                    env = FrameEnvelope(
+                        points=completed_frame,
+                        speed_hz=self.current_speed_hz,
+                        arrival_mono=arrival_mono,
+                        session_id=self.scan_session_id,
+                        generation=self.scan_generation
+                    )
                     if self.on_frame:
-                        self.on_frame(completed_frame, self.current_speed_hz)
+                        try:
+                            self.on_frame(env)
+                        except TypeError:
+                            self.on_frame(completed_frame, self.current_speed_hz)
                     self.accumulated_points.clear()
+                    if self.get_session_meta:
+                        self.scan_session_id, self.scan_generation = self.get_session_meta()
             self.accumulated_points.append(pt)
             self.last_angle = pt.angle
 

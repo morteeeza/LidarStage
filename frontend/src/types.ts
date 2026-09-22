@@ -142,6 +142,7 @@ export interface TrackData {
 
 export interface ZoneData {
   shape: 'RECTANGLE' | 'CIRCLE';
+  revision?: number;
   rect: [number, number, number, number];
   circle: [number, number, number];
   rotation: number;
@@ -166,6 +167,8 @@ export interface CalibrationPointData {
   physical_error_mm: number;
   is_validation: boolean;
   samples_count: number;
+  session_id?: string | null;
+  captured_at?: number;
 }
 
 export interface CalibrationMetricsData {
@@ -200,6 +203,8 @@ export interface HandObservationData {
 }
 
 export interface CalibrationSessionState {
+  session_id?: string | null;
+  generation?: number;
   active: boolean;
   mode: string;
   current_index: number;
@@ -333,6 +338,8 @@ export interface RecordingState {
 
 export interface LidarState {
   type: string;
+  server_instance_id?: string;
+  seq?: number;
   time: number;
   fps: number;
   latency_ms: number;

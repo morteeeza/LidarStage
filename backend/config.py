@@ -8,7 +8,8 @@ import json
 import os
 import shutil
 import tempfile
-from typing import Dict, Any, Optional, List
+import math
+from typing import Dict, Any, Optional, List, Tuple
 
 CONFIG_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lidarstage_config.json")
 
@@ -189,11 +190,115 @@ class CalibrationConfig:
     sensor_height_m: float = 3.0    # Ceiling height above interactive surface
     # Homography / Projective Matrix (9 numbers for 3x3 matrix)
     homography_matrix: Optional[List[float]] = None
+    local_warp: Optional[List[Dict[str, Any]]] = None
     calibration_mode: str = "4_POINT"
     calibration_quality: str = "PENDING"
     calibration_profile_name: str = "Default Setup"
     profile_fingerprint: str = ""
-    profile_status: str = "UNVERIFIED"  # "VALID", "INVALIDATED", "UNVERIFIED"
+    profile_status: str = "VALID"
+    zone_revision: int = 1
+
+    def normalize_and_validate_zone(self, stage_w: float = 2.0, stage_h: float = 1.125) -> Tuple[bool, List[str]]:
+        """
+        Validates and normalizes the interaction zone geometry:
+        - Enforces valid shape ('RECTANGLE' or 'CIRCLE')
+        - Ensures all numbers are finite and non-NaN, rejects non-finite or negative radius with ValueError
+        - Enforces min < max (swaps if inverted with warning)
+        - Enforces minimum span of 20mm (0.02m) with warning
+        - Only increments zone_revision if effective geometry for the active shape actually changed
+        Returns (is_valid, list_of_warning_messages)
+        """
+        warnings = []
+        old_shape = getattr(self, "zone_shape", None)
+        shape = str(old_shape or "RECTANGLE").upper().strip()
+        if shape not in ("RECTANGLE", "CIRCLE"):
+            warnings.append(f"Invalid zone shape '{shape}', defaulting to RECTANGLE.")
+            shape = "RECTANGLE"
+        self.zone_shape = shape
+
+        if shape == "RECTANGLE":
+            raw_input_geom = (shape, self.rect_min_x, self.rect_max_x, self.rect_min_y, self.rect_max_y)
+            try:
+                min_x = float(self.rect_min_x)
+                max_x = float(self.rect_max_x)
+                min_y = float(self.rect_min_y)
+                max_y = float(self.rect_max_y)
+            except (ValueError, TypeError):
+                raise ValueError("Rectangle bounds must be valid numbers")
+
+            if not (math.isfinite(min_x) and math.isfinite(max_x) and math.isfinite(min_y) and math.isfinite(max_y)):
+                raise ValueError("Rectangle bounds must be finite numbers")
+
+            # Swap if inverted
+            if min_x > max_x:
+                min_x, max_x = max_x, min_x
+                warnings.append(f"Normalized inverted X bounds to [{min_x:.3f}, {max_x:.3f}].")
+            if min_y > max_y:
+                min_y, max_y = max_y, min_y
+                warnings.append(f"Normalized inverted Y bounds to [{min_y:.3f}, {max_y:.3f}].")
+
+            # Minimum span check (at least 20mm = 0.02m)
+            if (max_x - min_x) < 0.02:
+                cx = (min_x + max_x) / 2.0
+                min_x, max_x = cx - 0.01, cx + 0.01
+                warnings.append("Clamped rectangle width to minimum 20mm span.")
+            if (max_y - min_y) < 0.02:
+                cy = (min_y + max_y) / 2.0
+                min_y, max_y = cy - 0.01, cy + 0.01
+                warnings.append("Clamped rectangle height to minimum 20mm span.")
+
+            new_min_x = round(min_x, 4)
+            new_max_x = round(max_x, 4)
+            new_min_y = round(min_y, 4)
+            new_max_y = round(max_y, 4)
+            self.rect_min_x = new_min_x
+            self.rect_max_x = new_max_x
+            self.rect_min_y = new_min_y
+            self.rect_max_y = new_max_y
+            new_geom = (shape, new_min_x, new_max_x, new_min_y, new_max_y)
+
+            last_geom = getattr(self, "_last_effective_geom", None)
+            changed = (last_geom != new_geom) if last_geom is not None else (raw_input_geom != new_geom)
+
+            if changed:
+                self.zone_revision = getattr(self, "zone_revision", 0) + 1
+            self._last_effective_geom = new_geom
+
+        elif shape == "CIRCLE":
+            raw_input_geom = (shape, self.circle_center_x, self.circle_center_y, self.circle_radius)
+            try:
+                cx = float(self.circle_center_x)
+                cy = float(self.circle_center_y)
+                r = float(self.circle_radius)
+            except (ValueError, TypeError):
+                raise ValueError("Circle parameters must be valid numbers")
+
+            if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(r)):
+                raise ValueError("Circle parameters must be finite numbers")
+
+            if r <= 0.0:
+                raise ValueError("Circle radius must be strictly positive")
+
+            if r < 0.01:
+                r = 0.01
+                warnings.append("Clamped circle radius to minimum 10mm (20mm diameter).")
+
+            new_cx = round(cx, 4)
+            new_cy = round(cy, 4)
+            new_r = round(r, 4)
+            self.circle_center_x = new_cx
+            self.circle_center_y = new_cy
+            self.circle_radius = new_r
+            new_geom = (shape, new_cx, new_cy, new_r)
+
+            last_geom = getattr(self, "_last_effective_geom", None)
+            changed = (last_geom != new_geom) if last_geom is not None else (raw_input_geom != new_geom)
+
+            if changed:
+                self.zone_revision = getattr(self, "zone_revision", 0) + 1
+            self._last_effective_geom = new_geom
+
+        return len(warnings) == 0, warnings
 
 
 @dataclass
@@ -209,7 +314,7 @@ class TrackerConfig:
     cluster_distance_m: float = 0.35 # Max distance to join points into a person blob
     min_cluster_points: int = 4      # Minimum points to form a valid entity
     max_cluster_radius_m: float = 0.8# Max spatial spread of a single person
-    smoothing_factor: float = 0.3    # Exponential filter (0: infinite history, 1: instantaneous)
+    smoothing_factor: float = 0.45   # Exponential filter (0: infinite history, 1: instantaneous)
     max_missed_frames: int = 5       # Frames to persist track before declaring lost
     association_max_distance_m: float = 0.6  # Max gating distance for track association
     dwell_time_trigger_sec: float = 1.2      # Dwell time to fire trigger event
@@ -221,7 +326,7 @@ class TrackerConfig:
     max_hand_spread_m: float = 0.22              # Maximum allowable hand spread/radius
     hand_touch_mode: str = "FINGERTIP"           # "FINGERTIP" (closest to interaction plane) or "CENTROID"
     # Multi-touch and Touch Anchors
-    touch_anchor_mode: str = "WRIST_CENTROID"    # "WRIST_CENTROID", "LEADING_EDGE", "FINGERTIP_PROXY"
+    touch_anchor_mode: str = "FINGERTIP"         # "FINGERTIP", "WRIST_CENTROID", "LEADING_EDGE", "FINGERTIP_PROXY"
     confirmation_frames: int = 2                 # Number of frames to confirm touch before touch_down
     lost_timeout_sec: float = 0.25               # Max timeout in seconds before firing touch_up (reduced flicker)
     # DBSCAN clustering parameters (Phase 2)
@@ -542,15 +647,23 @@ def load_config(path: str = CONFIG_FILE_PATH) -> AppConfig:
 
 
 def save_config(cfg: AppConfig, path: str = CONFIG_FILE_PATH) -> bool:
-    """Atomic file write with tempfile replacement to guarantee zero corruption."""
+    """Atomic file write with tempfile replacement and fsync to guarantee zero corruption."""
+    temp_path = None
     try:
         dir_name = os.path.dirname(os.path.abspath(path))
         os.makedirs(dir_name, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", dir=dir_name, delete=False, encoding="utf-8") as tf:
             json.dump(cfg.to_dict(), tf, indent=2)
+            tf.flush()
+            os.fsync(tf.fileno())
             temp_path = tf.name
-        shutil.move(temp_path, path)
+        os.replace(temp_path, path)
         return True
     except Exception as e:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
         print(f"[Config] Error saving config to {path}: {e}")
         return False

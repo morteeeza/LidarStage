@@ -38,6 +38,8 @@ class CalibrationPoint:
     physical_error_mm: float = 0.0  # Residual error in physical millimeters
     is_validation: bool = False     # If True, evaluated for quality but excluded from fitting
     samples_count: int = 0
+    session_id: Optional[str] = None
+    captured_at: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -84,9 +86,9 @@ class LocalGridWarp:
         self,
         control_points: Optional[Any] = None,
         residuals: Optional[List[Tuple[float, float]]] = None,
-        influence_radius: float = 0.15
+        influence_radius: float = 0.45
     ):
-        if control_points and isinstance(control_points[0], (tuple, list)) and residuals is not None:
+        if control_points is not None and residuals is not None:
             self.points = [
                 {"u": float(pt[0]), "v": float(pt[1]), "du": float(res[0]), "dv": float(res[1])}
                 for pt, res in zip(control_points, residuals)
@@ -413,6 +415,11 @@ def check_geometric_degeneracy(
     if n < 4:
         return False, f"Insufficient calibration points ({n} < 4 required)."
 
+    # 0. Numerical validity check
+    for i, pt in enumerate(src_points):
+        if not (math.isfinite(pt[0]) and math.isfinite(pt[1])):
+            return False, f"Point {i+1} contains non-finite coordinates ({pt[0]}, {pt[1]})."
+
     # 1. Check minimum distance between any pair of points
     for i in range(n):
         for j in range(i + 1, n):
@@ -496,6 +503,8 @@ class MultiFrameSampleAccumulator:
         self._filtered_coord = None
 
     def feed(self, x: float, y: float, now: Optional[float] = None) -> bool:
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return False
         t = now if now is not None else time.time()
         self.samples.append((x, y, t))
 
@@ -622,6 +631,8 @@ class CalibrationSession:
     }
 
     def __init__(self):
+        self.session_id: Optional[str] = None
+        self.generation: int = 0
         self.mode = "4_POINT"
         self.points: List[CalibrationPoint] = []
         self.current_point_index = 0
@@ -662,6 +673,9 @@ class CalibrationSession:
         display_height_mm: float = 1125.0,
         tolerances: Optional[Dict[str, float]] = None
     ):
+        import uuid
+        self.generation += 1
+        self.session_id = uuid.uuid4().hex[:8]
         self.mode = mode if (mode in self.GRID_MODES or mode == "AUTO_GRID") else "4_POINT"
         self.res_width = max(100, res_width)
         self.res_height = max(100, res_height)
@@ -689,12 +703,19 @@ class CalibrationSession:
         self.hand_cluster_points = []
 
     def cancel(self):
+        self.generation += 1
+        self.session_id = None
         self.is_active = False
         self.is_completed = False
+        self.points.clear()
+        self.current_point_index = 0
+        self.homography_matrix = None
+        self.local_warp = None
+        self.metrics = CalibrationMetrics()
         self.stability.reset()
         self.live_candidate = None
-        self.rejection_reason = "WAITING_FOR_HAND"
-        self.hand_cluster_points = []
+        self.rejection_reason = "CANCELLED"
+        self.hand_cluster_points.clear()
 
     def _generate_targets(self, mode: str, w: int, h: int) -> List[CalibrationPoint]:
         """
@@ -948,6 +969,8 @@ class CalibrationSession:
         pt.captured_sensor_x = round(coord[0], 4)
         pt.captured_sensor_y = round(coord[1], 4)
         pt.samples_count = max(1, len(self.stability.samples))
+        pt.session_id = self.session_id
+        pt.captured_at = time.time()
 
         self.stability.reset()
         self.live_candidate = None
@@ -986,7 +1009,13 @@ class CalibrationSession:
         Computes Homography matrix using DLT on captured fitting points,
         computes residual errors, runs validation points, and assesses quality.
         """
-        captured_pts = [p for p in self.points if p.captured]
+        captured_pts = [
+            p for p in self.points
+            if p.captured
+            and (self.session_id is None or p.session_id is None or p.session_id == self.session_id)
+            and math.isfinite(p.captured_sensor_x)
+            and math.isfinite(p.captured_sensor_y)
+        ]
         fit_pts = [p for p in captured_pts if not p.is_validation]
         val_pts = [p for p in captured_pts if p.is_validation]
 
@@ -1024,11 +1053,17 @@ class CalibrationSession:
         src_arr = np.array(src_coords, dtype=np.float64)
         dst_arr = np.array([(p.norm_x, p.norm_y) for p in fit_pts], dtype=np.float64)
 
-        # Compute Homography with robust RANSAC outlier rejection
-        H, inlier_mask = compute_homography_ransac(src_arr, dst_arr)
+        # 1. Primary: Direct Linear Transformation (DLT) across all captured points
+        H = compute_homography_dlt(src_arr, dst_arr)
+        if H is not None and not np.isnan(H).any():
+            # Non-linear refinement on all points for sub-pixel accuracy
+            H_lm = _refine_homography_lm(H, src_arr, dst_arr)
+            if H_lm is not None and not np.isnan(H_lm).any():
+                H = H_lm
+
+        # 2. Fallback: RANSAC outlier rejection if DLT has degeneracy
         if H is None or np.isnan(H).any():
-            # Fallback to direct DLT or affine
-            H = compute_homography_dlt(src_arr, dst_arr)
+            H, inlier_mask = compute_homography_ransac(src_arr, dst_arr)
             if H is None or np.isnan(H).any():
                 H = compute_affine(src_arr, dst_arr)
 
@@ -1042,13 +1077,26 @@ class CalibrationSession:
 
         self.homography_matrix = [float(v) for v in H.flatten()]
 
-        # Evaluate pixel and physical millimeter errors for all captured points
+        # Precompute target residuals for Local Grid Warp (IDW interpolation)
+        warp_pts: List[Dict[str, Any]] = []
+        for pt in fit_pts:
+            raw_pt = np.array([[pt.captured_sensor_x, pt.captured_sensor_y]], dtype=np.float64)
+            projected = apply_transform(H, raw_pt)[0]
+            warp_pts.append({
+                "u": pt.norm_x,
+                "v": pt.norm_y,
+                "du": pt.norm_x - float(projected[0]),
+                "dv": pt.norm_y - float(projected[1])
+            })
+
+        self.local_warp = LocalGridWarp(warp_pts, influence_radius=0.45)
+
+        # Evaluate pixel and physical millimeter errors for all captured points (post-warp true residuals)
         pixel_errors = []
         mm_errors = []
         val_pixel_errors = []
         val_mm_errors = []
         error_map: List[Dict[str, Any]] = []
-        warp_pts: List[Dict[str, Any]] = []
 
         mm_per_px_x = self.display_width_mm / max(1, self.res_width)
         mm_per_px_y = self.display_height_mm / max(1, self.res_height)
@@ -1056,9 +1104,13 @@ class CalibrationSession:
         for pt in captured_pts:
             raw_pt = np.array([[pt.captured_sensor_x, pt.captured_sensor_y]], dtype=np.float64)
             projected = apply_transform(H, raw_pt)[0]
+            if self.local_warp:
+                proj_u, proj_v = self.local_warp.apply(float(projected[0]), float(projected[1]))
+            else:
+                proj_u, proj_v = float(projected[0]), float(projected[1])
 
-            proj_px_x = projected[0] * (self.res_width - 1)
-            proj_px_y = projected[1] * (self.res_height - 1)
+            proj_px_x = proj_u * (self.res_width - 1)
+            proj_px_y = proj_v * (self.res_height - 1)
 
             px_err = math.hypot(proj_px_x - pt.screen_x, proj_px_y - pt.screen_y)
             mm_err = math.hypot((proj_px_x - pt.screen_x) * mm_per_px_x, (proj_px_y - pt.screen_y) * mm_per_px_y)
@@ -1071,9 +1123,9 @@ class CalibrationSession:
                 "name": pt.name,
                 "is_validation": pt.is_validation,
                 "target_norm": [pt.norm_x, pt.norm_y],
-                "actual_norm": [round(float(projected[0]), 4), round(float(projected[1]), 4)],
+                "actual_norm": [round(float(proj_u), 4), round(float(proj_v), 4)],
                 "target_mm": [round(pt.norm_x * self.display_width_mm, 1), round(pt.norm_y * self.display_height_mm, 1)],
-                "actual_mm": [round(float(projected[0]) * self.display_width_mm, 1), round(float(projected[1]) * self.display_height_mm, 1)],
+                "actual_mm": [round(float(proj_u) * self.display_width_mm, 1), round(float(proj_v) * self.display_height_mm, 1)],
                 "error_mm": pt.physical_error_mm,
                 "error_px": pt.pixel_error,
                 "vector_px": [round(proj_px_x - pt.screen_x, 1), round(proj_px_y - pt.screen_y, 1)]
@@ -1085,15 +1137,6 @@ class CalibrationSession:
             else:
                 pixel_errors.append(px_err)
                 mm_errors.append(mm_err)
-                # Store fitting target residual for local non-linear warp grid
-                warp_pts.append({
-                    "u": pt.norm_x,
-                    "v": pt.norm_y,
-                    "du": pt.norm_x - float(projected[0]),
-                    "dv": pt.norm_y - float(projected[1])
-                })
-
-        self.local_warp = LocalGridWarp(warp_pts)
 
         mean_px = float(np.mean(pixel_errors)) if pixel_errors else 0.0
         max_px = float(np.max(pixel_errors)) if pixel_errors else 0.0
@@ -1163,6 +1206,8 @@ class CalibrationSession:
 
     def to_state_dict(self) -> Dict[str, Any]:
         return {
+            "session_id": self.session_id,
+            "generation": getattr(self, "generation", 0),
             "active": self.is_active,
             "mode": self.mode,
             "current_index": self.current_point_index,
@@ -1172,6 +1217,7 @@ class CalibrationSession:
             "metrics": self.metrics.to_dict(),
             "has_matrix": self.homography_matrix is not None,
             "homography": self.homography_matrix,
+            "local_warp": self.local_warp.to_dict() if self.local_warp else [],
             "progress": round(self.stability.progress, 2),
             "live_candidate": [round(self.live_candidate[0], 3), round(self.live_candidate[1], 3)] if self.live_candidate else None,
             "can_capture": self.can_capture,
@@ -1376,6 +1422,7 @@ class ProfileManager:
         cal_data = data.get("calibration", {})
         cal = CalibrationConfig(
             homography_matrix=cal_data.get("homography_matrix"),
+            local_warp=cal_data.get("local_warp"),
             calibration_mode=cal_data.get("mode", "4_POINT"),
             calibration_quality=cal_data.get("metrics", {}).get("quality", "PENDING"),
             calibration_profile_name=name,

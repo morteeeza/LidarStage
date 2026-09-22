@@ -17,6 +17,7 @@ import {
   HelpCircle,
   Award,
   Sparkles,
+  MousePointer,
 } from 'lucide-react';
 
 interface CalibrationViewProps {
@@ -35,12 +36,15 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   onOpenOutputWindow,
 }) => {
   const session = state?.calibration_session;
-  const [selectedMode, setSelectedMode] = useState<string>('4_POINT');
+  const [selectedMode, setSelectedMode] = useState<string>('9_POINT');
   const [profileNameInput, setProfileNameInput] = useState<string>('Main LED Wall');
   const [showSaveModal, setShowSaveModal] = useState<boolean>(false);
   const [selectedProfileToLoad, setSelectedProfileToLoad] = useState<string>('');
   const [setupWarnings, setSetupWarnings] = useState<string[]>([]);
+  const [rightTab, setRightTab] = useState<'test' | 'profiles'>('test');
   const calCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const testCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastSessionIdRef = useRef<string | null>(null);
 
   const dispWidthM = config ? (
     config.display.unit === 'mm' ? config.display.physical_width / 1000 :
@@ -79,7 +83,27 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
 
   // Real-time Canvas Rendering for Target Calibration & Hand Reticle
   useEffect(() => {
-    if (!session?.active) return;
+    if (!session?.active) {
+      const canvas = calCanvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+      }
+      return;
+    }
+
+    if (session?.session_id && session.session_id !== lastSessionIdRef.current) {
+      lastSessionIdRef.current = session.session_id;
+      const canvas = calCanvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+      }
+    }
     let animId: number;
 
     const render = () => {
@@ -140,9 +164,34 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
         padTop - 14
       );
 
-      // Draw Top Mount Sensor Puck indicator
-      const puckX = padX + screenW / 2;
-      const puckY = padTop - 20;
+      // Draw LiDAR Mount Puck Indicator dynamically according to sensor mount position
+      const mountPos = config?.sensor?.mount_position || 'TOP';
+      let puckX = padX + screenW / 2;
+      let puckY = padTop - 18;
+      let puckLabel = `LiDAR Mount (${mountPos})`;
+      let labelAlign: CanvasTextAlign = 'left';
+      let labelX = puckX + 10;
+      let labelY = puckY + 3;
+
+      if (mountPos === 'BOTTOM') {
+        puckX = padX + screenW / 2;
+        puckY = padTop + screenH + 18;
+        labelX = puckX + 10;
+        labelY = puckY + 3;
+      } else if (mountPos === 'LEFT') {
+        puckX = padX - 18;
+        puckY = padTop + screenH / 2;
+        labelAlign = 'center';
+        labelX = puckX;
+        labelY = puckY - 10;
+      } else if (mountPos === 'RIGHT') {
+        puckX = padX + screenW + 18;
+        puckY = padTop + screenH / 2;
+        labelAlign = 'center';
+        labelX = puckX;
+        labelY = puckY - 10;
+      }
+
       ctx.beginPath();
       ctx.arc(puckX, puckY, 6, 0, Math.PI * 2);
       ctx.fillStyle = '#00ffaa';
@@ -153,8 +202,8 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
 
       ctx.font = 'bold 9px "JetBrains Mono", monospace';
       ctx.fillStyle = '#00ffaa';
-      ctx.textAlign = 'left';
-      ctx.fillText('LiDAR Mount (Top)', puckX + 10, puckY + 3);
+      ctx.textAlign = labelAlign;
+      ctx.fillText(puckLabel, labelX, labelY);
 
       // Draw raw / stage point cloud overlay
       if (state?.points && state.points.length > 0) {
@@ -255,8 +304,8 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
       if (handPoints && handPoints.length > 0) {
         ctx.fillStyle = 'rgba(236, 72, 153, 0.75)'; // vibrant fuchsia for hand cluster points
         for (const hp of handPoints) {
-          const hu = (hp[0] + dispWidthM / 2) / dispWidthM;
-          const hv = (dispHeightM / 2 - hp[1]) / dispHeightM;
+          const hu = Math.max(0, Math.min(1, (hp[0] + dispWidthM / 2) / dispWidthM));
+          const hv = Math.max(0, Math.min(1, (dispHeightM / 2 - hp[1]) / dispHeightM));
           const hpx = padX + hu * screenW;
           const hpy = padTop + hv * screenH;
           ctx.beginPath();
@@ -269,8 +318,8 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
       if (session.recent_samples && session.recent_samples.length > 0) {
         ctx.fillStyle = session.phase === 'STABLE_LOCKED' ? 'rgba(0, 255, 170, 0.65)' : 'rgba(56, 189, 248, 0.55)';
         for (const s of session.recent_samples) {
-          const su = (s[0] + dispWidthM / 2) / dispWidthM;
-          const sv = (dispHeightM / 2 - s[1]) / dispHeightM;
+          const su = Math.max(0, Math.min(1, (s[0] + dispWidthM / 2) / dispWidthM));
+          const sv = Math.max(0, Math.min(1, (dispHeightM / 2 - s[1]) / dispHeightM));
           const sx = padX + su * screenW;
           const sy = padTop + sv * screenH;
           ctx.beginPath();
@@ -282,8 +331,8 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
       // Draw Hand Centroid if available and separate from touch point
       if (state?.hand_observation?.centroid) {
         const [cx, cy] = state.hand_observation.centroid;
-        const cu = (cx + dispWidthM / 2) / dispWidthM;
-        const cv = (dispHeightM / 2 - cy) / dispHeightM;
+        const cu = Math.max(0, Math.min(1, (cx + dispWidthM / 2) / dispWidthM));
+        const cv = Math.max(0, Math.min(1, (dispHeightM / 2 - cy) / dispHeightM));
         const cpx = padX + cu * screenW;
         const cpy = padTop + cv * screenH;
 
@@ -304,8 +353,9 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
       // Draw Live Candidate Hand Reticle (Fingertip / Touch Point)
       if (session.live_candidate) {
         const [candX, candY] = session.live_candidate;
-        const u = (candX + dispWidthM / 2) / dispWidthM;
-        const v = (dispHeightM / 2 - candY) / dispHeightM;
+        // Transform stage coordinates (meters, center origin) directly into monitor display normalized [0..1]
+        const u = Math.max(0, Math.min(1, (candX + dispWidthM / 2) / dispWidthM));
+        const v = Math.max(0, Math.min(1, (dispHeightM / 2 - candY) / dispHeightM));
         const hx = padX + u * screenW;
         const hy = padTop + v * screenH;
 
@@ -418,6 +468,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     animId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(animId);
   }, [
+    session?.session_id,
     session?.active,
     session?.current_index,
     session?.points,
@@ -435,6 +486,181 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     dispWidthM,
     dispHeightM,
   ]);
+
+  // Real-time canvas rendering for Live Touch Alignment Verification
+  useEffect(() => {
+    if (session?.active || rightTab !== 'test') return;
+    let animId: number;
+
+    const renderTest = () => {
+      const canvas = testCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      if (canvas.width !== rect.width * dpr || canvas.height !== rect.height * dpr) {
+        canvas.width = rect.width * dpr;
+        canvas.height = rect.height * dpr;
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+
+      const w = rect.width;
+      const h = rect.height;
+
+      // Clear background
+      ctx.fillStyle = '#06080d';
+      ctx.fillRect(0, 0, w, h);
+
+      const padX = 24;
+      const padTop = 32;
+      const padBottom = 24;
+      const screenW = w - padX * 2;
+      const screenH = h - padTop - padBottom;
+
+      // Draw screen boundary
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.04)';
+      ctx.fillRect(padX, padTop, screenW, screenH);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(padX, padTop, screenW, screenH);
+
+      // Grid lines
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
+      const step = 40;
+      for (let x = padX; x <= padX + screenW; x += step) {
+        ctx.beginPath(); ctx.moveTo(x, padTop); ctx.lineTo(x, padTop + screenH); ctx.stroke();
+      }
+      for (let y = padTop; y <= padTop + screenH; y += step) {
+        ctx.beginPath(); ctx.moveTo(padX, y); ctx.lineTo(padX + screenW, y); ctx.stroke();
+      }
+
+      // Verification Target Crosshairs: TL, TR, Center, BL, BR
+      const targets = [
+        { name: 'Top-Left', nx: 0.06, ny: 0.06 },
+        { name: 'Top-Right', nx: 0.94, ny: 0.06 },
+        { name: 'Center', nx: 0.50, ny: 0.50 },
+        { name: 'Bottom-Left', nx: 0.06, ny: 0.94 },
+        { name: 'Bottom-Right', nx: 0.94, ny: 0.94 },
+      ];
+
+      const activeTrack = state?.tracks && state.tracks.length > 0 ? state.tracks[0] : null;
+
+      // Draw targets
+      for (const tgt of targets) {
+        const tx = padX + tgt.nx * screenW;
+        const ty = padTop + tgt.ny * screenH;
+
+        let isTouched = false;
+        let distMm = 999;
+        if (activeTrack) {
+          const dX_mm = (activeTrack.norm_x - tgt.nx) * dispWidthM * 1000;
+          const dY_mm = (activeTrack.norm_y - tgt.ny) * dispHeightM * 1000;
+          distMm = Math.hypot(dX_mm, dY_mm);
+          if (distMm < 30) isTouched = true;
+        }
+
+        const col = isTouched ? '#00ffaa' : 'rgba(255, 255, 255, 0.35)';
+        ctx.strokeStyle = col;
+        ctx.lineWidth = isTouched ? 2 : 1;
+        ctx.beginPath();
+        ctx.arc(tx, ty, isTouched ? 16 : 10, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(tx - 6, ty); ctx.lineTo(tx + 6, ty);
+        ctx.moveTo(tx, ty - 6); ctx.lineTo(tx, ty + 6);
+        ctx.stroke();
+
+        ctx.fillStyle = col;
+        ctx.font = 'bold 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(isTouched ? `${tgt.name}: ${distMm.toFixed(1)}mm ✓` : tgt.name, tx, ty - 12);
+      }
+
+      // Draw active tracked touch point
+      if (activeTrack) {
+        const hx = padX + activeTrack.norm_x * screenW;
+        const hy = padTop + activeTrack.norm_y * screenH;
+
+        // Precision crosshairs
+        ctx.strokeStyle = '#00ffaa';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(hx - 22, hy); ctx.lineTo(hx + 22, hy);
+        ctx.moveTo(hx, hy - 22); ctx.lineTo(hx, hy + 22);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(hx, hy, 12, 0, Math.PI * 2);
+        ctx.strokeStyle = '#00ffaa';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+
+        // Label tag
+        const pxX = Math.round(activeTrack.norm_x * (config?.display.resolution_width || 1920));
+        const pxY = Math.round(activeTrack.norm_y * (config?.display.resolution_height || 1080));
+        const mmX = Math.round(activeTrack.norm_x * dispWidthM * 1000);
+        const mmY = Math.round(activeTrack.norm_y * dispHeightM * 1000);
+
+        ctx.fillStyle = 'rgba(10, 15, 25, 0.92)';
+        ctx.strokeStyle = '#00ffaa';
+        ctx.lineWidth = 1;
+        const tagW = 200;
+        const tagH = 34;
+        const tagX = Math.max(padX, Math.min(padX + screenW - tagW, hx - tagW / 2));
+        const tagY = hy > padTop + screenH / 2 ? hy - 46 : hy + 18;
+
+        ctx.fillRect(tagX, tagY, tagW, tagH);
+        ctx.strokeRect(tagX, tagY, tagW, tagH);
+
+        ctx.fillStyle = '#00ffaa';
+        ctx.font = 'bold 10px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`TOUCH: ${pxX}px, ${pxY}px`, tagX + tagW / 2, tagY + 14);
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '9px "JetBrains Mono", monospace';
+        ctx.fillText(`Wall: ${mmX}mm, ${mmY}mm [1:1 Precision]`, tagX + tagW / 2, tagY + 27);
+      } else {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.font = '12px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Touch your monitor with your finger to test 1:1 touch alignment', padX + screenW / 2, padTop + screenH / 2);
+      }
+
+      ctx.restore();
+      animId = requestAnimationFrame(renderTest);
+    };
+
+    animId = requestAnimationFrame(renderTest);
+    return () => cancelAnimationFrame(animId);
+  }, [rightTab, session?.active, state?.tracks, dispWidthM, dispHeightM, config?.display]);
+
+  const handleToggleTouchAnchorMode = () => {
+    if (!config) return;
+    const currentMode = config.tracker.touch_anchor_mode || 'FINGERTIP';
+    const nextMode = currentMode === 'FINGERTIP' ? 'WRIST_CENTROID' : 'FINGERTIP';
+    onSendCommand({
+      action: 'update_config',
+      config: {
+        ...config,
+        tracker: {
+          ...config.tracker,
+          touch_anchor_mode: nextMode,
+        },
+      },
+    });
+  };
 
   const handleApplyMonitorPreset = () => {
     if (!config) return;
@@ -483,6 +709,14 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
 
   const handleStartCalibration = () => {
     if (!config) return;
+    lastSessionIdRef.current = null;
+    const canvas = calCanvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    }
     onSendCommand({
       action: 'cal_start',
       mode: selectedMode,
@@ -532,6 +766,14 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   };
 
   const handleCancelCalibration = () => {
+    lastSessionIdRef.current = null;
+    const canvas = calCanvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    }
     onSendCommand({ action: 'cal_cancel' });
   };
 
@@ -1249,7 +1491,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
           <div
             style={{
               backgroundColor: 'var(--bg-surface)',
-              padding: 24,
+              padding: 20,
               borderRadius: 12,
               border: '1px solid var(--border-subtle)',
               display: 'flex',
@@ -1257,88 +1499,172 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
               gap: 16,
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ fontSize: 16, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}>
-                <FolderOpen size={16} color="#38bdf8" /> Saved Profiles
-              </h3>
-              <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{profiles.length} Profiles</span>
+            {/* Tab Header: Live Touch Test vs Saved Profiles */}
+            <div style={{ display: 'flex', gap: 8, borderBottom: '1px solid var(--border-subtle)', paddingBottom: 10 }}>
+              <button
+                onClick={() => setRightTab('test')}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '8px 14px',
+                  borderRadius: 6,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  backgroundColor: rightTab === 'test' ? 'var(--accent-cyan)' : 'transparent',
+                  color: rightTab === 'test' ? '#000' : 'var(--text-secondary)',
+                  border: 'none',
+                  cursor: 'pointer',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                <Crosshair size={14} /> 1:1 Touch Verification
+              </button>
+              <button
+                onClick={() => setRightTab('profiles')}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '8px 14px',
+                  borderRadius: 6,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  backgroundColor: rightTab === 'profiles' ? 'var(--accent-cyan)' : 'transparent',
+                  color: rightTab === 'profiles' ? '#000' : 'var(--text-secondary)',
+                  border: 'none',
+                  cursor: 'pointer',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                <FolderOpen size={14} /> Saved Profiles ({profiles.length})
+              </button>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: 500, overflowY: 'auto' }}>
-              {profiles.length === 0 ? (
-                <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
-                  No saved profiles yet. Complete calibration and click Accept to save.
-                </div>
-              ) : (
-                profiles.map((p) => (
-                  <div
-                    key={p.name}
+            {rightTab === 'test' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: '#fff', display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <MousePointer size={14} color="#00ffaa" />
+                    <span>Real-time Monitor Touch Alignment</span>
+                  </div>
+                  <button
+                    onClick={handleToggleTouchAnchorMode}
+                    title="Toggle between Fingertip mode (tip of hand cluster) and Wrist/Palm Centroid"
                     style={{
-                      padding: 14,
-                      borderRadius: 8,
-                      backgroundColor: 'var(--bg-base)',
-                      border: '1px solid var(--border-subtle)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 8,
+                      padding: '4px 10px',
+                      borderRadius: 6,
+                      fontSize: 11,
+                      fontWeight: 600,
+                      backgroundColor: (config?.tracker.touch_anchor_mode || 'FINGERTIP') === 'FINGERTIP' ? 'rgba(0, 255, 170, 0.15)' : 'rgba(56, 189, 248, 0.15)',
+                      color: (config?.tracker.touch_anchor_mode || 'FINGERTIP') === 'FINGERTIP' ? '#00ffaa' : '#38bdf8',
+                      border: `1px solid ${(config?.tracker.touch_anchor_mode || 'FINGERTIP') === 'FINGERTIP' ? '#00ffaa' : '#38bdf8'}`,
+                      cursor: 'pointer',
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontWeight: 700, fontSize: 14, color: '#fff' }}>{p.name}</span>
-                      <span
-                        style={{
-                          fontSize: 10,
-                          fontWeight: 700,
-                          padding: '2px 8px',
-                          borderRadius: 4,
-                          color: qualityColor(p.quality),
-                          border: `1px solid ${qualityColor(p.quality)}`,
-                        }}
-                      >
-                        {p.quality}
-                      </span>
-                    </div>
+                    Anchor: {config?.tracker.touch_anchor_mode || 'FINGERTIP'}
+                  </button>
+                </div>
 
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)' }} className="mono">
-                      <span>{p.res_width}×{p.res_height} px</span>
-                      <span>{(p.width_mm / 1000).toFixed(2)}m × {(p.height_mm / 1000).toFixed(2)}m</span>
-                      <span>Err: {p.mean_pixel_error}px</span>
-                    </div>
+                {/* Canvas representation */}
+                <div
+                  style={{
+                    position: 'relative',
+                    width: '100%',
+                    height: 320,
+                    backgroundColor: '#06080d',
+                    borderRadius: 8,
+                    overflow: 'hidden',
+                    border: '1px solid var(--border-strong)',
+                  }}
+                >
+                  <canvas
+                    ref={testCanvasRef}
+                    style={{ width: '100%', height: '100%', display: 'block' }}
+                  />
+                </div>
 
-                    <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                      <button
-                        onClick={() => handleLoadProfile(p.name)}
-                        style={{
-                          flex: 1,
-                          padding: '6px 10px',
-                          borderRadius: 6,
-                          backgroundColor: 'var(--bg-surface-active)',
-                          border: '1px solid var(--border-subtle)',
-                          fontSize: 11,
-                          fontWeight: 600,
-                          color: 'var(--accent-cyan)',
-                        }}
-                      >
-                        Load Profile
-                      </button>
-                      <button
-                        onClick={() => handleDeleteProfile(p.name)}
-                        style={{
-                          padding: '6px 10px',
-                          borderRadius: 6,
-                          backgroundColor: 'transparent',
-                          border: '1px solid var(--border-subtle)',
-                          fontSize: 11,
-                          color: 'var(--text-tertiary)',
-                        }}
-                      >
-                        Delete
-                      </button>
-                    </div>
+                <div style={{ padding: 12, backgroundColor: 'var(--bg-base)', borderRadius: 8, border: '1px solid var(--border-subtle)', fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                  🎯 <strong>1:1 Precision Check:</strong> Touch each target (corners and center) directly on your physical screen. The target will turn <strong style={{ color: '#00ffaa' }}>green</strong> with distance error in millimeters when your finger matches the screen coordinates.
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: 500, overflowY: 'auto' }}>
+                {profiles.length === 0 ? (
+                  <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
+                    No saved profiles yet. Complete calibration and click Accept to save.
                   </div>
-                ))
-              )}
-            </div>
+                ) : (
+                  profiles.map((p) => (
+                    <div
+                      key={p.name}
+                      style={{
+                        padding: 14,
+                        borderRadius: 8,
+                        backgroundColor: 'var(--bg-base)',
+                        border: '1px solid var(--border-subtle)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontWeight: 700, fontSize: 14, color: '#fff' }}>{p.name}</span>
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            padding: '2px 8px',
+                            borderRadius: 4,
+                            color: qualityColor(p.quality),
+                            border: `1px solid ${qualityColor(p.quality)}`,
+                          }}
+                        >
+                          {p.quality}
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)' }} className="mono">
+                        <span>{p.res_width}×{p.res_height} px</span>
+                        <span>{(p.width_mm / 1000).toFixed(2)}m × {(p.height_mm / 1000).toFixed(2)}m</span>
+                        <span>Err: {p.mean_pixel_error}px</span>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                        <button
+                          onClick={() => handleLoadProfile(p.name)}
+                          style={{
+                            flex: 1,
+                            padding: '6px 10px',
+                            borderRadius: 6,
+                            backgroundColor: 'var(--bg-surface-active)',
+                            border: '1px solid var(--border-subtle)',
+                            fontSize: 11,
+                            fontWeight: 600,
+                            color: 'var(--accent-cyan)',
+                          }}
+                        >
+                          Load Profile
+                        </button>
+                        <button
+                          onClick={() => handleDeleteProfile(p.name)}
+                          style={{
+                            padding: '6px 10px',
+                            borderRadius: 6,
+                            backgroundColor: 'transparent',
+                            border: '1px solid var(--border-subtle)',
+                            fontSize: 11,
+                            color: 'var(--text-tertiary)',
+                          }}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

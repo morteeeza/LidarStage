@@ -42,6 +42,30 @@ class TestOutputs(unittest.TestCase):
         self.assertTrue(b"track_count" in data)
         self.assertTrue(b'"id":1' in data or b'"id": 1' in data)
 
+    def test_interpolated_udp_dispatch(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 9005))
+        sock.settimeout(0.5)
+
+        state = {
+            "time": 100.5,
+            "fps": 60.0,
+            "tracks": [
+                {"id": 42, "norm_x": 0.35, "norm_y": 0.82, "x": 0.1, "y": 0.2, "vx": 0.01, "vy": -0.01, "speed": 0.014, "state": "ACTIVE"}
+            ]
+        }
+        self.dispatcher.dispatch_interpolated_state(state)
+        data, _ = sock.recvfrom(4096)
+        sock.close()
+
+        import json
+        parsed = json.loads(data.decode("utf-8"))
+        self.assertEqual(parsed["type"], "touches")
+        self.assertEqual(parsed["fps"], 60.0)
+        self.assertEqual(parsed["track_count"], 1)
+        self.assertEqual(parsed["touches"][0]["id"], 42)
+        self.assertEqual(parsed["touches"][0]["norm_x"], 0.35)
+
     def test_test_triggers(self):
         # OSC test message
         osc_res = self.dispatcher.send_test_osc()

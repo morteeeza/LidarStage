@@ -17,11 +17,12 @@ import threading
 import time
 import urllib.parse
 from dataclasses import asdict
+import uuid
 from typing import Set, Dict, Any, List, Optional, Tuple
 import numpy as np
 
-from backend.config import load_config, save_config, apply_preset, AppConfig, PRESETS
-from backend.protocol import LdLidarPacketFramer, FrameAssembler, RawPoint
+from backend.config import load_config, save_config, apply_preset, AppConfig, PRESETS, CONFIG_FILE_PATH
+from backend.protocol import LdLidarPacketFramer, FrameAssembler, RawPoint, FrameEnvelope
 from backend.transport import LidarTransport, SerialPortInfo
 from backend.pipeline import StagePipeline, StagePoint
 from backend.tracker import StageTracker, HandTracker, HandObservation, FrameInterpolator
@@ -37,10 +38,26 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 class LidarStageCore:
-    def __init__(self):
-        self.config = load_config()
+    def __init__(self, config_path: str = CONFIG_FILE_PATH):
+        self.config_path = config_path
+        self.server_instance_id = uuid.uuid4().hex[:8]
+        self.state_seq = 0
+        self.config = load_config(self.config_path)
+
+        # Thread locks: protect shared mutable state accessed from both
+        # the LiDAR transport thread and the asyncio WebSocket handler thread.
+        self._calib_lock = threading.RLock()   # Protects calibration_session
+        self._sensor_lock = threading.RLock()  # Protects sensor_master writes
+
+        self.calibration_session = CalibrationSession()
         self.framer = LdLidarPacketFramer()
-        self.assembler = FrameAssembler(on_frame=self.on_lidar_frame)
+        self.assembler = FrameAssembler(
+            on_frame=self.on_lidar_frame,
+            get_session_meta=lambda: (
+                self.calibration_session.session_id,
+                self.calibration_session.generation
+            )
+        )
         self.sensor_master = SensorMasterCalibration.load()
 
         # Smart merge: if sensor_master has been previously calibrated (calibrated_at != ""),
@@ -62,19 +79,22 @@ class LidarStageCore:
             self.config.calibration.flip_x = self.sensor_master.flip_x
             self.config.calibration.flip_y = self.sensor_master.flip_y
 
-        # Thread locks: protect shared mutable state accessed from both
-        # the LiDAR transport thread and the asyncio WebSocket handler thread.
-        self._calib_lock = threading.RLock()   # Protects calibration_session
-        self._sensor_lock = threading.RLock()  # Protects sensor_master writes
-
         self.background_model = BackgroundModel()
+        init_local_warp = None
+        if getattr(self.config.calibration, "local_warp", None):
+            try:
+                init_local_warp = LocalGridWarp.from_dict(self.config.calibration.local_warp)
+            except Exception as e:
+                print(f"[Server] Failed to load local_warp on init: {e}")
+
         self.pipeline = StagePipeline(
             self.config.calibration,
             self.config.filtering,
             self.config.sensor,
             self.config.display,
             sensor_master=self.sensor_master,
-            background_model=self.background_model
+            background_model=self.background_model,
+            local_warp=init_local_warp
         )
         self.tracker = StageTracker(self.config.tracker)
         self.hand_tracker = HandTracker(self.config.tracker)
@@ -84,11 +104,10 @@ class LidarStageCore:
             pointer_enabled=self.config.outputs.mouse_enabled,
             click_enabled=self.config.outputs.mouse_click_on_dwell,
         ))
-        self.outputs = OutputDispatcher(self.config.outputs, pointer_engine=self.pointer_engine)
+        self.outputs = OutputDispatcher(self.config.outputs, pointer_engine=self.pointer_engine, display_config=self.config.display)
         self.recorder = SessionRecorder()
         self.replay = ReplayEngine(on_frame=self.on_lidar_frame)
 
-        self.calibration_session = CalibrationSession()
         self.profile_manager = ProfileManager()
 
         self.transport = LidarTransport(self.config.serial, on_bytes_received=self.on_serial_bytes)
@@ -104,7 +123,7 @@ class LidarStageCore:
         # Latest state snapshot for broadcast
         self.last_state: Dict[str, Any] = {}
         self.state_lock = threading.Lock()
-        self.interpolator = FrameInterpolator(target_fps=30.0)
+        self.interpolator = FrameInterpolator(target_fps=60.0)
 
         # Callbacks
         self.broadcast_callback = None
@@ -143,17 +162,44 @@ class LidarStageCore:
             for pkt in packets:
                 self.assembler.add_packet(pkt)
 
-    def on_lidar_frame(self, raw_points: List[RawPoint], speed_hz: float):
+    def on_lidar_frame(self, frame_or_points: Any, speed_hz: float = 10.0):
         t0 = time.perf_counter()
         now = time.time()
+        now_mono = time.monotonic()
+
+        if isinstance(frame_or_points, FrameEnvelope):
+            raw_points = frame_or_points.points
+            speed_hz = frame_or_points.speed_hz
+            arrival_mono = frame_or_points.arrival_mono
+            frame_session_id = frame_or_points.session_id
+            frame_generation = frame_or_points.generation
+        else:
+            raw_points = frame_or_points
+            arrival_mono = now_mono
+            frame_session_id = None
+            frame_generation = 0
+
+        # Frame arrival timestamp validation: reject stale (>400ms) or future timestamps
+        frame_age = now_mono - arrival_mono
+        if frame_age < -0.05 or frame_age > 0.40:
+            return
+
+        with self._calib_lock:
+            is_cal = self.calibration_session.is_active and not self.calibration_session.is_completed
+            cur_session_id = self.calibration_session.session_id
+            cur_generation = self.calibration_session.generation
+
+        # Generational isolation: If calibrating, drop in-flight frames before tracker mutation
+        if is_cal:
+            if frame_generation != cur_generation or (cur_session_id is not None and frame_session_id != cur_session_id):
+                return
 
         # Record if active
         if self.recorder.is_recording:
             self.recorder.record_frame(raw_points, speed_hz)
 
         # 1. Pipeline: Cartesian transform, filtering, zone checking, homography projection
-        is_cal = self.calibration_session.is_active and not self.calibration_session.is_completed
-        stage_points = self.pipeline.process_frame(raw_points, is_calibrating=is_cal)
+        stage_points = self.pipeline.process_frame(raw_points, is_calibrating=is_cal, arrival_mono=arrival_mono)
 
         # 2. Tracking: Clustering & Track Association
         clusters = self.tracker.cluster_points(stage_points)
@@ -164,24 +210,42 @@ class LidarStageCore:
         if is_cal:
             try:
                 cal_cfg = self.config.calibration
-                # Strictly isolate calibration hand detection to the user-configured interaction zone.
-                # Avoid expanding by arbitrary large room-scale margins that catch bystanders and ambient clutter.
+                disp_w = max(0.1, self.config.display.get_width_in_meters())
+                disp_h = max(0.1, self.config.display.get_height_in_meters())
+                half_w = disp_w / 2.0 + 0.06
+                half_h = disp_h / 2.0 + 0.06
+                # Ensure the display surface + bezel is always fully accessible for calibration touches
                 if cal_cfg.zone_shape == "RECTANGLE":
-                    min_x = min(cal_cfg.rect_min_x, cal_cfg.rect_max_x)
-                    max_x = max(cal_cfg.rect_min_x, cal_cfg.rect_max_x)
-                    min_y = min(cal_cfg.rect_min_y, cal_cfg.rect_max_y)
-                    max_y = max(cal_cfg.rect_min_y, cal_cfg.rect_max_y)
-                    edge_m = 0.04  # 4cm margin for natural touches on display bezel
-                    interaction_box = (min_x - edge_m, max_x + edge_m, min_y - edge_m, max_y + edge_m)
+                    min_zx = min(cal_cfg.rect_min_x, cal_cfg.rect_max_x)
+                    max_zx = max(cal_cfg.rect_min_x, cal_cfg.rect_max_x)
+                    min_zy = min(cal_cfg.rect_min_y, cal_cfg.rect_max_y)
+                    max_zy = max(cal_cfg.rect_min_y, cal_cfg.rect_max_y)
+                    interaction_box = (
+                        min(-half_w, min_zx - 0.04),
+                        max(half_w, max_zx + 0.04),
+                        min(-half_h, min_zy - 0.04),
+                        max(half_h, max_zy + 0.04)
+                    )
                 else:
-                    interaction_box = None
+                    interaction_box = (-half_w, half_w, -half_h, half_h)
 
-                # Process hand during calibration without artificial target_hint
-                # (since stage-to-display mapping is uncalibrated)
+                target_hint = None
+                with self._calib_lock:
+                    if self.calibration_session.points and 0 <= self.calibration_session.current_point_index < len(self.calibration_session.points):
+                        cur_pt = self.calibration_session.points[self.calibration_session.current_point_index]
+                        disp_w = max(0.1, self.config.display.get_width_in_meters())
+                        disp_h = max(0.1, self.config.display.get_height_in_meters())
+                        hint_x = (cur_pt.norm_x - 0.5) * disp_w
+                        hint_y = (0.5 - cur_pt.norm_y) * disp_h
+                        target_hint = (hint_x, hint_y)
+
                 hand_obs = self.hand_tracker.process_hand(
                     stage_points,
-                    target_hint=None,
-                    interaction_box=interaction_box
+                    target_hint=target_hint,
+                    interaction_box=interaction_box,
+                    session_id=cur_session_id,
+                    generation=cur_generation,
+                    zone_revision=getattr(self.config.calibration, "zone_revision", 1)
                 )
 
                 with self._calib_lock:
@@ -229,9 +293,15 @@ class LidarStageCore:
             for i, p in enumerate(outside_pts) if i % out_stride == 0
         ]
 
+        with self.state_lock:
+            self.state_seq += 1
+            curr_seq = self.state_seq
+
         # Assemble full state snapshot
         state = {
             "type": "state",
+            "server_instance_id": self.server_instance_id,
+            "seq": curr_seq,
             "time": round(now, 3),
             "fps": self.fps,
             "latency_ms": self.latency_ms,
@@ -248,6 +318,7 @@ class LidarStageCore:
             "sensor": asdict(self.config.sensor),
             "zone": {
                 "shape": self.config.calibration.zone_shape,
+                "revision": getattr(self.config.calibration, "zone_revision", 1),
                 "rect": [self.config.calibration.rect_min_x, self.config.calibration.rect_max_x,
                          self.config.calibration.rect_min_y, self.config.calibration.rect_max_y],
                 "circle": [self.config.calibration.circle_center_x, self.config.calibration.circle_center_y,
@@ -353,8 +424,8 @@ class LidarStageCore:
             apply_preset(self.config, name)
             if hasattr(self.config.sensor, "scan_direction") and self.config.sensor.scan_direction:
                 self.sensor_master.scan_direction = self.config.sensor.scan_direction
-            effective_flip_x = bool(getattr(self.config.sensor, "flip_x", False) or getattr(self.config.calibration, "flip_x", False))
-            effective_flip_y = bool(getattr(self.config.sensor, "flip_y", False) or getattr(self.config.calibration, "flip_y", False))
+            effective_flip_x = bool(getattr(self.config.sensor, "flip_x", False))
+            effective_flip_y = bool(getattr(self.config.sensor, "flip_y", False))
             self.sensor_master.flip_x = effective_flip_x
             self.sensor_master.flip_y = effective_flip_y
             self.pipeline.update_configs(
@@ -367,25 +438,47 @@ class LidarStageCore:
             )
             self.tracker.update_config(self.config.tracker)
             self.hand_tracker.update_config(self.config.tracker)
-            self.outputs.update_config(self.config.outputs)
-            save_config(self.config)
+            self.outputs.update_config(self.config.outputs, display_config=self.config.display)
+            save_config(self.config, self.config_path)
             with self.state_lock:
                 if self.last_state:
                     self.last_state["display"] = asdict(self.config.display)
                     self.last_state["sensor"] = asdict(self.config.sensor)
                     if "zone" in self.last_state:
                         self.last_state["zone"]["flip"] = [effective_flip_x, effective_flip_y]
+                        self.last_state["zone"]["revision"] = getattr(self.config.calibration, "zone_revision", 1)
             return {"status": "ok", "config": self.config.to_dict()}
 
         elif action == "update_config":
             new_data = cmd.get("config", {})
+            try:
+                candidate = AppConfig.from_dict(new_data)
+            except Exception as e:
+                return {"status": "error", "message": f"Invalid configuration format: {e}"}
+
+            # Normalize and validate zone bounds on candidate before disk save & commit
+            stage_w = candidate.display.get_width_in_meters()
+            stage_h = candidate.display.get_height_in_meters()
+            try:
+                is_valid, warnings = candidate.calibration.normalize_and_validate_zone(stage_w, stage_h)
+            except ValueError as e:
+                return {"status": "error", "message": str(e)}
+
+            # Attempt atomic disk persistence FIRST
+            saved = save_config(candidate, self.config_path)
+            if not saved:
+                # Disk persistence failed — leave memory & pipeline untouched (rollback)
+                return {"status": "error", "message": "Failed to persist configuration to disk"}
+
+            # DISK WRITE SUCCEEDED: Commit candidate to memory & pipeline
             old_serial = (self.config.serial.port, self.config.serial.baudrate)
-            self.config = AppConfig.from_dict(new_data)
+            self.config = candidate
+
             # Synchronize sensor_master with sensor placement and calibration config
             if hasattr(self.config.sensor, "scan_direction") and self.config.sensor.scan_direction:
                 self.sensor_master.scan_direction = self.config.sensor.scan_direction
-            effective_flip_x = bool(getattr(self.config.sensor, "flip_x", False) or getattr(self.config.calibration, "flip_x", False))
-            effective_flip_y = bool(getattr(self.config.sensor, "flip_y", False) or getattr(self.config.calibration, "flip_y", False))
+            effective_flip_x = bool(getattr(self.config.sensor, "flip_x", False))
+            effective_flip_y = bool(getattr(self.config.sensor, "flip_y", False))
             self.sensor_master.flip_x = effective_flip_x
             self.sensor_master.flip_y = effective_flip_y
             self.config.calibration.flip_x = effective_flip_x
@@ -407,12 +500,11 @@ class LidarStageCore:
             )
             self.tracker.update_config(self.config.tracker)
             self.hand_tracker.update_config(self.config.tracker)
-            self.outputs.update_config(self.config.outputs)
+            self.outputs.update_config(self.config.outputs, display_config=self.config.display)
             self.transport.config = self.config.serial
             # Sync pointer engine screen dimensions
             self.pointer_engine.config.screen_width = self.config.display.resolution_width
             self.pointer_engine.config.screen_height = self.config.display.resolution_height
-            save_config(self.config)
 
             # Update live cached state snapshot immediately
             with self.state_lock:
@@ -421,6 +513,7 @@ class LidarStageCore:
                     self.last_state["sensor"] = asdict(self.config.sensor)
                     if "zone" in self.last_state:
                         self.last_state["zone"]["flip"] = [effective_flip_x, effective_flip_y]
+                        self.last_state["zone"]["revision"] = getattr(self.config.calibration, "zone_revision", 1)
                     self.last_state["configured_port"] = self.config.serial.port
                     self.last_state["baudrate"] = self.config.serial.baudrate
 
@@ -429,7 +522,7 @@ class LidarStageCore:
             if self.active_source == "serial" and new_serial != old_serial:
                 self.set_source("serial")
 
-            return {"status": "ok", "config": self.config.to_dict()}
+            return {"status": "ok", "config": self.config.to_dict(), "warnings": warnings}
 
         elif action == "list_ports":
             ports = SerialPortInfo.list_ports()
@@ -491,84 +584,110 @@ class LidarStageCore:
             # Pointer safety: disable pointer while calibrating!
             self.pointer_engine.release_all()
 
-            self.calibration_session.start(
-                mode=mode,
-                res_width=res_w,
-                res_height=res_h,
-                display_width_mm=width_mm,
-                display_height_mm=height_mm,
-                tolerances=tolerances
-            )
-            return {"status": "ok", "session": self.calibration_session.to_state_dict()}
+            # Atomically reset trackers so no old track IDs or hand history leak
+            self.hand_tracker.reset()
+            self.tracker.reset()
+
+            with self._calib_lock:
+                self.calibration_session.start(
+                    mode=mode,
+                    res_width=res_w,
+                    res_height=res_h,
+                    display_width_mm=width_mm,
+                    display_height_mm=height_mm,
+                    tolerances=tolerances
+                )
+                session_dict = self.calibration_session.to_state_dict()
+            return {"status": "ok", "session": session_dict}
 
         elif action == "cal_feed_point":
             mx = cmd.get("sensor_x", None)
             my = cmd.get("sensor_y", None)
-            # If no manual coordinate was sent, and session has no candidate, fallback to current hand or track
-            if mx is None or my is None:
-                if not self.calibration_session.live_candidate and not self.calibration_session.stability.get_filtered_coordinate():
-                    if self.hand_tracker.smoothed_position is not None:
-                        mx = float(self.hand_tracker.smoothed_position[0])
-                        my = float(self.hand_tracker.smoothed_position[1])
-                    elif self.tracker.tracks:
-                        active_trks = [t for t in self.tracker.tracks.values() if t.state in ("ACTIVE", "NEW", "CONFIRMING")]
-                        if active_trks:
-                            closest_trk = min(active_trks, key=lambda t: math.hypot(t.x, t.y))
-                            mx = float(closest_trk.x)
-                            my = float(closest_trk.y)
+            with self._calib_lock:
+                # If no manual coordinate was sent, and session has no candidate, fallback to current hand or track
+                if mx is None or my is None:
+                    if not self.calibration_session.live_candidate and not self.calibration_session.stability.get_filtered_coordinate():
+                        if self.hand_tracker.smoothed_position is not None:
+                            mx = float(self.hand_tracker.smoothed_position[0])
+                            my = float(self.hand_tracker.smoothed_position[1])
+                        elif self.tracker.tracks:
+                            active_trks = [t for t in self.tracker.tracks.values() if t.state in ("ACTIVE", "NEW", "CONFIRMING")]
+                            if active_trks:
+                                closest_trk = min(active_trks, key=lambda t: math.hypot(t.x, t.y))
+                                mx = float(closest_trk.x)
+                                my = float(closest_trk.y)
 
-            ok = self.calibration_session.capture_current_point(manual_x=mx, manual_y=my)
-            state_dict = self.calibration_session.to_state_dict()
+                ok = self.calibration_session.capture_current_point(manual_x=mx, manual_y=my)
+                state_dict = self.calibration_session.to_state_dict()
+                can_cap = self.calibration_session.can_capture
             msg = "Target captured successfully." if ok else (
                 "Touch too close to previous target. Please touch the highlighted target corner."
-                if not self.calibration_session.can_capture else "No stable touch detected. Touch the corner target and press SPACE."
+                if not can_cap else "No stable touch detected. Touch the corner target and press SPACE."
             )
             return {"status": "ok" if ok else "error", "message": msg, "session": state_dict}
 
         elif action == "cal_toggle_auto_capture":
             enabled = bool(cmd.get("enabled", not self.calibration_session.auto_capture_enabled))
-            self.calibration_session.auto_capture_enabled = enabled
-            return {"status": "ok", "auto_capture_enabled": enabled, "session": self.calibration_session.to_state_dict()}
+            with self._calib_lock:
+                self.calibration_session.auto_capture_enabled = enabled
+                session_dict = self.calibration_session.to_state_dict()
+            return {"status": "ok", "auto_capture_enabled": enabled, "session": session_dict}
 
         elif action == "cal_retry_point":
             target_idx = cmd.get("index", None)
-            self.calibration_session.retry_point(target_index=target_idx)
-            return {"status": "ok", "session": self.calibration_session.to_state_dict()}
+            with self._calib_lock:
+                self.calibration_session.retry_point(target_index=target_idx)
+                session_dict = self.calibration_session.to_state_dict()
+            return {"status": "ok", "session": session_dict}
 
         elif action == "cal_cancel":
-            self.calibration_session.cancel()
-            return {"status": "ok", "session": self.calibration_session.to_state_dict()}
+            self.pointer_engine.release_all()
+            self.hand_tracker.reset()
+            self.tracker.reset()
+            with self._calib_lock:
+                self.calibration_session.cancel()
+                session_dict = self.calibration_session.to_state_dict()
+            return {"status": "ok", "session": session_dict}
 
         elif action == "cal_compute":
-            metrics = self.calibration_session.compute_transformation()
-            return {"status": "ok", "metrics": metrics.to_dict(), "session": self.calibration_session.to_state_dict()}
+            with self._calib_lock:
+                metrics = self.calibration_session.compute_transformation()
+                session_dict = self.calibration_session.to_state_dict()
+            return {"status": "ok", "metrics": metrics.to_dict(), "session": session_dict}
 
         elif action == "cal_accept":
-            if not self.calibration_session.homography_matrix:
-                self.calibration_session.compute_transformation()
+            with self._calib_lock:
+                if not self.calibration_session.homography_matrix:
+                    self.calibration_session.compute_transformation()
 
-            if not self.calibration_session.homography_matrix:
-                return {"status": "error", "message": "Cannot accept calibration without valid transformation matrix."}
+                if not self.calibration_session.homography_matrix:
+                    return {"status": "error", "message": "Cannot accept calibration without valid transformation matrix."}
 
-            self.config.calibration.homography_matrix = self.calibration_session.homography_matrix
-            self.config.calibration.calibration_mode = self.calibration_session.mode
-            self.config.calibration.calibration_quality = self.calibration_session.metrics.quality
+                self.config.calibration.homography_matrix = self.calibration_session.homography_matrix
+                self.config.calibration.calibration_mode = self.calibration_session.mode
+                self.config.calibration.calibration_quality = self.calibration_session.metrics.quality
 
-            profile_name = cmd.get("profile_name", self.config.calibration.calibration_profile_name)
-            self.config.calibration.calibration_profile_name = profile_name
+                profile_name = cmd.get("profile_name", self.config.calibration.calibration_profile_name)
+                self.config.calibration.calibration_profile_name = profile_name
 
-            # Update geometry pipeline with homography and local warp
-            if self.calibration_session.local_warp:
-                self.pipeline.local_warp = self.calibration_session.local_warp
+                # Update geometry pipeline with homography and local warp
+                if self.calibration_session.local_warp:
+                    self.config.calibration.local_warp = self.calibration_session.local_warp.to_dict()
+                    self.pipeline.local_warp = self.calibration_session.local_warp
+                else:
+                    self.config.calibration.local_warp = None
+                    self.pipeline.local_warp = None
+
             self.pipeline.update_configs(
                 self.config.calibration,
                 self.config.filtering,
                 self.config.sensor,
                 self.config.display,
                 sensor_master=self.sensor_master,
-                background_model=self.background_model
+                background_model=self.background_model,
+                local_warp=self.pipeline.local_warp
             )
-            save_config(self.config)
+            save_config(self.config, self.config_path)
 
             # Auto-save named profile with background model and local warp
             extra_meta = {}
@@ -638,7 +757,7 @@ class LidarStageCore:
                     self.config.sensor.flip_y = fy
                     self.config.calibration.flip_y = fy
             self.sensor_master.save()
-            save_config(self.config)
+            save_config(self.config, self.config_path)
             self.pipeline.update_configs(
                 self.config.calibration,
                 self.config.filtering,
@@ -671,14 +790,10 @@ class LidarStageCore:
             return {"status": "ok" if ok else "error", "profiles": self.profile_manager.list_profiles()}
 
         elif action == "profile_load":
-            name = cmd.get("name", "")
-            data = self.profile_manager.load_profile(name)
-            if not data:
-                return {"status": "error", "message": f"Profile '{name}' not found."}
-
-            warnings = self.profile_manager.compare_setup(
-                data,
-                {
+            name = cmd.get("name")
+            data, warnings = self.profile_manager.load_profile(
+                name,
+                current_display={
                     "res_width": self.config.display.resolution_width,
                     "res_height": self.config.display.resolution_height,
                     "width_mm": self.config.display.get_width_in_mm(),
@@ -686,6 +801,8 @@ class LidarStageCore:
                 },
                 current_sensor=asdict(self.config.sensor)
             )
+            if not data:
+                return {"status": "error", "message": f"Profile '{name}' not found."}
 
             # Apply homography matrix and optional local warp
             cal_data = data.get("calibration", {})
@@ -700,8 +817,10 @@ class LidarStageCore:
 
                 local_warp_pts = cal_data.get("local_warp", [])
                 if local_warp_pts:
+                    self.config.calibration.local_warp = local_warp_pts
                     self.pipeline.local_warp = LocalGridWarp.from_dict(local_warp_pts)
                 else:
+                    self.config.calibration.local_warp = None
                     self.pipeline.local_warp = None
 
                 # Restore background baseline if stored
@@ -718,7 +837,7 @@ class LidarStageCore:
                     sensor_master=self.sensor_master,
                     background_model=self.background_model
                 )
-                save_config(self.config)
+                save_config(self.config, self.config_path)
 
             return {"status": "ok", "profile": data, "warnings": warnings, "config": self.config.to_dict()}
 
@@ -1077,17 +1196,21 @@ class LidarStageServer:
         writer.close()
 
     async def _broadcast_loop(self):
-        """Asynchronous broadcast loop serving temporally interpolated tracks at 30 FPS."""
-        interval = 1.0 / 30.0
+        """Asynchronous broadcast loop serving temporally interpolated tracks at 60 FPS."""
+        interval = 1.0 / 60.0
         while True:
             try:
                 await asyncio.sleep(interval)
-                if not self.clients:
-                    continue
                 state = self.core.get_interpolated_state()
                 if state:
-                    msg = json.dumps(state)
-                    await self._async_broadcast(msg)
+                    # 1. Dispatch 60 FPS interpolated UDP stream
+                    if self.core.outputs.config.udp_enabled:
+                        self.core.outputs.dispatch_interpolated_state(state)
+
+                    # 2. Dispatch WebSocket to connected web clients
+                    if self.clients:
+                        msg = json.dumps(state)
+                        await self._async_broadcast(msg)
             except asyncio.CancelledError:
                 break
             except Exception:

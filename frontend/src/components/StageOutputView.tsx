@@ -14,7 +14,8 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
   const [showGrid, setShowGrid] = useState<boolean>(false);
   const [showZone, setShowZone] = useState<boolean>(false);
   const [showTrails, setShowTrails] = useState<boolean>(true);
-  const [showDebug, setShowDebug] = useState<boolean>(false);
+  const [showDebug, setShowDebug] = useState<boolean>(true);
+  const [precisionCrosshair, setPrecisionCrosshair] = useState<boolean>(true);
   const [backgroundColor, setBackgroundColor] = useState<string>('#000000');
 
   const isCalibrating = state?.calibration_session?.active || false;
@@ -125,11 +126,40 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
           ctx.lineWidth = 1.5;
           ctx.stroke();
 
+          // Precision Contact Crosshairs
+          if (precisionCrosshair) {
+            ctx.strokeStyle = '#00ffaa';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(tx - 16, ty); ctx.lineTo(tx + 16, ty);
+            ctx.moveTo(tx, ty - 16); ctx.lineTo(tx + 16, ty);
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(tx, ty, 8, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(0, 255, 170, 0.7)';
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(tx, ty, 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = '#ffffff';
+            ctx.fill();
+          }
+
           // Debug Tag if enabled
           if (showDebug) {
-            ctx.fillStyle = '#ffffff';
+            ctx.fillStyle = 'rgba(10, 15, 25, 0.85)';
+            ctx.strokeStyle = 'rgba(0, 255, 170, 0.5)';
+            ctx.lineWidth = 1;
+            const pxW = 140;
+            const pxH = 24;
+            ctx.fillRect(tx + 12, ty - 30, pxW, pxH);
+            ctx.strokeRect(tx + 12, ty - 30, pxW, pxH);
+
+            ctx.fillStyle = '#00ffaa';
             ctx.font = 'bold 11px "JetBrains Mono", monospace';
-            ctx.fillText(`ID #${track.id} (${(track.norm_x).toFixed(2)}, ${(track.norm_y).toFixed(2)})`, tx + 14, ty - 14);
+            ctx.fillText(`${Math.round(tx)}px, ${Math.round(ty)}px`, tx + 20, ty - 14);
           }
         }
       }
@@ -288,6 +318,22 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
             }}
           >
             Trails
+          </button>
+          <button
+            onClick={() => setPrecisionCrosshair(!precisionCrosshair)}
+            title="Toggle Precision Touch Crosshair"
+            style={{
+              background: 'transparent',
+              color: precisionCrosshair ? '#00ffaa' : 'var(--text-tertiary)',
+              padding: 4,
+              fontSize: 11,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 4,
+              fontWeight: precisionCrosshair ? 700 : 400,
+            }}
+          >
+            Crosshair
           </button>
           <button
             onClick={() => setShowDebug(!showDebug)}

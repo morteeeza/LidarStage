@@ -8,6 +8,7 @@ and physical millimeter exhibition coordinates.
 
 from dataclasses import dataclass
 import math
+import time
 from typing import List, Tuple, Optional, Any
 from backend.config import CalibrationConfig, FilterConfig, SensorPlacementConfig, DisplayConfig
 from backend.protocol import RawPoint
@@ -40,6 +41,7 @@ class StagePoint:
     pixel_y: int = 0
     is_background: bool = False
     z: float = 0.0  # Interaction plane offset / height
+    timestamp: float = 0.0
 
     def __post_init__(self):
         if self.stage_x == 0.0 and self.x != 0.0:
@@ -104,10 +106,12 @@ class StagePipeline:
         if self.sensor_master is not None and self.sensor is not None:
             if hasattr(self.sensor, "scan_direction") and self.sensor.scan_direction:
                 self.sensor_master.scan_direction = self.sensor.scan_direction
-            effective_flip_x = bool(getattr(self.sensor, "flip_x", False) or getattr(self.cal, "flip_x", False))
-            effective_flip_y = bool(getattr(self.sensor, "flip_y", False) or getattr(self.cal, "flip_y", False))
+            effective_flip_x = bool(getattr(self.sensor, "flip_x", False))
+            effective_flip_y = bool(getattr(self.sensor, "flip_y", False))
             self.sensor_master.flip_x = effective_flip_x
             self.sensor_master.flip_y = effective_flip_y
+            self.cal.flip_x = effective_flip_x
+            self.cal.flip_y = effective_flip_y
 
         # 2. Tier 4: Check if homography is present
         self.has_homography = False
@@ -118,25 +122,23 @@ class StagePipeline:
             if any(abs(v) > 1e-6 for v in self.cal.homography_matrix):
                 self.has_homography = True
 
+        if getattr(self.cal, "local_warp", None) and (self.local_warp is None or not self.local_warp.points):
+            try:
+                from backend.calibration import LocalGridWarp
+                self.local_warp = LocalGridWarp.from_dict(self.cal.local_warp)
+            except Exception as e:
+                logger.warning(f"[Pipeline] Failed to load local_warp: {e}")
+
         # 3. Tier 3: Physical Mount Transform
-        if self.has_homography:
-            # Single rotation in pose pipeline: sensor_yaw_deg (or legacy sensor.rotation_deg)
-            yaw_deg = self.sensor.sensor_yaw_deg if self.sensor.sensor_yaw_deg != 0.0 else self.sensor.rotation_deg
-            self.scale_x = 1.0
-            self.scale_y = 1.0
-            self.sensor_mount_x = self.sensor.sensor_x_m
-            self.sensor_mount_y = self.sensor.sensor_y_m
-        else:
-            # Fallback when homography is uncalibrated: support manual rotation, scale, translation
-            yaw_deg = self.sensor.sensor_yaw_deg + self.cal.rotation_deg
-            if yaw_deg == 0.0 and self.sensor.rotation_deg != 0.0:
-                yaw_deg = self.sensor.rotation_deg
-            # Note: flip_x and flip_y are handled in Tier 2 (sensor_master.to_cartesian),
-            # so scale_x and scale_y do not multiply by -1 to prevent double inversion.
-            self.scale_x = self.cal.scale_x
-            self.scale_y = self.cal.scale_y
-            self.sensor_mount_x = self.sensor.sensor_x_m + self.cal.translation_x
-            self.sensor_mount_y = self.sensor.sensor_y_m + self.cal.translation_y
+        # Defines the rigid body transformation from the sensor frame to the physical stage frame (in meters).
+        # Must be strictly invariant between calibration and live tracking to ensure identical Homography domain contract.
+        yaw_deg = self.sensor.sensor_yaw_deg if self.sensor.sensor_yaw_deg != 0.0 else (
+            self.sensor.rotation_deg if self.sensor.rotation_deg != 0.0 else getattr(self.cal, "rotation_deg", 0.0)
+        )
+        self.sensor_mount_x = self.sensor.sensor_x_m + getattr(self.cal, "translation_x", 0.0)
+        self.sensor_mount_y = self.sensor.sensor_y_m + getattr(self.cal, "translation_y", 0.0)
+        self.scale_x = 1.0
+        self.scale_y = 1.0
 
         rad_yaw = math.radians(yaw_deg)
         self.cos_yaw = math.cos(rad_yaw)
@@ -164,7 +166,12 @@ class StagePipeline:
             self.zone_w = max(0.001, 2.0 * r)
             self.zone_h = max(0.001, 2.0 * r)
 
-    def process_frame(self, raw_points: List[RawPoint], is_calibrating: bool = False) -> List[StagePoint]:
+    def process_frame(
+        self,
+        raw_points: List[RawPoint],
+        is_calibrating: bool = False,
+        arrival_mono: Optional[float] = None
+    ) -> List[StagePoint]:
         """
         Processes a raw LiDAR point frame through the strict 4-tier pipeline.
         Returns transformed StagePoints in Stage XY (meters), Normalized [0..1],
@@ -172,6 +179,7 @@ class StagePipeline:
         Strictly enforces the interaction zone geometry for noise and obstacle rejection.
         """
         stage_points: List[StagePoint] = []
+        now_t = arrival_mono if arrival_mono is not None else time.monotonic()
 
         min_dist_mm = int(self.flt.min_distance_m * 1000)
         max_dist_mm = int(self.flt.max_distance_m * 1000)
@@ -214,16 +222,9 @@ class StagePipeline:
             # ----------------------------------------------------------------
             # Tier 3: Mount Transform -> Physical Stage XY (meters)
             # ----------------------------------------------------------------
-            if use_homography:
-                # Single rotation applied: sensor_yaw_deg
-                stage_x = raw_x * self.cos_yaw - raw_y * self.sin_yaw + self.sensor_mount_x
-                stage_y = raw_x * self.sin_yaw + raw_y * self.cos_yaw + self.sensor_mount_y
-            else:
-                # Fallback uncalibrated mode with manual scale and flip
-                sx = raw_x * self.scale_x
-                sy = raw_y * self.scale_y
-                stage_x = sx * self.cos_yaw - sy * self.sin_yaw + self.sensor_mount_x
-                stage_y = sx * self.sin_yaw + sy * self.cos_yaw + self.sensor_mount_y
+            # Unified rigid body transform: ALWAYS identical in calibration and live tracking
+            stage_x = raw_x * self.cos_yaw - raw_y * self.sin_yaw + self.sensor_mount_x
+            stage_y = raw_x * self.sin_yaw + raw_y * self.cos_yaw + self.sensor_mount_y
 
             # Check static background model
             is_bg = False
@@ -258,8 +259,11 @@ class StagePipeline:
                     if self.local_warp is not None:
                         u, v = self.local_warp.apply(u, v)
 
-                    in_screen = (-0.005 <= u <= 1.005 and -0.005 <= v <= 1.005)
-                    inside = in_physical_zone and in_screen
+                    in_screen = (-0.015 <= u <= 1.015 and -0.015 <= v <= 1.015)
+                    in_relaxed_zone = in_physical_zone or (
+                        (min_zx - 0.12) <= stage_x <= (max_zx + 0.12) and (min_zy - 0.12) <= stage_y <= (max_zy + 0.12)
+                    )
+                    inside = in_screen and in_relaxed_zone
                     norm_x = max(0.0, min(1.0, u))
                     norm_y = max(0.0, min(1.0, v))
                 else:
@@ -267,14 +271,17 @@ class StagePipeline:
                     norm_x = 0.5
                     norm_y = 0.5
             else:
-                # Fallback to display bounding box / zone
+                # Fallback to display surface / zone when uncalibrated or calibrating
                 inside = in_physical_zone
                 if self.cal.zone_shape == "RECTANGLE":
                     u = (stage_x - min_zx) / self.zone_w
-                    v = (stage_y - min_zy) / self.zone_h
+                    # In stage coords, +Y is UP (top) and -Y is DOWN (bottom).
+                    # In screen coords, v=0 is TOP and v=1 is BOTTOM.
+                    # As stage_y increases (moves up), v must decrease towards 0.
+                    v = (max_zy - stage_y) / self.zone_h
                 else:
                     u = (stage_x - (circle_cx - self.cal.circle_radius)) / self.zone_w
-                    v = (stage_y - (circle_cy - self.cal.circle_radius)) / self.zone_h
+                    v = (circle_cy + self.cal.circle_radius - stage_y) / self.zone_h
 
                 norm_x = max(0.0, min(1.0, u))
                 norm_y = max(0.0, min(1.0, v))
@@ -303,7 +310,8 @@ class StagePipeline:
                 intensity=pt.intensity,
                 inside_zone=inside,
                 is_background=is_bg,
-                z=round(self.interaction_offset_m, 4)
+                z=round(self.interaction_offset_m, 4),
+                timestamp=now_t
             ))
 
         return stage_points

@@ -1,6 +1,19 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { LidarState, AppConfig, PortInfo, ProfileSummary } from '../types';
 
+export function isMessageStale(
+  lastInstance: string | null,
+  lastSeq: number,
+  newInstance?: string,
+  newSeq?: number
+): boolean {
+  if (!newInstance || typeof newSeq !== 'number') return false;
+  if (lastInstance === null || lastInstance !== newInstance) {
+    return false; // New instance, not stale
+  }
+  return newSeq <= lastSeq;
+}
+
 export function useLidarStream() {
   const [state, setState] = useState<LidarState | null>(null);
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -12,8 +25,14 @@ export function useLidarStream() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<any>(null);
+  const lastServerInstanceIdRef = useRef<string | null>(null);
+  const lastSeenSeqRef = useRef<number>(-1);
+  const connectionIdRef = useRef<number>(0);
 
   const connect = useCallback(() => {
+    connectionIdRef.current += 1;
+    const currentConnectionId = connectionIdRef.current;
+
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = window.location.port === '3000' ? '127.0.0.1:8080' : window.location.host;
     const wsUrl = `${protocol}//${host}/ws`;
@@ -22,6 +41,7 @@ export function useLidarStream() {
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (currentConnectionId !== connectionIdRef.current) return;
       setIsConnected(true);
       // Request initial config and port list
       ws.send(JSON.stringify({ action: 'get_config' }));
@@ -31,9 +51,21 @@ export function useLidarStream() {
     };
 
     ws.onmessage = (event) => {
+      if (currentConnectionId !== connectionIdRef.current) {
+        return; // Zombie connection message, drop!
+      }
       try {
         const data = JSON.parse(event.data);
         if (data.type === 'state') {
+          const sInstance = data.server_instance_id;
+          const seq = data.seq;
+          if (sInstance && typeof seq === 'number') {
+            if (isMessageStale(lastServerInstanceIdRef.current, lastSeenSeqRef.current, sInstance, seq)) {
+              return; // Stale or duplicate message, drop!
+            }
+            lastServerInstanceIdRef.current = sInstance;
+            lastSeenSeqRef.current = seq;
+          }
           setState(data as LidarState);
         } else if (data.type === 'init' || data.action === 'get_config') {
           if (data.config) setConfig(data.config);
@@ -59,6 +91,7 @@ export function useLidarStream() {
     };
 
     ws.onclose = () => {
+      if (currentConnectionId !== connectionIdRef.current) return;
       setIsConnected(false);
       reconnectTimeoutRef.current = setTimeout(() => {
         connect();

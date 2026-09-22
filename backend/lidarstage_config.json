@@ -24,21 +24,21 @@
   },
   "sensor": {
     "mount_position": "CUSTOM",
-    "sensor_x_m": -0.01,
-    "sensor_y_m": 0.3,
+    "sensor_x_m": 0.04,
+    "sensor_y_m": 0.2,
     "sensor_z_m": 0.05,
     "sensor_yaw_deg": 0,
     "sensor_pitch_deg": 0,
     "sensor_roll_deg": 0,
-    "offset_x_m": -0.01,
-    "offset_y_m": 0.3,
+    "offset_x_m": 0.04,
+    "offset_y_m": 0.2,
     "distance_from_plane_m": 0.05,
     "rotation_deg": 0,
     "orientation": "PARALLEL",
     "scan_direction": "CLOCKWISE",
     "flip_x": true,
     "flip_y": false,
-    "interaction_plane_offset_m": 0.08,
+    "interaction_plane_offset_m": 0.01,
     "min_range_m": 0.1,
     "max_range_m": 4
   },
@@ -60,33 +60,60 @@
     "flip_y": false,
     "sensor_height_m": 1,
     "homography_matrix": [
-      1.2601869013599611,
-      0.14074561709941688,
-      0.4710602106730092,
-      -0.11727137687564788,
-      -2.5365338371121515,
-      0.5815870307120858,
-      -0.22659243623698658,
-      0.09097109409371462,
+      0.4399999999999997,
+      -2.9229032833030164e-16,
+      0.5,
+      -5.821821550922627e-17,
+      -0.4400000000000001,
+      0.5000000000000001,
+      -9.614813431917817e-17,
+      -2.884444029575345e-16,
       1.0
+    ],
+    "local_warp": [
+      {
+        "u": 0.06,
+        "v": 0.06,
+        "du": -1.3877787807814457e-17,
+        "dv": -6.938893903907228e-17
+      },
+      {
+        "u": 0.94,
+        "v": 0.06,
+        "du": 1.1102230246251565e-16,
+        "dv": 3.469446951953614e-17
+      },
+      {
+        "u": 0.94,
+        "v": 0.94,
+        "du": 2.220446049250313e-16,
+        "dv": 0.0
+      },
+      {
+        "u": 0.06,
+        "v": 0.94,
+        "du": -5.273559366969494e-16,
+        "dv": 1.1102230246251565e-16
+      }
     ],
     "calibration_mode": "4_POINT",
     "calibration_quality": "EXCELLENT",
-    "calibration_profile_name": "Main LED Wall33",
-    "profile_fingerprint": "71b2f9b837c6090f",
-    "profile_status": "INVALIDATED"
+    "calibration_profile_name": "Integration Test Profile",
+    "profile_fingerprint": "",
+    "profile_status": "VALID",
+    "zone_revision": 1
   },
   "filtering": {
     "min_distance_m": 0.1,
     "max_distance_m": 1,
-    "min_intensity": 50,
+    "min_intensity": 10,
     "near_noise_filter": true
   },
   "tracker": {
     "cluster_distance_m": 0.15,
     "min_cluster_points": 3,
     "max_cluster_radius_m": 0.3,
-    "smoothing_factor": 0.65,
+    "smoothing_factor": 0.95,
     "max_missed_frames": 4,
     "association_max_distance_m": 0.6,
     "dwell_time_trigger_sec": 0.8,
@@ -95,8 +122,8 @@
     "finger_cluster_distance_m": 0.05,
     "min_hand_points": 3,
     "max_hand_spread_m": 0.22,
-    "hand_touch_mode": "CENTROID",
-    "touch_anchor_mode": "WRIST_CENTROID",
+    "hand_touch_mode": "FINGERTIP",
+    "touch_anchor_mode": "FINGERTIP",
     "confirmation_frames": 2,
     "lost_timeout_sec": 0.12,
     "dbscan_epsilon_m": 0.08,
