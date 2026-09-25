@@ -104,6 +104,12 @@ export const ManualGridFineTuning: React.FC<ManualGridFineTuningProps> = ({
         if (activePt) {
           onSendCommand({ action: 'manual_grid_capture_sample', point_id: activePt.id });
         }
+      } else if (e.key === 'e' || e.key === 'E') {
+        onSendCommand({ action: 'manual_grid_toggle_enable' });
+      } else if (e.key === 'b' || e.key === 'B') {
+        onSendCommand({ action: 'manual_grid_toggle_bypass' });
+      } else if (e.key === 'l' || e.key === 'L') {
+        onSendCommand({ action: 'manual_grid_toggle_live_test' });
       }
     };
 
@@ -271,28 +277,34 @@ export const ManualGridFineTuning: React.FC<ManualGridFineTuningProps> = ({
         }
       });
 
-      // 4. If Live Test is active: draw live touch tracks
-      if (manualGrid?.live_test && state?.touches) {
+      // 4. Live touch tracks (always visible with target crosshair, pulsating glow when live_test is active)
+      if (state?.touches && state.touches.length > 0) {
         state.touches.forEach((touch) => {
           const lx = padX + touch.norm_x * wallW;
           const ly = padY + touch.norm_y * wallH;
 
-          // Pulsing glow ring
-          ctx.strokeStyle = '#a855f7';
-          ctx.lineWidth = 2;
+          // Outer reticle ring
+          ctx.strokeStyle = manualGrid?.live_test ? '#a855f7' : 'rgba(168, 85, 247, 0.75)';
+          ctx.lineWidth = manualGrid?.live_test ? 2.5 : 1.5;
           ctx.beginPath();
-          ctx.arc(lx, ly, 18, 0, Math.PI * 2);
+          ctx.arc(lx, ly, manualGrid?.live_test ? 18 : 12, 0, Math.PI * 2);
           ctx.stroke();
 
-          ctx.fillStyle = 'rgba(168, 85, 247, 0.3)';
+          // Crosshairs
           ctx.beginPath();
-          ctx.arc(lx, ly, 6, 0, Math.PI * 2);
+          ctx.moveTo(lx - 8, ly); ctx.lineTo(lx + 8, ly);
+          ctx.moveTo(lx, ly - 8); ctx.lineTo(lx, ly + 8);
+          ctx.stroke();
+
+          ctx.fillStyle = manualGrid?.live_test ? 'rgba(168, 85, 247, 0.4)' : 'rgba(168, 85, 247, 0.2)';
+          ctx.beginPath();
+          ctx.arc(lx, ly, 5, 0, Math.PI * 2);
           ctx.fill();
 
           ctx.font = '9px monospace';
-          ctx.fillStyle = '#c084fc';
+          ctx.fillStyle = manualGrid?.live_test ? '#c084fc' : '#a855f7';
           ctx.textAlign = 'center';
-          ctx.fillText(`LIVE #${touch.id}`, lx, ly - 22);
+          ctx.fillText(`TOUCH #${touch.id}`, lx, ly - (manualGrid?.live_test ? 22 : 16));
         });
       }
 
@@ -436,6 +448,19 @@ export const ManualGridFineTuning: React.FC<ManualGridFineTuningProps> = ({
               <span style={{ fontSize: 12, color: manualGrid?.has_unsaved_changes ? '#f59e0b' : '#94a3b8', fontWeight: 500 }}>
                 {manualGrid?.has_unsaved_changes ? 'تغییرات ذخیره نشده' : 'ذخیره شده'}
               </span>
+              <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>—</span>
+              <span
+                style={{
+                  fontSize: 11,
+                  padding: '2px 8px',
+                  borderRadius: 4,
+                  fontWeight: 700,
+                  backgroundColor: manualGrid?.is_active_for_pipeline ? 'rgba(16, 185, 129, 0.2)' : 'rgba(239, 68, 68, 0.2)',
+                  color: manualGrid?.is_active_for_pipeline ? '#10b981' : '#f87171',
+                }}
+              >
+                {manualGrid?.is_active_for_pipeline ? 'خط لوله: اعمال روی نشانگر و UDP' : (manualGrid?.enabled ? 'خط لوله: بدون آفست فعال' : 'خط لوله: اصلاح غیرفعال')}
+              </span>
               {manualGrid?.is_bypassed && (
                 <span style={{ fontSize: 11, backgroundColor: 'rgba(244, 63, 94, 0.2)', color: '#f43f5e', padding: '2px 8px', borderRadius: 4, fontWeight: 700 }}>
                   مقایسه (اصلاح موقتاً خاموش)
@@ -445,8 +470,29 @@ export const ManualGridFineTuning: React.FC<ManualGridFineTuningProps> = ({
           </div>
         </div>
 
-        {/* Global Save / Cancel / Compare Actions */}
+        {/* Global Save / Cancel / Compare / Enable Actions */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          {/* Global Enable / Disable Toggle */}
+          <button
+            onClick={() => onSendCommand({ action: 'manual_grid_toggle_enable', enabled: !manualGrid?.enabled })}
+            title={manualGrid?.enabled ? 'تنظیم دستی روشن است — کلیک برای خاموش‌کردن موقت (کلید E)' : 'تنظیم دستی خاموش است — کلیک برای فعال‌سازی و اعمال روی خروجی (کلید E)'}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '7px 12px',
+              backgroundColor: manualGrid?.enabled ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+              border: `1px solid ${manualGrid?.enabled ? '#10b981' : '#ef4444'}`,
+              borderRadius: 6,
+              color: manualGrid?.enabled ? '#10b981' : '#f87171',
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            <Power size={14} />
+            {manualGrid?.enabled ? 'اصلاح: روشن' : 'اصلاح: خاموش (روشن‌کردن)'}
+          </button>
           {/* Compare Before/After Toggle */}
           <button
             onClick={() => onSendCommand({ action: 'manual_grid_toggle_bypass' })}

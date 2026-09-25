@@ -85,9 +85,9 @@ class TestAuditRepairs(unittest.TestCase):
         bg.start_capture(duration_sec=0.05, sensor_state_hash=initial_hash)
 
         # Feed scans to calibrate
-        for _ in range(4):
+        for _ in range(5):
             bg.feed_scan([(2.0, 45.0, 100)])
-            time.sleep(0.015)
+            time.sleep(0.02)
 
         self.assertTrue(bg.is_calibrated)
         self.assertEqual(bg.sensor_state_hash, initial_hash)

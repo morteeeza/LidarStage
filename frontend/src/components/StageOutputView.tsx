@@ -301,6 +301,27 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
             padding: '6px 12px',
           }}
         >
+          {state?.manual_grid?.enabled && (state?.manual_grid?.has_active_offsets || state?.manual_grid?.is_active_for_pipeline) && (
+            <div
+              title="Manual precision grid correction is active and applied to touch positions"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '2px 8px',
+                borderRadius: 4,
+                backgroundColor: 'rgba(16, 185, 129, 0.15)',
+                border: '1px solid rgba(16, 185, 129, 0.4)',
+                color: '#10b981',
+                fontSize: 10,
+                fontWeight: 700,
+                letterSpacing: '0.04em',
+              }}
+            >
+              <div style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: '#10b981' }} />
+              FINE-TUNING ACTIVE
+            </div>
+          )}
           <button
             onClick={() => setShowGrid(!showGrid)}
             title="Toggle Alignment Grid"

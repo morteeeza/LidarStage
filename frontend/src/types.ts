@@ -277,6 +277,8 @@ export interface ManualGridState {
   is_valid: boolean;
   invalidation_reason: string;
   is_bypassed: boolean;
+  is_active_for_pipeline?: boolean;
+  has_active_offsets?: boolean;
   live_test: boolean;
   has_unsaved_changes: boolean;
   active_point_id: number;

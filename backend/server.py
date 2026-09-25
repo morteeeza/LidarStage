@@ -542,6 +542,8 @@ class LidarStageCore:
         interpolated = self.interpolator.get_interpolated()
         if "tracks" in state and interpolated:
             updated_tracks = []
+            disp_w = self.config.display.get_width_in_mm()
+            disp_h = self.config.display.get_height_in_mm()
             for trk in state["tracks"]:
                 tid = trk.get("id")
                 if tid in interpolated:
@@ -549,12 +551,31 @@ class LidarStageCore:
                     t_copy = dict(trk)
                     t_copy["x"] = round(vals[0], 3)
                     t_copy["y"] = round(vals[1], 3)
-                    t_copy["norm_x"] = round(vals[2], 3)
-                    t_copy["norm_y"] = round(vals[3], 3)
+                    t_copy["norm_x"] = round(vals[2], 4)
+                    t_copy["norm_y"] = round(vals[3], 4)
+                    t_copy["mm_x"] = round(vals[2] * disp_w, 1)
+                    t_copy["mm_y"] = round(vals[3] * disp_h, 1)
                     updated_tracks.append(t_copy)
                 else:
                     updated_tracks.append(trk)
             state["tracks"] = updated_tracks
+
+            if "touches" in state and state["touches"]:
+                updated_touches = []
+                for tch in state["touches"]:
+                    tid = tch.get("id")
+                    if tid in interpolated:
+                        vals = interpolated[tid]
+                        tch_copy = dict(tch)
+                        tch_copy["norm_x"] = round(vals[2], 4)
+                        tch_copy["norm_y"] = round(vals[3], 4)
+                        tch_copy["mm_x"] = round(vals[2] * disp_w, 1)
+                        tch_copy["mm_y"] = round(vals[3] * disp_h, 1)
+                        updated_touches.append(tch_copy)
+                    else:
+                        updated_touches.append(tch)
+                state["touches"] = updated_touches
+
             state["time"] = round(time.time(), 3)
         return state
 

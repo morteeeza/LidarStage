@@ -543,6 +543,9 @@ class ManualGridSession:
         pt.updated_at = time.time()
 
         self.has_unsaved_changes = True
+        self.enabled = True
+        self.is_valid = True
+        self.invalidation_reason = ""
         self.accumulator.reset()
         self._sync_corrector()
         return True
@@ -571,6 +574,10 @@ class ManualGridSession:
                 self.has_unsaved_changes = True
                 break
 
+        # Explicit operator adjustment activates manual grid for the current calibration
+        self.enabled = True
+        self.is_valid = True
+        self.invalidation_reason = ""
         self._sync_corrector()
 
     def set_offset(self, point_id: int, dx_mm: float, dy_mm: float):
@@ -588,6 +595,9 @@ class ManualGridSession:
                 p.updated_at = time.time()
                 self.has_unsaved_changes = True
                 break
+        self.enabled = True
+        self.is_valid = True
+        self.invalidation_reason = ""
         self._sync_corrector()
 
     def reset_point(self, point_id: Optional[int] = None):
@@ -627,9 +637,12 @@ class ManualGridSession:
     def toggle_enable(self, enabled: Optional[bool] = None) -> bool:
         """Toggles global enable/disable of manual grid correction."""
         if enabled is not None:
-            self.enabled = enabled
+            self.enabled = bool(enabled)
         else:
             self.enabled = not self.enabled
+        if self.enabled:
+            self.is_valid = True
+            self.invalidation_reason = ""
         self._sync_corrector()
         return self.enabled
 
@@ -648,11 +661,14 @@ class ManualGridSession:
         """
         self.saved_points = self._clone_points(self.working_points)
         self.has_unsaved_changes = False
+        self.enabled = True
+        self.is_valid = True
+        self.invalidation_reason = ""
 
         data = {
             "version": "1.0",
             "saved_at": datetime.now().isoformat(),
-            "enabled": self.enabled,
+            "enabled": True,
             "base_calibration_fingerprint": self.base_fingerprint,
             "display": {
                 "width_mm": self.display_width_mm,
@@ -711,13 +727,18 @@ class ManualGridSession:
                 is_valid = False
                 reason = f"Wall size mismatch ({saved_w}x{saved_h}mm vs current {self.display_width_mm}x{self.display_height_mm}mm)."
 
-            self.enabled = bool(data.get("enabled", True)) and is_valid
+            pts_data = data.get("points", [])
+            has_offsets = any(abs(p.get("dx_mm", 0.0)) > 0.01 or abs(p.get("dy_mm", 0.0)) > 0.01 for p in pts_data)
+
+            if is_valid:
+                self.enabled = True if has_offsets else bool(data.get("enabled", True))
+            else:
+                self.enabled = False
             self.is_valid = is_valid
             self.invalidation_reason = reason
             self.step_fine_mm = float(data.get("step_fine_mm", 1.0))
             self.step_coarse_mm = float(data.get("step_coarse_mm", 10.0))
 
-            pts_data = data.get("points", [])
             if pts_data and len(pts_data) == self.TOTAL_TARGETS:
                 self.saved_points = [ManualGridPoint.from_dict(d) for d in pts_data]
             else:
@@ -726,7 +747,7 @@ class ManualGridSession:
             self.working_points = self._clone_points(self.saved_points)
             self.has_unsaved_changes = False
             self._sync_corrector()
-            logger.info("[ManualGrid] Loaded manual grid configuration (valid=%s)", is_valid)
+            logger.info("[ManualGrid] Loaded manual grid configuration (valid=%s, enabled=%s)", is_valid, self.enabled)
             return True
         except Exception as e:
             logger.error("[ManualGrid] Error loading manual grid configuration: %s", e)
@@ -750,6 +771,8 @@ class ManualGridSession:
             "is_valid": self.is_valid,
             "invalidation_reason": self.invalidation_reason,
             "is_bypassed": self.is_bypassed,
+            "is_active_for_pipeline": self.corrector.is_active_for_pipeline(),
+            "has_active_offsets": self.corrector._has_active_offsets,
             "live_test": self.live_test_enabled,
             "has_unsaved_changes": self.has_unsaved_changes,
             "active_point_id": self.active_point_id,
