@@ -370,6 +370,8 @@ class Cluster:
     norm_y: float
     point_count: int
     radius: float
+    pre_manual_norm_x: float = 0.5
+    pre_manual_norm_y: float = 0.5
     mm_x: float = 0.0
     mm_y: float = 0.0
     wrist_centroid: Tuple[float, float] = (0.0, 0.0)
@@ -385,6 +387,8 @@ class Track:
     y: float
     norm_x: float
     norm_y: float
+    pre_manual_norm_x: float = 0.5
+    pre_manual_norm_y: float = 0.5
     mm_x: float = 0.0
     mm_y: float = 0.0
     vx: float = 0.0
@@ -492,6 +496,8 @@ class StageTracker:
             ys = [pt.y for pt in cluster_pts]
             nxs = [pt.norm_x for pt in cluster_pts]
             nys = [pt.norm_y for pt in cluster_pts]
+            pre_nxs = [getattr(pt, "pre_manual_norm_x", pt.norm_x) for pt in cluster_pts]
+            pre_nys = [getattr(pt, "pre_manual_norm_y", pt.norm_y) for pt in cluster_pts]
             mmxs = [getattr(pt, "mm_x", pt.norm_x * 2000.0) for pt in cluster_pts]
             mmys = [getattr(pt, "mm_y", pt.norm_y * 1125.0) for pt in cluster_pts]
 
@@ -532,6 +538,8 @@ class StageTracker:
                     y=cy,
                     norm_x=cn_x,
                     norm_y=cn_y,
+                    pre_manual_norm_x=float(np.median(pre_nxs)),
+                    pre_manual_norm_y=float(np.median(pre_nys)),
                     mm_x=cm_x,
                     mm_y=cm_y,
                     point_count=len(cluster_pts),
@@ -797,11 +805,16 @@ class StageTracker:
                     if track.filter_stage is not None and track.filter_norm is not None:
                         track.x, track.y = track.filter_stage.update(tgt_x, tgt_y)
                         track.norm_x, track.norm_y = track.filter_norm.update(tgt_nx, tgt_ny)
+                        # Simple smoothing for pre-manual norms since they are just used for static capture
+                        track.pre_manual_norm_x = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_x + self.config.smoothing_factor * c.pre_manual_norm_x
+                        track.pre_manual_norm_y = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_y + self.config.smoothing_factor * c.pre_manual_norm_y
                     else:
                         track.x = (1.0 - self.config.smoothing_factor) * track.x + self.config.smoothing_factor * tgt_x
                         track.y = (1.0 - self.config.smoothing_factor) * track.y + self.config.smoothing_factor * tgt_y
                         track.norm_x = (1.0 - self.config.smoothing_factor) * track.norm_x + self.config.smoothing_factor * tgt_nx
                         track.norm_y = (1.0 - self.config.smoothing_factor) * track.norm_y + self.config.smoothing_factor * tgt_ny
+                        track.pre_manual_norm_x = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_x + self.config.smoothing_factor * c.pre_manual_norm_x
+                        track.pre_manual_norm_y = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_y + self.config.smoothing_factor * c.pre_manual_norm_y
 
                     track.mm_x = c.mm_x
                     track.mm_y = c.mm_y
@@ -909,6 +922,8 @@ class StageTracker:
                     y=c.y,
                     norm_x=c.norm_x,
                     norm_y=c.norm_y,
+                    pre_manual_norm_x=c.pre_manual_norm_x,
+                    pre_manual_norm_y=c.pre_manual_norm_y,
                     mm_x=c.mm_x,
                     mm_y=c.mm_y,
                     point_count=c.point_count,

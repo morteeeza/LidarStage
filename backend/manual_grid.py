@@ -542,6 +542,16 @@ class ManualGridSession:
         pt.captured_at = time.time()
         pt.updated_at = time.time()
 
+        logger.info(
+            "[ManualGrid Capture] pt=%d target=(%.4f,%.4f) sample=(%.4f,%.4f) "
+            "delta_mm=(%.1f,%.1f) existing_dx=%.1f existing_dy=%.1f",
+            pt.id, pt.target_norm_x, pt.target_norm_y,
+            coord[0], coord[1],
+            (coord[0] - pt.target_norm_x) * self.display_width_mm,
+            (coord[1] - pt.target_norm_y) * self.display_height_mm,
+            pt.dx_mm, pt.dy_mm
+        )
+
         self.has_unsaved_changes = True
         self.enabled = True
         self.is_valid = True

@@ -325,7 +325,17 @@ class LidarStageCore:
                         (best_t.norm_y - active_pt.target_norm_y) * self.pipeline.disp_h_m
                     )
                     if dist_to_target < 0.45:
-                        self.manual_grid_session.feed_touch(best_t.norm_x, best_t.norm_y)
+                        import logging
+                        logging.getLogger(__name__).debug(
+                            "[ManualGrid Feed] pt=%d track.norm=(%.4f,%.4f) target_norm=(%.4f,%.4f) "
+                            "existing_dx=%.1f existing_dy=%.1f pipeline_has_manual_grid=%s pre_manual=(%.4f,%.4f)",
+                            active_pt.id, best_t.norm_x, best_t.norm_y,
+                            active_pt.target_norm_x, active_pt.target_norm_y,
+                            active_pt.dx_mm, active_pt.dy_mm,
+                            self.manual_grid_session.corrector.is_active_for_pipeline(),
+                            best_t.pre_manual_norm_x, best_t.pre_manual_norm_y
+                        )
+                        self.manual_grid_session.feed_touch(best_t.pre_manual_norm_x, best_t.pre_manual_norm_y)
 
         # 4. Output Dispatch (OSC, UDP, Pointer Engine)
         diag_dict = self.framer.diagnostics.to_dict()

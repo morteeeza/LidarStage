@@ -45,6 +45,8 @@ class StagePoint:
     is_background: bool = False
     z: float = 0.0  # Interaction plane offset / height
     timestamp: float = 0.0
+    pre_manual_norm_x: float = 0.0
+    pre_manual_norm_y: float = 0.0
 
     def __post_init__(self):
         if self.stage_x == 0.0 and self.x != 0.0:
@@ -282,15 +284,27 @@ class StagePipeline:
                     if self.local_warp is not None:
                         u, v = self.local_warp.apply(u, v)
 
+                    pre_u, pre_v = u, v
+
                     # Apply continuous manual precision grid correction
                     if self.manual_grid is not None and getattr(self.manual_grid, "is_active_for_pipeline", lambda: False)():
                         u, v = self.manual_grid.apply(u, v, self.disp_w_mm, self.disp_h_mm)
+                        if abs(u - pre_u) > 0.001 or abs(v - pre_v) > 0.001:
+                            logger.debug(
+                                "[Pipeline ManualGrid] pre=(%.4f,%.4f) post=(%.4f,%.4f) delta_mm=(%.1f,%.1f)",
+                                pre_u, pre_v, u, v,
+                                (u - pre_u) * self.disp_w_mm, (v - pre_v) * self.disp_h_mm
+                            )
 
                     norm_x = max(0.0, min(1.0, u))
                     norm_y = max(0.0, min(1.0, v))
+                    pre_manual_norm_x = max(0.0, min(1.0, pre_u))
+                    pre_manual_norm_y = max(0.0, min(1.0, pre_v))
                 else:
                     norm_x = 0.5
                     norm_y = 0.5
+                    pre_manual_norm_x = 0.5
+                    pre_manual_norm_y = 0.5
             else:
                 # Fallback to display surface / zone when uncalibrated or calibrating
                 inside = in_physical_zone
@@ -304,11 +318,15 @@ class StagePipeline:
                     u = (stage_x - (circle_cx - self.cal.circle_radius)) / self.zone_w
                     v = (circle_cy + self.cal.circle_radius - stage_y) / self.zone_h
 
+                pre_u, pre_v = u, v
+
                 if not is_calibrating and self.manual_grid is not None and getattr(self.manual_grid, "is_active_for_pipeline", lambda: False)():
                     u, v = self.manual_grid.apply(u, v, self.disp_w_mm, self.disp_h_mm)
 
                 norm_x = max(0.0, min(1.0, u))
                 norm_y = max(0.0, min(1.0, v))
+                pre_manual_norm_x = max(0.0, min(1.0, pre_u))
+                pre_manual_norm_y = max(0.0, min(1.0, pre_v))
 
             # Wall physical mm & screen pixel coordinates
             mm_x = round(norm_x * self.disp_w_mm, 2)
@@ -335,7 +353,9 @@ class StagePipeline:
                 inside_zone=inside,
                 is_background=is_bg,
                 z=round(self.interaction_offset_m, 4),
-                timestamp=now_t
+                timestamp=now_t,
+                pre_manual_norm_x=round(pre_manual_norm_x, 4),
+                pre_manual_norm_y=round(pre_manual_norm_y, 4)
             ))
 
         return stage_points
