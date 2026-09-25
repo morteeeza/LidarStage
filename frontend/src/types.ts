@@ -249,6 +249,60 @@ export interface ProfileSummary {
   file_size: number;
 }
 
+export interface ManualGridPointData {
+  id: number;
+  row: number;
+  col: number;
+  name: string;
+  target_norm_x: number;
+  target_norm_y: number;
+  target_mm_x: number;
+  target_mm_y: number;
+  captured: boolean;
+  sample_norm_x: number;
+  sample_norm_y: number;
+  sample_mm_x: number;
+  sample_mm_y: number;
+  dx_mm: number;
+  dy_mm: number;
+  sample_quality: 'PENDING' | 'EXCELLENT' | 'GOOD' | 'UNSTABLE' | string;
+  dispersion_mm: number;
+  samples_count: number;
+  captured_at?: number;
+  updated_at?: number;
+}
+
+export interface ManualGridState {
+  enabled: boolean;
+  is_valid: boolean;
+  invalidation_reason: string;
+  is_bypassed: boolean;
+  live_test: boolean;
+  has_unsaved_changes: boolean;
+  active_point_id: number;
+  total_points: number;
+  cols: number;
+  rows: number;
+  step_fine_mm: number;
+  step_coarse_mm: number;
+  display: {
+    width_mm: number;
+    height_mm: number;
+    res_width: number;
+    res_height: number;
+  };
+  active_point: ManualGridPointData | null;
+  stability: {
+    is_stable: boolean;
+    progress: number;
+    sample_count: number;
+    dispersion_mm: number;
+    quality: string;
+    phase: string;
+  };
+  points: ManualGridPointData[];
+}
+
 export interface PointerEventLog {
   time: number;
   target_id: number | null;
@@ -357,6 +411,7 @@ export interface LidarState {
   sensor?: SensorPlacementConfig;
   zone: ZoneData;
   calibration_session?: CalibrationSessionState;
+  manual_grid?: ManualGridState;
   hand_observation?: HandObservationData | null;
   pointer?: PointerState;
   points: [number, number, number, number][]; // [x, y, intensity, inside_zone]

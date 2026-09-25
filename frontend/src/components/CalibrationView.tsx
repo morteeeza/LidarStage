@@ -18,6 +18,7 @@ import {
   Award,
   Sparkles,
   MousePointer,
+  Grid,
 } from 'lucide-react';
 
 interface CalibrationViewProps {
@@ -26,6 +27,7 @@ interface CalibrationViewProps {
   profiles: ProfileSummary[];
   onSendCommand: (cmd: Record<string, any>) => void;
   onOpenOutputWindow?: () => void;
+  onProceedToManualTuning?: () => void;
 }
 
 export const CalibrationView: React.FC<CalibrationViewProps> = ({
@@ -34,6 +36,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   profiles,
   onSendCommand,
   onOpenOutputWindow,
+  onProceedToManualTuning,
 }) => {
   const session = state?.calibration_session;
   const [selectedMode, setSelectedMode] = useState<string>('9_POINT');
@@ -1394,6 +1397,31 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                 >
                   <Save size={16} /> Accept & Activate
                 </button>
+                {onProceedToManualTuning && (
+                  <button
+                    onClick={() => {
+                      handleAcceptCalibration();
+                      onProceedToManualTuning();
+                    }}
+                    disabled={!session.metrics.passed}
+                    style={{
+                      padding: '10px 18px',
+                      backgroundColor: 'rgba(0, 229, 255, 0.15)',
+                      border: '1px solid var(--accent-cyan)',
+                      borderRadius: 6,
+                      color: 'var(--accent-cyan)',
+                      fontWeight: 700,
+                      fontSize: 13,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      cursor: session.metrics.passed ? 'pointer' : 'not-allowed',
+                    }}
+                    title="اعمال کالیبراسیون و ورود به صفحه تنظیم دستی دقت"
+                  >
+                    <Grid size={16} /> ادامه به تنظیم دستی دقت →
+                  </button>
+                )}
               </div>
             </div>
           )}

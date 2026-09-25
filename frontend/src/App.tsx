@@ -10,6 +10,7 @@ import { OutputWindowLauncher } from './components/OutputWindowLauncher';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 import { ReplayControls } from './components/ReplayControls';
 import { PresetSelector } from './components/PresetSelector';
+import { ManualGridFineTuning } from './components/ManualGridFineTuning';
 import {
   Monitor,
   Wrench,
@@ -24,6 +25,7 @@ import {
   AlertOctagon,
   ChevronDown,
   Layers,
+  Grid,
 } from 'lucide-react';
 
 export const App: React.FC = () => {
@@ -37,7 +39,7 @@ export const App: React.FC = () => {
   });
 
   const [activeTab, setActiveTab] = useState<
-    'setup' | 'calibration' | 'stage' | 'pointer' | 'outputs' | 'diagnostics' | 'replay'
+    'setup' | 'calibration' | 'manual_tuning' | 'stage' | 'pointer' | 'outputs' | 'diagnostics' | 'replay'
   >('setup');
 
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
@@ -78,10 +80,12 @@ export const App: React.FC = () => {
       } else if (e.key === '2') {
         setActiveTab('calibration');
       } else if (e.key === '3') {
-        setActiveTab('stage');
+        setActiveTab('manual_tuning');
       } else if (e.key === '4') {
-        setActiveTab('pointer');
+        setActiveTab('stage');
       } else if (e.key === '5') {
+        setActiveTab('pointer');
+      } else if (e.key === '6') {
         setActiveTab('outputs');
       }
     };
@@ -230,6 +234,7 @@ export const App: React.FC = () => {
             {[
               { id: 'setup', label: '1. Setup & Sensor', icon: Wrench },
               { id: 'calibration', label: '2. Calibration', icon: Crosshair },
+              { id: 'manual_tuning', label: '2.1 Fine Tuning (تنظیم دستی)', icon: Grid },
               { id: 'stage', label: '3. Stage', icon: Monitor },
               { id: 'pointer', label: '4. Pointer Control', icon: MousePointer },
               { id: 'outputs', label: '5. Outputs', icon: Radio },
@@ -359,6 +364,19 @@ export const App: React.FC = () => {
               profiles={profiles}
               onSendCommand={sendCommand}
               onOpenOutputWindow={handleOpenOutputWindow}
+              onProceedToManualTuning={() => setActiveTab('manual_tuning')}
+            />
+          </div>
+        )}
+
+        {/* 2.1 Manual Grid Fine Tuning */}
+        {!presentationMode && activeTab === 'manual_tuning' && (
+          <div style={{ width: '100%', height: '100%', overflowY: 'auto', padding: '24px 0' }}>
+            <ManualGridFineTuning
+              state={state}
+              config={config}
+              onSendCommand={sendCommand}
+              onProceedToStage={() => setActiveTab('stage')}
             />
           </div>
         )}

@@ -79,9 +79,9 @@ class TestBackgroundSubtraction(unittest.TestCase):
     def test_serialization(self):
         bg = BackgroundModel(bin_count=720, threshold_mm=50.0)
         bg.start_capture(duration_sec=0.05)
-        for _ in range(4):
+        for _ in range(5):
             bg.feed_scan([(1.5, 30.0, 100)])
-            time.sleep(0.015)
+            time.sleep(0.02)
 
         data = bg.to_dict()
         self.assertTrue(data["is_calibrated"])

@@ -239,6 +239,33 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
         }
       }
 
+      // 6. Manual Precision Grid 20-Target Overlay
+      const manualGrid = state?.manual_grid;
+      if (manualGrid && manualGrid.points && manualGrid.points.length === 20 && (manualGrid.live_test || showGrid)) {
+        const activePt = manualGrid.active_point;
+        manualGrid.points.forEach((pt) => {
+          const isAct = activePt?.id === pt.id;
+          const px = pt.target_norm_x * w;
+          const py = pt.target_norm_y * h;
+
+          ctx.strokeStyle = isAct ? '#00e5ff' : 'rgba(255, 255, 255, 0.25)';
+          ctx.lineWidth = isAct ? 2.5 : 1;
+          ctx.beginPath();
+          ctx.arc(px, py, isAct ? 22 : 12, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(px - 14, py); ctx.lineTo(px + 14, py);
+          ctx.moveTo(px, py - 14); ctx.lineTo(px, py + 14);
+          ctx.stroke();
+
+          ctx.font = isAct ? 'bold 11px sans-serif' : '9px sans-serif';
+          ctx.fillStyle = isAct ? '#00e5ff' : 'rgba(255, 255, 255, 0.5)';
+          ctx.textAlign = 'center';
+          ctx.fillText(`${pt.id}`, px, py - (isAct ? 26 : 16));
+        });
+      }
+
       ctx.restore();
       animationFrameId = requestAnimationFrame(render);
     };

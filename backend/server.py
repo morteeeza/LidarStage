@@ -33,6 +33,7 @@ from backend.pointer import PointerEngine, PointerConfig
 from backend.display import enumerate_monitors
 from backend.sensor_master import SensorMasterCalibration
 from backend.background import BackgroundModel
+from backend.manual_grid import ManualGridSession, compute_base_calibration_fingerprint
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -96,6 +97,22 @@ class LidarStageCore:
             except Exception as e:
                 print(f"[Server] Failed to load local_warp on init: {e}")
 
+        # Manual Precision Grid Fine-Tuning Session
+        base_fp = compute_base_calibration_fingerprint(
+            self.config.calibration.homography_matrix,
+            self.config.display.get_width_in_mm(),
+            self.config.display.get_height_in_mm(),
+            self.config.display.resolution_width,
+            self.config.display.resolution_height
+        )
+        self.manual_grid_session = ManualGridSession(
+            display_width_mm=self.config.display.get_width_in_mm(),
+            display_height_mm=self.config.display.get_height_in_mm(),
+            res_w=self.config.display.resolution_width,
+            res_h=self.config.display.resolution_height,
+            base_calibration_fingerprint=base_fp
+        )
+
         self.pipeline = StagePipeline(
             self.config.calibration,
             self.config.filtering,
@@ -103,7 +120,8 @@ class LidarStageCore:
             self.config.display,
             sensor_master=self.sensor_master,
             background_model=self.background_model,
-            local_warp=init_local_warp
+            local_warp=init_local_warp,
+            manual_grid=self.manual_grid_session.corrector
         )
         self.tracker = StageTracker(self.config.tracker)
         self.hand_tracker = HandTracker(self.config.tracker)
@@ -295,6 +313,20 @@ class LidarStageCore:
         else:
             self.hand_tracker.reset()
 
+        # Feed touch observation to manual precision grid session if active
+        if not is_cal and hasattr(self, "manual_grid_session") and tracks:
+            active_pt = self.manual_grid_session.get_active_point()
+            if active_pt:
+                cand_touches = [t for t in tracks if t.state in ("CONFIRMING", "ACTIVE")]
+                if cand_touches:
+                    best_t = min(cand_touches, key=lambda t: math.hypot(t.norm_x - active_pt.target_norm_x, t.norm_y - active_pt.target_norm_y))
+                    dist_to_target = math.hypot(
+                        (best_t.norm_x - active_pt.target_norm_x) * self.pipeline.disp_w_m,
+                        (best_t.norm_y - active_pt.target_norm_y) * self.pipeline.disp_h_m
+                    )
+                    if dist_to_target < 0.45:
+                        self.manual_grid_session.feed_touch(best_t.norm_x, best_t.norm_y)
+
         # 4. Output Dispatch (OSC, UDP, Pointer Engine)
         diag_dict = self.framer.diagnostics.to_dict()
         self.outputs.dispatch_frame(tracks, events, diag_dict)
@@ -369,6 +401,7 @@ class LidarStageCore:
                 "profile_name": self.config.calibration.calibration_profile_name
             },
             "calibration_session": self.calibration_session.to_state_dict(),
+            "manual_grid": self.manual_grid_session.to_dict(),
             "hand_observation": hand_obs.to_dict() if hand_obs else None,
             "raw_cluster_centroid": list(hand_obs.centroid) if (hand_obs and hand_obs.centroid) else None,
             "pointer": self.pointer_engine.get_state_dict(),
@@ -471,6 +504,7 @@ class LidarStageCore:
                 "profile_name": self.config.calibration.calibration_profile_name
             },
             "calibration_session": self.calibration_session.to_state_dict(),
+            "manual_grid": self.manual_grid_session.to_dict(),
             "hand_observation": None,
             "raw_cluster_centroid": None,
             "pointer": self.pointer_engine.get_state_dict(),
@@ -607,13 +641,21 @@ class LidarStageCore:
             except Exception as e:
                 print(f"[Warning] Failed to save sensor_master: {e}")
 
+            self.manual_grid_session.update_base_setup(
+                homography=self.config.calibration.homography_matrix,
+                disp_w_mm=self.config.display.get_width_in_mm(),
+                disp_h_mm=self.config.display.get_height_in_mm(),
+                res_w=self.config.display.resolution_width,
+                res_h=self.config.display.resolution_height
+            )
             self.pipeline.update_configs(
                 self.config.calibration,
                 self.config.filtering,
                 self.config.sensor,
                 self.config.display,
                 sensor_master=self.sensor_master,
-                background_model=self.background_model
+                background_model=self.background_model,
+                manual_grid=self.manual_grid_session.corrector
             )
             self.tracker.update_config(self.config.tracker)
             self.hand_tracker.update_config(self.config.tracker)
@@ -828,13 +870,93 @@ class LidarStageCore:
             self.hand_tracker.reset()
             self.tracker.reset()
 
+            # Automatically invalidate and disable manual grid when base calibration changes
+            self.manual_grid_session.update_base_setup(
+                homography=self.calibration_session.homography_matrix,
+                disp_w_mm=self.config.display.get_width_in_mm(),
+                disp_h_mm=self.config.display.get_height_in_mm(),
+                res_w=self.config.display.resolution_width,
+                res_h=self.config.display.resolution_height
+            )
+
             self.calibration_session.is_active = False
             return {
                 "status": "ok",
                 "config": self.config.to_dict(),
                 "metrics": self.calibration_session.metrics.to_dict(),
-                "profiles": self.profile_manager.list_profiles()
+                "profiles": self.profile_manager.list_profiles(),
+                "manual_grid": self.manual_grid_session.to_dict()
             }
+
+        # --------------------------------------------------------------------
+        # Manual Precision Grid Fine-Tuning Commands ("تنظیم دستی دقت")
+        # --------------------------------------------------------------------
+        elif action == "manual_grid_get_state":
+            return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_select_point":
+            p_id = int(cmd.get("point_id", 1))
+            self.manual_grid_session.select_point(p_id)
+            return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_adjust_offset":
+            p_id = cmd.get("point_id")
+            dx = float(cmd.get("delta_x_mm", 0.0))
+            dy = float(cmd.get("delta_y_mm", 0.0))
+            self.manual_grid_session.adjust_offset(p_id, dx, dy)
+            return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_set_offset":
+            p_id = int(cmd.get("point_id", 1))
+            dx = float(cmd.get("dx_mm", 0.0))
+            dy = float(cmd.get("dy_mm", 0.0))
+            self.manual_grid_session.set_offset(p_id, dx, dy)
+            return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_capture_sample":
+            p_id = cmd.get("point_id")
+            ok = self.manual_grid_session.capture_sample(p_id)
+            return {"status": "ok" if ok else "error", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_reset_point":
+            p_id = cmd.get("point_id")
+            self.manual_grid_session.reset_point(p_id)
+            return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_reset_all":
+            self.manual_grid_session.reset_all()
+            return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_toggle_live_test":
+            enabled = cmd.get("enabled", None)
+            res = self.manual_grid_session.toggle_live_test(enabled)
+            return {"status": "ok", "live_test": res, "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_toggle_bypass":
+            res = self.manual_grid_session.toggle_bypass()
+            return {"status": "ok", "is_bypassed": res, "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_toggle_enable":
+            enabled = cmd.get("enabled", None)
+            res = self.manual_grid_session.toggle_enable(enabled)
+            return {"status": "ok", "enabled": res, "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_save":
+            ok = self.manual_grid_session.save()
+            return {"status": "ok" if ok else "error", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_cancel":
+            self.manual_grid_session.cancel()
+            return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_set_steps":
+            fine = cmd.get("step_fine_mm")
+            coarse = cmd.get("step_coarse_mm")
+            if fine is not None:
+                self.manual_grid_session.step_fine_mm = max(0.1, float(fine))
+            if coarse is not None:
+                self.manual_grid_session.step_coarse_mm = max(0.5, float(coarse))
+            return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
 
         # --------------------------------------------------------------------
         # Background Subtraction & Dynamic Segmentation Commands
@@ -965,17 +1087,26 @@ class LidarStageCore:
                 else:
                     self.config.calibration.background_model = None
 
+                self.manual_grid_session.update_base_setup(
+                    homography=self.config.calibration.homography_matrix,
+                    disp_w_mm=self.config.display.get_width_in_mm(),
+                    disp_h_mm=self.config.display.get_height_in_mm(),
+                    res_w=self.config.display.resolution_width,
+                    res_h=self.config.display.resolution_height
+                )
+
                 self.pipeline.update_configs(
                     self.config.calibration,
                     self.config.filtering,
                     self.config.sensor,
                     self.config.display,
                     sensor_master=self.sensor_master,
-                    background_model=self.background_model
+                    background_model=self.background_model,
+                    manual_grid=self.manual_grid_session.corrector
                 )
                 save_config(self.config, self.config_path)
 
-            return {"status": "ok", "profile": data, "warnings": warnings, "config": self.config.to_dict()}
+            return {"status": "ok", "profile": data, "warnings": warnings, "config": self.config.to_dict(), "manual_grid": self.manual_grid_session.to_dict()}
 
         elif action == "profile_list":
             return {"status": "ok", "profiles": self.profile_manager.list_profiles()}

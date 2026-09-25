@@ -69,7 +69,8 @@ class StagePipeline:
         display: Optional[DisplayConfig] = None,
         sensor_master: Optional[SensorMasterCalibration] = None,
         background_model: Optional[BackgroundModel] = None,
-        local_warp: Optional[Any] = None
+        local_warp: Optional[Any] = None,
+        manual_grid: Optional[Any] = None
     ):
         self.cal = calibration
         self.flt = filtering
@@ -78,6 +79,7 @@ class StagePipeline:
         self.sensor_master = sensor_master or SensorMasterCalibration.load()
         self.background_model = background_model
         self.local_warp = local_warp
+        self.manual_grid = manual_grid
         self._precompute_transforms()
 
     def update_configs(
@@ -88,7 +90,8 @@ class StagePipeline:
         display: Optional[DisplayConfig] = None,
         sensor_master: Optional[SensorMasterCalibration] = None,
         background_model: Optional[BackgroundModel] = None,
-        local_warp: Optional[Any] = None
+        local_warp: Optional[Any] = None,
+        manual_grid: Optional[Any] = None
     ):
         self.cal = calibration
         self.flt = filtering
@@ -102,6 +105,8 @@ class StagePipeline:
             self.background_model = background_model
         if local_warp is not None:
             self.local_warp = local_warp
+        if manual_grid is not None:
+            self.manual_grid = manual_grid
         self._precompute_transforms()
 
     def _precompute_transforms(self):
@@ -277,6 +282,10 @@ class StagePipeline:
                     if self.local_warp is not None:
                         u, v = self.local_warp.apply(u, v)
 
+                    # Apply continuous manual precision grid correction
+                    if self.manual_grid is not None and getattr(self.manual_grid, "is_active_for_pipeline", lambda: False)():
+                        u, v = self.manual_grid.apply(u, v, self.disp_w_mm, self.disp_h_mm)
+
                     norm_x = max(0.0, min(1.0, u))
                     norm_y = max(0.0, min(1.0, v))
                 else:
@@ -294,6 +303,9 @@ class StagePipeline:
                 else:
                     u = (stage_x - (circle_cx - self.cal.circle_radius)) / self.zone_w
                     v = (circle_cy + self.cal.circle_radius - stage_y) / self.zone_h
+
+                if not is_calibrating and self.manual_grid is not None and getattr(self.manual_grid, "is_active_for_pipeline", lambda: False)():
+                    u, v = self.manual_grid.apply(u, v, self.disp_w_mm, self.disp_h_mm)
 
                 norm_x = max(0.0, min(1.0, u))
                 norm_y = max(0.0, min(1.0, v))
