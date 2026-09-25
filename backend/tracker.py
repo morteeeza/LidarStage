@@ -251,6 +251,7 @@ class HandObservation:
     rejection_reason: str = ""              # Reason code: "NO_POINTS", "NO_HAND_CLUSTER", "TOO_MANY_CLUSTERS", "SPREAD_TOO_LARGE", "OUT_OF_RANGE", "LOW_CONFIDENCE", etc.
     touch_point: Optional[Tuple[float, float, float]] = None # Fingertip (closest to interaction plane / screen)
     centroid: Optional[Tuple[float, float, float]] = None    # Median centroid (x, y, z)
+    raw_position_m: Optional[Tuple[float, float, float]] = None # Unsmoothed raw candidate position (pre-DEMA/deadzone)
     cluster_count: int = 0                  # Number of sub-clusters merged
     merged_points: List[Tuple[float, float, float]] = field(default_factory=list) # 3D stage points
     projected_points: List[Tuple[float, float]] = field(default_factory=list)      # 2D stage plane points
@@ -260,6 +261,7 @@ class HandObservation:
     def to_dict(self) -> dict:
         return {
             "position_m": [round(v, 4) for v in self.position_m],
+            "raw_position_m": [round(v, 4) for v in self.raw_position_m] if self.raw_position_m else None,
             "confidence": round(self.confidence, 2),
             "point_count": self.point_count,
             "spread_m": round(self.spread_m, 4),
@@ -542,32 +544,104 @@ class StageTracker:
 
         return clusters
 
+    @staticmethod
+    def _dbscan_numpy(coords: np.ndarray, eps: float, min_samples: int) -> np.ndarray:
+        """
+        Fast spatial grid-indexed DBSCAN in pure NumPy.
+        Runs in O(N) average time without external dependencies.
+        Returns array of cluster labels where -1 indicates noise.
+        """
+        n = len(coords)
+        if n == 0:
+            return np.array([], dtype=int)
+
+        cell_size = max(0.001, float(eps))
+        eps_sq = cell_size * cell_size
+
+        # 1. Spatial Grid Hash
+        grid: Dict[Tuple[int, int], List[int]] = {}
+        for i in range(n):
+            gx = int(math.floor(coords[i, 0] / cell_size))
+            gy = int(math.floor(coords[i, 1] / cell_size))
+            grid.setdefault((gx, gy), []).append(i)
+
+        # 2. Neighborhood queries
+        neighbors: List[List[int]] = [[] for _ in range(n)]
+        for (gx, gy), cell_indices in grid.items():
+            cand_indices: List[int] = []
+            for nx in (gx - 1, gx, gx + 1):
+                for ny in (gy - 1, gy, gy + 1):
+                    if (nx, ny) in grid:
+                        cand_indices.extend(grid[(nx, ny)])
+
+            cand_arr = np.array(cand_indices, dtype=int)
+            cand_pts = coords[cand_arr]
+            for i in cell_indices:
+                dx = cand_pts[:, 0] - coords[i, 0]
+                dy = cand_pts[:, 1] - coords[i, 1]
+                d_sq = dx * dx + dy * dy
+                mask = d_sq <= eps_sq
+                neighbors[i] = cand_arr[mask].tolist()
+
+        # 3. Cluster expansion
+        labels = np.full(n, -1, dtype=int)
+        visited = np.zeros(n, dtype=bool)
+        cluster_id = 0
+
+        for i in range(n):
+            if visited[i]:
+                continue
+            visited[i] = True
+
+            nb = neighbors[i]
+            if len(nb) < min_samples:
+                labels[i] = -1  # Noise
+            else:
+                labels[i] = cluster_id
+                seed_queue = [idx for idx in nb if idx != i]
+                in_queue = set(seed_queue)
+                head = 0
+                while head < len(seed_queue):
+                    curr = seed_queue[head]
+                    head += 1
+                    if not visited[curr]:
+                        visited[curr] = True
+                        curr_nb = neighbors[curr]
+                        if len(curr_nb) >= min_samples:
+                            for nxt in curr_nb:
+                                if nxt not in in_queue and not visited[nxt]:
+                                    seed_queue.append(nxt)
+                                    in_queue.add(nxt)
+                    if labels[curr] == -1:
+                        labels[curr] = cluster_id
+                cluster_id += 1
+
+        return labels
+
     def _cluster_dbscan(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
         """
-        DBSCAN clustering using sklearn for superior noise rejection.
+        DBSCAN clustering using sklearn when available, or built-in fast spatial NumPy DBSCAN.
         Returns list of cluster point lists (noise points excluded).
         """
+        epsilon = float(getattr(self.config, "dbscan_epsilon_m", 0.08))
+        min_samples = int(getattr(self.config, "dbscan_min_samples", 3))
+        coords = np.array([[p.x, p.y] for p in active_pts], dtype=np.float64)
+
         try:
             from sklearn.cluster import DBSCAN as SklearnDBSCAN
-
-            epsilon = getattr(self.config, "dbscan_epsilon_m", 0.08)
-            min_samples = getattr(self.config, "dbscan_min_samples", 3)
-
-            coords = np.array([[p.x, p.y] for p in active_pts], dtype=np.float64)
             db = SklearnDBSCAN(eps=epsilon, min_samples=min_samples, algorithm="ball_tree", metric="euclidean")
             labels = db.fit_predict(coords)
-
-            clusters: List[List[StagePoint]] = []
-            unique_labels = set(labels)
-            for label in unique_labels:
-                if label == -1:
-                    continue  # Noise points
-                cluster_pts = [active_pts[i] for i, lbl in enumerate(labels) if lbl == label]
-                clusters.append(cluster_pts)
-            return clusters
         except ImportError:
-            # sklearn not available — fall back silently to BFS
-            return self._cluster_bfs(active_pts)
+            labels = self._dbscan_numpy(coords, eps=epsilon, min_samples=min_samples)
+
+        clusters: List[List[StagePoint]] = []
+        unique_labels = set(labels)
+        for label in unique_labels:
+            if label == -1:
+                continue  # Exclude noise points
+            cluster_pts = [active_pts[i] for i, lbl in enumerate(labels) if lbl == label]
+            clusters.append(cluster_pts)
+        return clusters
 
     def _cluster_bfs(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
         """
@@ -914,7 +988,8 @@ class HandTracker:
         interaction_box: Optional[Tuple[float, float, float, float]] = None,
         session_id: Optional[str] = None,
         zone_revision: Optional[int] = None,
-        generation: Optional[int] = None
+        generation: Optional[int] = None,
+        min_points_override: Optional[int] = None
     ) -> HandObservation:
         now_mono = time.monotonic()
         now = time.time()
@@ -957,6 +1032,7 @@ class HandTracker:
             self._prune_history(now)
             return HandObservation(
                 position_m=(0.0, 0.0, 0.0),
+                raw_position_m=(0.0, 0.0, 0.0),
                 confidence=0.0,
                 point_count=0,
                 spread_m=0.0,
@@ -1075,7 +1151,7 @@ class HandTracker:
                 hand_sc_counts.append(sc_count)
 
         # 4. Filter and select best hand candidate
-        min_pts = getattr(self.config, "min_hand_points", 3)
+        min_pts = int(min_points_override) if min_points_override is not None else getattr(self.config, "min_hand_points", 3)
         max_spread = getattr(self.config, "max_hand_spread_m", 0.22)
 
         valid_hands = []
@@ -1100,6 +1176,7 @@ class HandTracker:
             self._prune_history(now)
             return HandObservation(
                 position_m=(0.0, 0.0, 0.0),
+                raw_position_m=(0.0, 0.0, 0.0),
                 confidence=0.0,
                 point_count=len(cand_pts),
                 spread_m=0.0,
@@ -1133,6 +1210,7 @@ class HandTracker:
             self._prune_history(now)
             return HandObservation(
                 position_m=centroid,
+                raw_position_m=centroid,
                 confidence=0.2,
                 point_count=len(chosen_pts),
                 spread_m=spread,
@@ -1172,7 +1250,8 @@ class HandTracker:
 
             if self.smoothed_position is not None:
                 jump = math.hypot(selected_pos[0] - self.smoothed_position[0], selected_pos[1] - self.smoothed_position[1])
-                if jump > 0.08:
+                jump_thresh = float(getattr(self.config, "jump_threshold_m", 0.08))
+                if jump > jump_thresh:
                     self.history = [(selected_pos[0], selected_pos[1], selected_pos[2], now)]
                     self.smoothed_position = selected_pos
                     if self.filter_pos is not None:
@@ -1180,6 +1259,7 @@ class HandTracker:
                         self.filter_pos.update(*selected_pos)
                     return HandObservation(
                         position_m=selected_pos,
+                        raw_position_m=selected_pos,
                         confidence=0.3,
                         point_count=len(chosen_pts),
                         spread_m=spread,
@@ -1243,6 +1323,7 @@ class HandTracker:
 
         return HandObservation(
             position_m=self.smoothed_position,
+            raw_position_m=selected_pos,
             confidence=round(confidence, 2),
             point_count=len(chosen_pts),
             spread_m=round(spread, 4),

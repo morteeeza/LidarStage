@@ -79,7 +79,16 @@ class LidarStageCore:
             self.config.calibration.flip_x = self.sensor_master.flip_x
             self.config.calibration.flip_y = self.sensor_master.flip_y
 
-        self.background_model = BackgroundModel()
+        if getattr(self.config.calibration, "background_model", None):
+            try:
+                self.background_model = BackgroundModel.from_dict(self.config.calibration.background_model)
+                print("[Server] Restored calibrated background model from config.")
+            except Exception as e:
+                print(f"[Server] Failed to restore background model from config: {e}")
+                self.background_model = BackgroundModel()
+        else:
+            self.background_model = BackgroundModel()
+        self._was_bg_capturing = False
         init_local_warp = None
         if getattr(self.config.calibration, "local_warp", None):
             try:
@@ -156,6 +165,13 @@ class LidarStageCore:
         elif source == "disconnected":
             pass
 
+        # Immediately refresh and broadcast state snapshot
+        st = self.get_state_dict()
+        with self.state_lock:
+            self.last_state = st
+        if self.broadcast_callback:
+            self.broadcast_callback(st)
+
     def on_serial_bytes(self, chunk: bytes):
         if self.active_source != "replay":
             packets = self.framer.feed(chunk)
@@ -201,6 +217,15 @@ class LidarStageCore:
         # 1. Pipeline: Cartesian transform, filtering, zone checking, homography projection
         stage_points = self.pipeline.process_frame(raw_points, is_calibrating=is_cal, arrival_mono=arrival_mono)
 
+        # Auto-persist background model upon capture completion
+        if getattr(self, "_was_bg_capturing", False) and not self.background_model.is_capturing and self.background_model.is_calibrated:
+            self._was_bg_capturing = False
+            self.config.calibration.background_model = self.background_model.to_dict()
+            save_config(self.config, self.config_path)
+            print("[Server] Background capture completed and persisted to config.")
+        elif self.background_model.is_capturing:
+            self._was_bg_capturing = True
+
         # 2. Tracking: Clustering & Track Association
         clusters = self.tracker.cluster_points(stage_points)
         tracks, events = self.tracker.update(clusters)
@@ -221,23 +246,35 @@ class LidarStageCore:
                     min_zy = min(cal_cfg.rect_min_y, cal_cfg.rect_max_y)
                     max_zy = max(cal_cfg.rect_min_y, cal_cfg.rect_max_y)
                     interaction_box = (
-                        min(-half_w, min_zx - 0.04),
-                        max(half_w, max_zx + 0.04),
-                        min(-half_h, min_zy - 0.04),
-                        max(half_h, max_zy + 0.04)
+                        min_zx,
+                        max_zx,
+                        min_zy,
+                        max_zy
                     )
                 else:
-                    interaction_box = (-half_w, half_w, -half_h, half_h)
+                    cx = cal_cfg.circle_center_x
+                    cy = cal_cfg.circle_center_y
+                    r = max(0.01, cal_cfg.circle_radius)
+                    interaction_box = (
+                        cx - r,
+                        cx + r,
+                        cy - r,
+                        cy + r
+                    )
 
                 target_hint = None
+                min_pts_hint = None
                 with self._calib_lock:
                     if self.calibration_session.points and 0 <= self.calibration_session.current_point_index < len(self.calibration_session.points):
                         cur_pt = self.calibration_session.points[self.calibration_session.current_point_index]
-                        disp_w = max(0.1, self.config.display.get_width_in_meters())
-                        disp_h = max(0.1, self.config.display.get_height_in_meters())
-                        hint_x = (cur_pt.norm_x - 0.5) * disp_w
-                        hint_y = (0.5 - cur_pt.norm_y) * disp_h
+                        min_zx = min(cal_cfg.rect_min_x, cal_cfg.rect_max_x)
+                        max_zy = max(cal_cfg.rect_min_y, cal_cfg.rect_max_y)
+                        zone_w = max(0.01, abs(cal_cfg.rect_max_x - cal_cfg.rect_min_x))
+                        zone_h = max(0.01, abs(cal_cfg.rect_max_y - cal_cfg.rect_min_y))
+                        hint_x = min_zx + cur_pt.norm_x * zone_w
+                        hint_y = max_zy - cur_pt.norm_y * zone_h
                         target_hint = (hint_x, hint_y)
+                        min_pts_hint = getattr(cur_pt, "adaptive_min_pts", None)
 
                 hand_obs = self.hand_tracker.process_hand(
                     stage_points,
@@ -245,7 +282,8 @@ class LidarStageCore:
                     interaction_box=interaction_box,
                     session_id=cur_session_id,
                     generation=cur_generation,
-                    zone_revision=getattr(self.config.calibration, "zone_revision", 1)
+                    zone_revision=getattr(self.config.calibration, "zone_revision", 1),
+                    min_points_override=min_pts_hint
                 )
 
                 with self._calib_lock:
@@ -332,6 +370,7 @@ class LidarStageCore:
             },
             "calibration_session": self.calibration_session.to_state_dict(),
             "hand_observation": hand_obs.to_dict() if hand_obs else None,
+            "raw_cluster_centroid": list(hand_obs.centroid) if (hand_obs and hand_obs.centroid) else None,
             "pointer": self.pointer_engine.get_state_dict(),
             "points": display_points,
             "point_count": len(stage_points),
@@ -351,7 +390,9 @@ class LidarStageCore:
             "background": {
                 "is_calibrated": self.background_model.is_calibrated,
                 "is_capturing": self.background_model.is_capturing,
-                "progress": round(self.background_model.capture_progress, 2)
+                "progress": round(self.background_model.capture_progress, 2),
+                "sensor_state_hash": getattr(self.background_model, "sensor_state_hash", None),
+                "is_valid": getattr(self.background_model, "is_valid", True)
             },
             "events": self.recent_events[-10:],
             "diagnostics": {
@@ -381,13 +422,89 @@ class LidarStageCore:
         if self.broadcast_callback:
             self.broadcast_callback(state)
 
+    def get_state_dict(self) -> Dict[str, Any]:
+        """Returns complete state snapshot, guaranteed valid at all times even before first scan."""
+        with self.state_lock:
+            if self.last_state:
+                st = dict(self.last_state)
+                st["connected"] = self.transport.is_connected or self.active_source == "mock"
+                st["is_serial_connected"] = self.transport.is_connected
+                st["is_streaming"] = self.transport.is_streaming
+                st["source"] = self.active_source
+                st["port"] = self.transport.connected_port or ("Virtual Mock" if self.active_source == "mock" else "Disconnected")
+                return st
+
+        with self.state_lock:
+            self.state_seq += 1
+            curr_seq = self.state_seq
+
+        return {
+            "type": "state",
+            "server_instance_id": self.server_instance_id,
+            "seq": curr_seq,
+            "time": round(time.time(), 3),
+            "fps": self.fps,
+            "latency_ms": self.latency_ms,
+            "speed_hz": round(self.framer.diagnostics.last_speed_hz, 1),
+            "source": self.active_source,
+            "connected": self.transport.is_connected or self.active_source == "mock",
+            "is_serial_connected": self.transport.is_connected,
+            "is_streaming": self.transport.is_streaming,
+            "port": self.transport.connected_port or ("Virtual Mock" if self.active_source == "mock" else "Disconnected"),
+            "configured_port": self.config.serial.port,
+            "baudrate": self.config.serial.baudrate,
+            "reconnect_count": self.transport.reconnect_count,
+            "display": asdict(self.config.display),
+            "sensor": asdict(self.config.sensor),
+            "zone": {
+                "shape": self.config.calibration.zone_shape,
+                "revision": getattr(self.config.calibration, "zone_revision", 1),
+                "rect": [self.config.calibration.rect_min_x, self.config.calibration.rect_max_x,
+                         self.config.calibration.rect_min_y, self.config.calibration.rect_max_y],
+                "circle": [self.config.calibration.circle_center_x, self.config.calibration.circle_center_y,
+                           self.config.calibration.circle_radius],
+                "rotation": self.config.calibration.rotation_deg,
+                "scale": [self.config.calibration.scale_x, self.config.calibration.scale_y],
+                "flip": [self.config.calibration.flip_x, self.config.calibration.flip_y],
+                "homography": self.config.calibration.homography_matrix,
+                "calibration_quality": self.config.calibration.calibration_quality,
+                "profile_name": self.config.calibration.calibration_profile_name
+            },
+            "calibration_session": self.calibration_session.to_state_dict(),
+            "hand_observation": None,
+            "raw_cluster_centroid": None,
+            "pointer": self.pointer_engine.get_state_dict(),
+            "points": [],
+            "point_count": 0,
+            "tracks": [],
+            "touches": [],
+            "background": {
+                "is_calibrated": self.background_model.is_calibrated,
+                "is_capturing": self.background_model.is_capturing,
+                "progress": round(self.background_model.capture_progress, 2),
+                "sensor_state_hash": getattr(self.background_model, "sensor_state_hash", None),
+                "is_valid": getattr(self.background_model, "is_valid", True)
+            },
+            "events": self.recent_events[-10:],
+            "diagnostics": {
+                **self.framer.diagnostics.to_dict(),
+                "osc_sent": self.outputs.osc_messages_sent,
+                "udp_sent": self.outputs.udp_packets_sent,
+                "mouse_moves": self.outputs.mouse_moves_count,
+                "osc_error": self.outputs.last_osc_error,
+                "udp_error": self.outputs.last_udp_error,
+            },
+            "recording": {
+                "is_recording": self.recorder.is_recording,
+                "filename": self.recorder.current_filename,
+                "frames": self.recorder.frame_count
+            },
+            "replay": self.replay.get_state()
+        }
+
     def get_interpolated_state(self) -> Optional[Dict[str, Any]]:
         """Returns the latest state snapshot with temporally interpolated track positions."""
-        with self.state_lock:
-            if not self.last_state:
-                return None
-            state = dict(self.last_state)
-
+        state = self.get_state_dict()
         interpolated = self.interpolator.get_interpolated()
         if "tracks" in state and interpolated:
             updated_tracks = []
@@ -536,7 +653,7 @@ class LidarStageCore:
             if baud:
                 self.config.serial.baudrate = int(baud)
             self.transport.config = self.config.serial
-            save_config(self.config)
+            save_config(self.config, self.config_path)
             self.set_source("serial")
             return {
                 "status": "ok",
@@ -545,11 +662,12 @@ class LidarStageCore:
                 "baudrate": self.config.serial.baudrate,
                 "is_connected": self.transport.is_connected,
                 "config": self.config.to_dict(),
+                "state": self.get_state_dict(),
             }
 
         elif action == "disconnect_serial":
             self.set_source("disconnected")
-            return {"status": "ok", "source": "disconnected"}
+            return {"status": "ok", "source": "disconnected", "state": self.get_state_dict()}
 
         elif action == "list_monitors":
             monitors = [m.to_dict() for m in enumerate_monitors()]
@@ -566,9 +684,9 @@ class LidarStageCore:
                 if baud:
                     self.config.serial.baudrate = int(baud)
                 self.transport.config = self.config.serial
-                save_config(self.config)
+                save_config(self.config, self.config_path)
             self.set_source(src, file_path)
-            return {"status": "ok", "source": src, "config": self.config.to_dict()}
+            return {"status": "ok", "source": src, "config": self.config.to_dict(), "state": self.get_state_dict()}
 
         # --------------------------------------------------------------------
         # Calibration Session Commands
@@ -678,6 +796,10 @@ class LidarStageCore:
                     self.config.calibration.local_warp = None
                     self.pipeline.local_warp = None
 
+            # Persist background model in config alongside homography
+            if self.background_model.is_calibrated:
+                self.config.calibration.background_model = self.background_model.to_dict()
+
             self.pipeline.update_configs(
                 self.config.calibration,
                 self.config.filtering,
@@ -701,6 +823,11 @@ class LidarStageCore:
                 extra_metadata=extra_meta
             )
 
+            # Phase 1a: Reset trackers and release pointers to guarantee no stale calibration touches leak into live tracking
+            self.pointer_engine.release_all()
+            self.hand_tracker.reset()
+            self.tracker.reset()
+
             self.calibration_session.is_active = False
             return {
                 "status": "ok",
@@ -714,11 +841,17 @@ class LidarStageCore:
         # --------------------------------------------------------------------
         elif action == "bg_start_capture":
             duration = float(cmd.get("duration_sec", 3.0))
-            self.background_model.start_capture(duration_sec=duration)
+            from backend.background import compute_sensor_state_hash
+            current_hash = compute_sensor_state_hash(self.sensor_master)
+            self.background_model.start_capture(duration_sec=duration, sensor_state_hash=current_hash)
+            self._was_bg_capturing = True
             return {"status": "ok", "capturing": True, "duration_sec": duration}
 
         elif action == "bg_clear":
             self.background_model.clear()
+            self._was_bg_capturing = False
+            self.config.calibration.background_model = None
+            save_config(self.config, self.config_path)
             return {"status": "ok", "cleared": True}
 
         elif action == "bg_status":
@@ -828,6 +961,9 @@ class LidarStageCore:
                 if bg_data:
                     self.background_model = BackgroundModel.from_dict(bg_data)
                     self.pipeline.background_model = self.background_model
+                    self.config.calibration.background_model = bg_data
+                else:
+                    self.config.calibration.background_model = None
 
                 self.pipeline.update_configs(
                     self.config.calibration,
@@ -856,23 +992,32 @@ class LidarStageCore:
             cfg = self.pointer_engine.config
             if "pointer_enabled" in cmd:
                 cfg.pointer_enabled = bool(cmd["pointer_enabled"])
+                self.config.outputs.mouse_enabled = cfg.pointer_enabled
             if "click_enabled" in cmd:
                 cfg.click_enabled = bool(cmd["click_enabled"])
+                self.config.outputs.mouse_click_on_dwell = cfg.click_enabled
             if "safe_test_mode" in cmd:
                 cfg.safe_test_mode = bool(cmd["safe_test_mode"])
             if "smoothing_factor" in cmd:
                 cfg.smoothing_factor = float(cmd["smoothing_factor"])
+                self.config.outputs.mouse_smoothing_factor = cfg.smoothing_factor
             if "pointer_speed" in cmd:
                 cfg.pointer_speed = float(cmd["pointer_speed"])
+                self.config.outputs.mouse_pointer_speed = cfg.pointer_speed
             if "dwell_duration_sec" in cmd:
                 cfg.dwell_duration_sec = float(cmd["dwell_duration_sec"])
+                self.config.outputs.mouse_dwell_duration_sec = cfg.dwell_duration_sec
             if "edge_dead_zone_px" in cmd:
                 cfg.edge_dead_zone_px = int(cmd["edge_dead_zone_px"])
+                self.config.outputs.mouse_edge_dead_zone_px = cfg.edge_dead_zone_px
             if "allow_edge_clicks" in cmd:
                 cfg.allow_edge_clicks = bool(cmd["allow_edge_clicks"])
 
             self.outputs.config.mouse_enabled = cfg.pointer_enabled
             self.outputs.config.mouse_click_on_dwell = cfg.click_enabled
+            self.outputs.config.mouse_pointer_speed = cfg.pointer_speed
+            
+            save_config(self.config, self.config_path)
 
             return {"status": "ok", "pointer": self.pointer_engine.get_state_dict()}
 
@@ -1117,6 +1262,9 @@ class LidarStageServer:
                         "monitors": [m.to_dict() for m in enumerate_monitors()],
                         "profiles": self.core.profile_manager.list_profiles()
                     }))
+                    # Send initial state immediately so client is never stuck in OFFLINE state
+                    init_state = self.core.get_state_dict()
+                    await ws_handler.send_text(json.dumps(init_state))
 
                     try:
                         while ws_handler.is_connected:

@@ -221,6 +221,7 @@ class OutputDispatcher:
             return True
         except Exception as e:
             self.last_osc_error = str(e)
+            return False
     def send_test_udp(self) -> bool:
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

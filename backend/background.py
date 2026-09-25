@@ -11,6 +11,20 @@ from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 
 
+def compute_sensor_state_hash(sensor_master: Any) -> str:
+    """Computes a 16-hex fingerprint of sensor parameters affecting polar background mapping."""
+    if sensor_master is None:
+        return ""
+    import hashlib
+    sd = str(getattr(sensor_master, "scan_direction", "CLOCKWISE")).upper()
+    ang = float(getattr(sensor_master, "angle_offset_deg", 0.0))
+    fx = bool(getattr(sensor_master, "flip_x", False))
+    fy = bool(getattr(sensor_master, "flip_y", False))
+    rs = float(getattr(sensor_master, "range_scale_factor", 1.0))
+    payload = f"{sd}_{ang:.4f}_{fx}_{fy}_{rs:.4f}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 @dataclass
 class AngularBin:
     median_dist: float = 0.0
@@ -44,6 +58,9 @@ class BackgroundModel:
         self.bins: List[AngularBin] = [AngularBin() for _ in range(self.num_bins)]
         self.is_calibrated: bool = False
         self.is_capturing: bool = False
+        self.sensor_state_hash: Optional[str] = None
+        self.is_valid: bool = True
+        self._pending_sensor_hash: Optional[str] = None
         self.capture_start_time: float = 0.0
         self.capture_duration_sec: float = capture_duration_sec if capture_duration_sec is not None else 3.0
         self.capture_frame_count: int = 0
@@ -55,13 +72,15 @@ class BackgroundModel:
     def captured_bins_count(self) -> int:
         return sum(1 for b in self.bins if b.hit_count > 0)
 
-    def start_capture(self, duration_sec: Optional[float] = None):
+    def start_capture(self, duration_sec: Optional[float] = None, sensor_state_hash: Optional[str] = None):
         """Starts baseline capture for the specified duration (default: 3 seconds)."""
         if duration_sec is not None:
             self.capture_duration_sec = max(0.01, float(duration_sec))
         self.capture_start_time = time.time()
         self.is_capturing = True
         self.is_calibrated = False
+        self.is_valid = True
+        self._pending_sensor_hash = sensor_state_hash
         self.capture_frame_count = 0
         self.bins = [AngularBin() for _ in range(self.num_bins)]
 
@@ -100,6 +119,9 @@ class BackgroundModel:
 
         self.is_capturing = False
         self.is_calibrated = True
+        self.is_valid = True
+        if self._pending_sensor_hash:
+            self.sensor_state_hash = self._pending_sensor_hash
 
     def is_static(
         self,
@@ -111,7 +133,7 @@ class BackgroundModel:
         Returns True if the point matches the static background within tolerance.
         Points that are static are filtered out from dynamic interactive tracking.
         """
-        if not self.is_calibrated or dist_m <= 0.0:
+        if not self.is_calibrated or not self.is_valid or dist_m <= 0.0:
             return False
 
         tol = tolerance_m if tolerance_m is not None else self.default_tolerance_m
@@ -132,6 +154,9 @@ class BackgroundModel:
         self.is_capturing = False
         self.capture_start_time = 0.0
         self.capture_frame_count = 0
+        self.sensor_state_hash = None
+        self.is_valid = True
+        self._pending_sensor_hash = None
 
     @property
     def capture_progress(self) -> float:
@@ -155,6 +180,8 @@ class BackgroundModel:
             "bin_res": round(self.bin_resolution_deg, 4),
             "is_calibrated": self.is_calibrated,
             "tolerance_m": self.default_tolerance_m,
+            "sensor_state_hash": self.sensor_state_hash,
+            "is_valid": self.is_valid,
             "active_bins": active_bins
         }
 
@@ -173,4 +200,6 @@ class BackgroundModel:
                     hit_count=int(info.get("n", 0))
                 )
         model.is_calibrated = data.get("is_calibrated", len(active_bins) > 0)
+        model.sensor_state_hash = data.get("sensor_state_hash", None)
+        model.is_valid = data.get("is_valid", True)
         return model

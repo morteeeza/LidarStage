@@ -7,6 +7,7 @@ and physical millimeter exhibition coordinates.
 """
 
 from dataclasses import dataclass
+import logging
 import math
 import time
 from typing import List, Tuple, Optional, Any
@@ -14,6 +15,8 @@ from backend.config import CalibrationConfig, FilterConfig, SensorPlacementConfi
 from backend.protocol import RawPoint
 from backend.sensor_master import SensorMasterCalibration
 from backend.background import BackgroundModel
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -110,8 +113,21 @@ class StagePipeline:
             effective_flip_y = bool(getattr(self.sensor, "flip_y", False))
             self.sensor_master.flip_x = effective_flip_x
             self.sensor_master.flip_y = effective_flip_y
-            self.cal.flip_x = effective_flip_x
-            self.cal.flip_y = effective_flip_y
+
+        # Validate background model against current sensor_master parameters
+        if self.background_model and self.background_model.is_calibrated and self.sensor_master is not None:
+            try:
+                from backend.background import compute_sensor_state_hash
+                current_hash = compute_sensor_state_hash(self.sensor_master)
+                if self.background_model.sensor_state_hash and self.background_model.sensor_state_hash != current_hash:
+                    logger.warning(
+                        "[Pipeline] Sensor master parameters changed (old=%s, new=%s). Background model invalidated.",
+                        self.background_model.sensor_state_hash, current_hash
+                    )
+                    self.background_model.clear()
+                    self.background_model.is_valid = False
+            except Exception as e:
+                logger.warning("[Pipeline] Error validating background sensor state: %s", e)
 
         # 2. Tier 4: Check if homography is present
         self.has_homography = False
@@ -187,11 +203,11 @@ class StagePipeline:
 
         # Check if background model is currently capturing
         if self.background_model and self.background_model.is_capturing:
-            raw_polar = [
-                (pt.distance * 0.001, pt.angle, pt.intensity)
-                for pt in raw_points
-                if pt.distance > 0
-            ]
+            raw_polar = []
+            for pt in raw_points:
+                if pt.distance > 0:
+                    dist_m, cal_angle = self.sensor_master.apply_polar(pt.distance, pt.angle)
+                    raw_polar.append((dist_m, cal_angle, pt.intensity))
             self.background_model.feed_scan(raw_polar)
 
         min_zx = min(self.cal.rect_min_x, self.cal.rect_max_x)
@@ -211,6 +227,8 @@ class StagePipeline:
             if pt.distance <= 0 or pt.distance < min_dist_mm or pt.distance > max_dist_mm:
                 continue
             if pt.intensity < min_int:
+                continue
+            if getattr(self.flt, "near_noise_filter", True) and pt.distance < 30:
                 continue
 
             # ----------------------------------------------------------------
@@ -232,7 +250,7 @@ class StagePipeline:
                 is_bg = self.background_model.is_static(dist_m, cal_angle)
 
             # ----------------------------------------------------------------
-            # Precision Interaction Zone Geometric Evaluation
+            # Precision Interaction Zone Geometric Evaluation (Zero-Feather)
             # ----------------------------------------------------------------
             if self.cal.zone_shape == "RECTANGLE":
                 in_physical_zone = (min_zx <= stage_x <= max_zx and min_zy <= stage_y <= max_zy)
@@ -244,7 +262,7 @@ class StagePipeline:
             # ----------------------------------------------------------------
             # Tier 4: Homography & Projection -> Normalized [0..1], mm, Pixels
             # ----------------------------------------------------------------
-            inside = False
+            inside = in_physical_zone
             norm_x = 0.5
             norm_y = 0.5
 
@@ -259,15 +277,9 @@ class StagePipeline:
                     if self.local_warp is not None:
                         u, v = self.local_warp.apply(u, v)
 
-                    in_screen = (-0.015 <= u <= 1.015 and -0.015 <= v <= 1.015)
-                    in_relaxed_zone = in_physical_zone or (
-                        (min_zx - 0.12) <= stage_x <= (max_zx + 0.12) and (min_zy - 0.12) <= stage_y <= (max_zy + 0.12)
-                    )
-                    inside = in_screen and in_relaxed_zone
                     norm_x = max(0.0, min(1.0, u))
                     norm_y = max(0.0, min(1.0, v))
                 else:
-                    inside = False
                     norm_x = 0.5
                     norm_y = 0.5
             else:

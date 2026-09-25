@@ -109,6 +109,7 @@ export interface OutputConfig {
   mouse_screen_width: number;
   mouse_screen_height: number;
   mouse_click_on_dwell: boolean;
+  mouse_pointer_speed: number;
 }
 
 export interface AppConfig {
@@ -292,7 +293,7 @@ export interface MonitorInfo {
 }
 
 export interface EventData {
-  type: 'enter' | 'exit' | 'trigger';
+  type: 'enter' | 'exit' | 'trigger' | 'touch_down' | 'touch_move' | 'touch_up' | 'leave';
   track_id: number;
   x?: number;
   y?: number;

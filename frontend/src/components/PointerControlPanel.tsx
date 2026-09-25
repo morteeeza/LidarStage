@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { LidarState, PointerState } from '../types';
+import React, { useState, useEffect } from 'react';
+import { LidarState, PointerState, AppConfig } from '../types';
 import {
   MousePointer,
   AlertOctagon,
@@ -16,10 +16,11 @@ import {
 
 interface PointerControlPanelProps {
   state: LidarState | null;
+  config?: AppConfig | null;
   onSendCommand: (cmd: Record<string, any>) => void;
 }
 
-export const PointerControlPanel: React.FC<PointerControlPanelProps> = ({ state, onSendCommand }) => {
+export const PointerControlPanel: React.FC<PointerControlPanelProps> = ({ state, config, onSendCommand }) => {
   const pointer: PointerState | undefined = state?.pointer;
 
   const [smoothing, setSmoothing] = useState<number>(0.35);
@@ -27,6 +28,15 @@ export const PointerControlPanel: React.FC<PointerControlPanelProps> = ({ state,
   const [dwellSec, setDwellSec] = useState<number>(0.8);
   const [deadZone, setDeadZone] = useState<number>(12);
   const [allowEdge, setAllowEdge] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (config && config.outputs) {
+      if (config.outputs.mouse_smoothing_factor !== undefined) setSmoothing(config.outputs.mouse_smoothing_factor);
+      if (config.outputs.mouse_pointer_speed !== undefined) setSpeed(config.outputs.mouse_pointer_speed);
+      if (config.outputs.mouse_dwell_duration_sec !== undefined) setDwellSec(config.outputs.mouse_dwell_duration_sec);
+      if (config.outputs.mouse_edge_dead_zone_px !== undefined) setDeadZone(config.outputs.mouse_edge_dead_zone_px);
+    }
+  }, [config]);
 
   const handleTogglePointer = (enabled: boolean) => {
     onSendCommand({

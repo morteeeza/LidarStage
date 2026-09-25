@@ -366,7 +366,7 @@ export const App: React.FC = () => {
         {/* 3. Pointer Control Panel */}
         {!presentationMode && activeTab === 'pointer' && (
           <div style={{ width: '100%', height: '100%', overflowY: 'auto', padding: '24px 0' }}>
-            <PointerControlPanel state={state} onSendCommand={sendCommand} />
+            <PointerControlPanel state={state} config={config} onSendCommand={sendCommand} />
           </div>
         )}
 

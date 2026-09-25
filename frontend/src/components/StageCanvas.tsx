@@ -200,16 +200,19 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({ state, presentationMod
         const sy = toScreenY(py);
 
         if (inside === 1) {
-          // Inside interaction zone: crisp emerald cyan with subtle glow
+          // Inside interaction zone: crisp emerald cyan with subtle white core
           ctx.beginPath();
-          ctx.arc(sx, sy, 2.5, 0, Math.PI * 2);
+          ctx.arc(sx, sy, 3.0, 0, Math.PI * 2);
           ctx.fillStyle = '#00ffaa';
           ctx.fill();
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = '#ffffff';
+          ctx.stroke();
         } else {
-          // Outside zone: dim muted slate
+          // Outside zone: bright visible cyan dots
           ctx.beginPath();
-          ctx.arc(sx, sy, 1.8, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(100, 116, 139, 0.45)';
+          ctx.arc(sx, sy, 2.0, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.65)';
           ctx.fill();
         }
       }

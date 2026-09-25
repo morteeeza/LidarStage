@@ -40,13 +40,22 @@ class CalibrationPoint:
     samples_count: int = 0
     session_id: Optional[str] = None
     captured_at: float = 0.0
+    adaptive_min_pts: int = 4       # Angular density adaptive cluster points requirement
+    expected_dispersion_m: float = 0.020 # Target-specific dispersion tolerance (meters)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CalibrationPoint":
-        return cls(**data)
+        valid_keys = {
+            "id", "name", "norm_x", "norm_y", "screen_x", "screen_y", "captured",
+            "captured_sensor_x", "captured_sensor_y", "pixel_error", "physical_error_mm",
+            "is_validation", "samples_count", "session_id", "captured_at",
+            "adaptive_min_pts", "expected_dispersion_m"
+        }
+        clean = {k: v for k, v in data.items() if k in valid_keys}
+        return cls(**clean)
 
 
 @dataclass
@@ -66,6 +75,9 @@ class CalibrationMetrics:
     val_mean_px: float = 0.0
     val_rms_px: float = 0.0
     validation_pixel_error: float = 0.0  # backward-compatibility alias
+    raw_dlt_rms_mm: float = 0.0     # Pre-local-warp DLT fitting RMS error (mm)
+    raw_dlt_max_mm: float = 0.0     # Pre-local-warp DLT fitting max error (mm)
+    local_warp_max_residual_mm: float = 0.0 # Maximum correction magnitude from local grid warp (mm)
     error_map: List[Dict[str, Any]] = field(default_factory=list)
     quality: str = "PENDING"        # "EXCELLENT", "GOOD", "NEEDS_REVIEW", "FAILED"
     passed: bool = False
@@ -798,7 +810,21 @@ class CalibrationSession:
                 for c_idx, x in enumerate(xs):
                     specs.append((f"Target R{r_idx + 1}C{c_idx + 1}", round(x, 4), round(y, 4), False))
 
+        disp_w_m = max(0.1, self.display_width_mm * 0.001)
+        disp_h_m = max(0.1, self.display_height_mm * 0.001)
+
         for i, (name, nx, ny, is_val) in enumerate(specs):
+            # Target offset in stage space from display center (meters)
+            tx_m = (nx - 0.5) * disp_w_m
+            ty_m = (0.5 - ny) * disp_h_m
+            # Distance from sensor (assuming typical sensor standoff near display perimeter)
+            dist_est = max(0.5, math.hypot(tx_m, ty_m - (disp_h_m * 0.5 + 0.5)))
+            # Angular resolution step ~0.5 deg = 0.00873 rad
+            arc_step_m = dist_est * 0.00873
+            # Hand width ~0.08m (80mm) -> adaptive required cluster points
+            adapt_pts = max(2, min(4, int(math.floor(0.08 / max(0.01, arc_step_m)))))
+            exp_disp = max(0.020, min(0.035, arc_step_m * 0.75))
+
             targets.append(CalibrationPoint(
                 id=i + 1,
                 name=name,
@@ -806,7 +832,9 @@ class CalibrationSession:
                 norm_y=round(ny, 4),
                 screen_x=int(round(nx * (w - 1))),
                 screen_y=int(round(ny * (h - 1))),
-                is_validation=is_val
+                is_validation=is_val,
+                adaptive_min_pts=adapt_pts,
+                expected_dispersion_m=round(exp_disp, 4)
             ))
 
         return targets
@@ -850,7 +878,10 @@ class CalibrationSession:
                 "sensor_y": 0.0,
             }
 
-        if hasattr(hand_obs, "position_m"):
+        if hasattr(hand_obs, "raw_position_m") and hand_obs.raw_position_m is not None:
+            x = float(hand_obs.raw_position_m[0])
+            y = float(hand_obs.raw_position_m[1])
+        elif hasattr(hand_obs, "position_m"):
             x = float(hand_obs.position_m[0])
             y = float(hand_obs.position_m[1])
         elif isinstance(hand_obs, (tuple, list)):
@@ -876,6 +907,17 @@ class CalibrationSession:
         self.live_candidate = (x, y)
 
         current_target = self.points[self.current_point_index]
+
+        # Adapt stability thresholds based on target distance and expected angular density
+        if getattr(current_target, "expected_dispersion_m", 0.020) > 0.020:
+            self.stability.max_dispersion_m = current_target.expected_dispersion_m
+        else:
+            self.stability.max_dispersion_m = 0.020
+
+        if getattr(current_target, "adaptive_min_pts", 4) <= 2:
+            self.stability.min_samples = 6
+        else:
+            self.stability.min_samples = 12
 
         # Check separation against ALL previously captured points (FIT + VALIDATION)
         # This prevents registering the same physical position twice regardless of role
@@ -1079,14 +1121,20 @@ class CalibrationSession:
 
         # Precompute target residuals for Local Grid Warp (IDW interpolation)
         warp_pts: List[Dict[str, Any]] = []
+        max_warp_residual_mm = 0.0
         for pt in fit_pts:
             raw_pt = np.array([[pt.captured_sensor_x, pt.captured_sensor_y]], dtype=np.float64)
             projected = apply_transform(H, raw_pt)[0]
+            du = pt.norm_x - float(projected[0])
+            dv = pt.norm_y - float(projected[1])
+            warp_mag_mm = math.hypot(du * self.display_width_mm, dv * self.display_height_mm)
+            if warp_mag_mm > max_warp_residual_mm:
+                max_warp_residual_mm = warp_mag_mm
             warp_pts.append({
                 "u": pt.norm_x,
                 "v": pt.norm_y,
-                "du": pt.norm_x - float(projected[0]),
-                "dv": pt.norm_y - float(projected[1])
+                "du": du,
+                "dv": dv
             })
 
         self.local_warp = LocalGridWarp(warp_pts, influence_radius=0.45)
@@ -1096,6 +1144,7 @@ class CalibrationSession:
         mm_errors = []
         val_pixel_errors = []
         val_mm_errors = []
+        raw_dlt_fit_mm_errors = []
         error_map: List[Dict[str, Any]] = []
 
         mm_per_px_x = self.display_width_mm / max(1, self.res_width)
@@ -1104,6 +1153,14 @@ class CalibrationSession:
         for pt in captured_pts:
             raw_pt = np.array([[pt.captured_sensor_x, pt.captured_sensor_y]], dtype=np.float64)
             projected = apply_transform(H, raw_pt)[0]
+
+            # Pre-warp raw DLT error
+            dlt_px_x = float(projected[0]) * (self.res_width - 1)
+            dlt_px_y = float(projected[1]) * (self.res_height - 1)
+            dlt_mm_err = math.hypot((dlt_px_x - pt.screen_x) * mm_per_px_x, (dlt_px_y - pt.screen_y) * mm_per_px_y)
+            if not pt.is_validation:
+                raw_dlt_fit_mm_errors.append(dlt_mm_err)
+
             if self.local_warp:
                 proj_u, proj_v = self.local_warp.apply(float(projected[0]), float(projected[1]))
             else:
@@ -1128,6 +1185,7 @@ class CalibrationSession:
                 "actual_mm": [round(float(proj_u) * self.display_width_mm, 1), round(float(proj_v) * self.display_height_mm, 1)],
                 "error_mm": pt.physical_error_mm,
                 "error_px": pt.pixel_error,
+                "raw_dlt_residual_mm": round(dlt_mm_err, 2),
                 "vector_px": [round(proj_px_x - pt.screen_x, 1), round(proj_px_y - pt.screen_y, 1)]
             })
 
@@ -1148,6 +1206,9 @@ class CalibrationSession:
         rms_mm = float(np.sqrt(np.mean(np.array(mm_errors) ** 2))) if mm_errors else 0.0
         p95_mm = float(np.percentile(mm_errors, 95)) if mm_errors else 0.0
 
+        raw_dlt_rms_mm = float(np.sqrt(np.mean(np.array(raw_dlt_fit_mm_errors) ** 2))) if raw_dlt_fit_mm_errors else 0.0
+        raw_dlt_max_mm = float(np.max(raw_dlt_fit_mm_errors)) if raw_dlt_fit_mm_errors else 0.0
+
         val_mean_mm = float(np.mean(val_mm_errors)) if val_mm_errors else 0.0
         val_rms_mm = float(np.sqrt(np.mean(np.array(val_mm_errors) ** 2))) if val_mm_errors else 0.0
         val_p95_mm = float(np.percentile(val_mm_errors, 95)) if val_mm_errors else 0.0
@@ -1156,13 +1217,17 @@ class CalibrationSession:
         val_mean_px = float(np.mean(val_pixel_errors)) if val_pixel_errors else 0.0
         val_rms_px = float(np.sqrt(np.mean(np.array(val_pixel_errors) ** 2))) if val_pixel_errors else 0.0
 
-        # Operator warning threshold for RMS reprojection error
+        # Operator warning threshold for RMS reprojection error and warp residual
         warning = ""
-        if rms_mm > 15.0:
-            warning = f"RMS physical error is {rms_mm:.1f}mm (> 15.0mm target). Check sensor mounting pitch/roll parallelism to wall surface."
+        if raw_dlt_rms_mm > 15.0:
+            warning = f"Raw DLT RMS error is {raw_dlt_rms_mm:.1f}mm (> 15.0mm target). Check sensor mounting pitch/roll parallelism."
+        elif max_warp_residual_mm > 20.0:
+            warning = f"Local warp correction is {max_warp_residual_mm:.1f}mm (> 20.0mm limit). High fitting distortion detected."
+        elif rms_mm > 15.0:
+            warning = f"RMS physical error is {rms_mm:.1f}mm (> 15.0mm target)."
 
-        # Grade quality (using physical millimeters as ground truth)
-        if rms_mm <= 15.0 and max_mm <= 35.0:
+        # Grade quality (using physical millimeters and raw DLT as ground truth)
+        if rms_mm <= 15.0 and max_mm <= 35.0 and raw_dlt_rms_mm <= 15.0 and max_warp_residual_mm <= 20.0:
             quality = "EXCELLENT"
             passed = True
             reason = ""
@@ -1195,6 +1260,9 @@ class CalibrationSession:
             val_mean_px=round(val_mean_px, 2),
             val_rms_px=round(val_rms_px, 2),
             validation_pixel_error=round(val_rms_px, 2),
+            raw_dlt_rms_mm=round(raw_dlt_rms_mm, 2),
+            raw_dlt_max_mm=round(raw_dlt_max_mm, 2),
+            local_warp_max_residual_mm=round(max_warp_residual_mm, 2),
             error_map=error_map,
             quality=quality,
             passed=passed,

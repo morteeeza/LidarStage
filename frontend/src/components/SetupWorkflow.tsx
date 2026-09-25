@@ -22,6 +22,10 @@ import {
   Maximize2,
   Check,
   Flame,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+  Crosshair,
 } from 'lucide-react';
 
 interface SetupWorkflowProps {
@@ -46,6 +50,13 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [isDraggingSensor, setIsDraggingSensor] = useState(false);
   const [isRefreshingPorts, setIsRefreshingPorts] = useState(false);
+
+  // Canvas Viewport Pan & Zoom state
+  const [zoomFactor, setZoomFactor] = useState<number>(1.0);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+  const [panStart, setPanStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [draggedZoneHandle, setDraggedZoneHandle] = useState<'TL' | 'TR' | 'BL' | 'BR' | null>(null);
 
   // Fallback defaults if config is loading
   const serial = config?.serial || {
@@ -398,16 +409,18 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
 
     const w = rect.width;
     const h = rect.height;
-    const cx = w / 2;
-    const cy = h / 2 + 20;
+    const cx = w / 2 + panOffset.x;
+    const cy = h / 2 + 20 + panOffset.y;
 
     // Dark canvas background
     ctx.fillStyle = '#080a0f';
     ctx.fillRect(0, 0, w, h);
 
     // Scale calculation
+    // Scale calculation with zoom and pan
     const maxDimensionM = Math.max(dispWidthM, dispHeightM, 3.0);
-    const canvasScale = Math.min(w / (maxDimensionM * 1.8), h / (maxDimensionM * 1.8));
+    const baseCanvasScale = Math.min(w / (maxDimensionM * 1.8), h / (maxDimensionM * 1.8));
+    const canvasScale = baseCanvasScale * zoomFactor;
 
     const toScreenX = (mX: number) => cx + mX * canvasScale;
     const toScreenY = (mY: number) => cy - mY * canvasScale;
@@ -416,11 +429,13 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
     ctx.lineWidth = 1;
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
     const stepPx = canvasScale * 0.5; // 0.5m grid
-    for (let x = cx % stepPx; x < w; x += stepPx) {
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
-    }
-    for (let y = cy % stepPx; y < h; y += stepPx) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    if (stepPx >= 8) {
+      for (let x = cx % stepPx; x < w; x += stepPx) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+      }
+      for (let y = cy % stepPx; y < h; y += stepPx) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+      }
     }
 
     // 2. Display Surface Rectangle
@@ -470,59 +485,20 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
       dy - 12
     );
 
-    // 3. Active Zone Outline
-    if (calibration.zone_shape === 'RECTANGLE') {
-      const zx1 = toScreenX(calibration.rect_min_x);
-      const zx2 = toScreenX(calibration.rect_max_x);
-      const zy1 = toScreenY(calibration.rect_max_y);
-      const zy2 = toScreenY(calibration.rect_min_y);
-      ctx.strokeStyle = 'rgba(0, 255, 170, 0.6)';
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 4]);
-      ctx.strokeRect(zx1, zy1, zx2 - zx1, zy2 - zy1);
-      ctx.setLineDash([]);
-    } else {
-      const zcx = toScreenX(calibration.circle_center_x);
-      const zcy = toScreenY(calibration.circle_center_y);
-      const zr = calibration.circle_radius * canvasScale;
-      ctx.strokeStyle = 'rgba(168, 85, 247, 0.6)';
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      ctx.arc(zcx, zcy, zr, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
-    // 4. Live Sensor Point Cloud Overlay (Real-time Feedback)
-    if (state?.points && state.points.length > 0) {
-      for (let i = 0; i < state.points.length; i++) {
-        const pt = state.points[i];
-        const px = toScreenX(pt[0]);
-        const py = toScreenY(pt[1]);
-        const inZone = pt[3] === 1;
-
-        ctx.beginPath();
-        ctx.arc(px, py, inZone ? 2.5 : 1.5, 0, Math.PI * 2);
-        ctx.fillStyle = inZone ? 'rgba(0, 255, 170, 0.85)' : 'rgba(244, 63, 94, 0.35)';
-        ctx.fill();
-      }
-    }
-
-    // 5. Sensor Representation & Puck
+    // 3. Sensor Representation & Puck (Drawn before zone so zone overlays clearly)
     const sensorScreenX = toScreenX(sensor.offset_x_m);
     const sensorScreenY = toScreenY(sensor.offset_y_m);
 
     // FOV Cone
     const sensorRad = ((sensor.rotation_deg - 90) * Math.PI) / 180.0;
     const fovHalfAngle = (120 * Math.PI) / 180.0;
-    const fovRangePx = Math.min(sensor.max_range_m * canvasScale, Math.max(w, h));
+    const fovRangePx = Math.min(sensor.max_range_m * canvasScale, Math.max(w, h) * 2);
 
     const fovGrad = ctx.createRadialGradient(
       sensorScreenX, sensorScreenY, 5,
       sensorScreenX, sensorScreenY, fovRangePx
     );
-    fovGrad.addColorStop(0, 'rgba(0, 255, 170, 0.18)');
+    fovGrad.addColorStop(0, 'rgba(0, 255, 170, 0.15)');
     fovGrad.addColorStop(1, 'rgba(0, 255, 170, 0.0)');
 
     ctx.beginPath();
@@ -534,7 +510,7 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
 
     // FOV Edges
     ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(0, 255, 170, 0.4)';
+    ctx.strokeStyle = 'rgba(0, 255, 170, 0.35)';
     ctx.beginPath();
     ctx.moveTo(sensorScreenX, sensorScreenY);
     ctx.lineTo(
@@ -548,6 +524,193 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
     );
     ctx.stroke();
 
+    // 4. Live Range Filter Rings (Min Dist & Max Dist from Sensor)
+    if (filtering.min_distance_m > 0.02) {
+      const minR = filtering.min_distance_m * canvasScale;
+      ctx.beginPath();
+      ctx.arc(sensorScreenX, sensorScreenY, minR, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.07)';
+      ctx.fill();
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.65)';
+      ctx.setLineDash([3, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.85)';
+      ctx.font = '9px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`MIN CLIP: ${filtering.min_distance_m.toFixed(2)}m`, sensorScreenX, sensorScreenY + minR + 11);
+    }
+
+    const maxDistM = filtering.max_distance_m ?? 8.0;
+    if (maxDistM < 25.0) {
+      const maxR = maxDistM * canvasScale;
+      ctx.beginPath();
+      ctx.arc(sensorScreenX, sensorScreenY, maxR, 0, Math.PI * 2);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+      ctx.setLineDash([6, 5]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.7)';
+      ctx.font = '9px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`MAX RANGE: ${maxDistM.toFixed(1)}m`, sensorScreenX, sensorScreenY + maxR - 6);
+    }
+
+    // 5. Active Precision Interaction Zone (Zero-Feather Boundary)
+    if (calibration.zone_shape === 'RECTANGLE') {
+      const minX = Math.min(calibration.rect_min_x, calibration.rect_max_x);
+      const maxX = Math.max(calibration.rect_min_x, calibration.rect_max_x);
+      const minY = Math.min(calibration.rect_min_y, calibration.rect_max_y);
+      const maxY = Math.max(calibration.rect_min_y, calibration.rect_max_y);
+
+      const zx1 = toScreenX(minX);
+      const zx2 = toScreenX(maxX);
+      const zy1 = toScreenY(maxY);
+      const zy2 = toScreenY(minY);
+      const zw = zx2 - zx1;
+      const zh = zy2 - zy1;
+
+      // Glow fill
+      ctx.fillStyle = 'rgba(0, 255, 170, 0.04)';
+      ctx.fillRect(zx1, zy1, zw, zh);
+
+      // Sharp boundary line
+      ctx.strokeStyle = '#00ffaa';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(zx1, zy1, zw, zh);
+      ctx.setLineDash([]);
+
+      // Interactive Corner Dragging Handles
+      const handleR = 6;
+      const handles = [
+        { id: 'TL', x: zx1, y: zy1 },
+        { id: 'TR', x: zx2, y: zy1 },
+        { id: 'BL', x: zx1, y: zy2 },
+        { id: 'BR', x: zx2, y: zy2 },
+      ];
+      handles.forEach((hnd) => {
+        ctx.beginPath();
+        ctx.arc(hnd.x, hnd.y, handleR, 0, Math.PI * 2);
+        ctx.fillStyle = draggedZoneHandle === hnd.id ? '#00ffaa' : '#0a0d14';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#00ffaa';
+        ctx.stroke();
+      });
+
+      // Zone dimension tag
+      ctx.fillStyle = '#00ffaa';
+      ctx.font = 'bold 10px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(`ZONE: ${(maxX - minX).toFixed(2)}m × ${(maxY - minY).toFixed(2)}m (Zero-Feather)`, zx1 + 6, zy1 - 8);
+    } else {
+      const zcx = toScreenX(calibration.circle_center_x);
+      const zcy = toScreenY(calibration.circle_center_y);
+      const zr = calibration.circle_radius * canvasScale;
+      ctx.strokeStyle = 'rgba(168, 85, 247, 0.85)';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.arc(zcx, zcy, zr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(168, 85, 247, 0.05)';
+      ctx.fill();
+
+      // Dimension tag
+      ctx.fillStyle = '#a855f7';
+      ctx.font = 'bold 10px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(`ZONE: R=${calibration.circle_radius.toFixed(2)}m`, zcx + 8, zcy - zr - 6);
+    }
+
+    // 6. Live Point Cloud Overlay (Inside Zone vs Outside Zone)
+    if (state?.points && state.points.length > 0) {
+      for (let i = 0; i < state.points.length; i++) {
+        const pt = state.points[i];
+        const px = toScreenX(pt[0]);
+        const py = toScreenY(pt[1]);
+        const inZone = pt[3] === 1;
+
+        ctx.beginPath();
+        ctx.arc(px, py, inZone ? 3.0 : 2.0, 0, Math.PI * 2);
+        ctx.fillStyle = inZone ? '#00ffaa' : 'rgba(56, 189, 248, 0.75)';
+        ctx.fill();
+
+        if (inZone) {
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = '#ffffff';
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 7. Live Tracked Targets, Anchors & Adaptive Deadzone
+    if (state?.tracks && state.tracks.length > 0) {
+      for (const track of state.tracks) {
+        const tx = toScreenX(track.x);
+        const ty = toScreenY(track.y);
+        const tRadius = Math.max(12, track.radius * canvasScale);
+
+        // Movement trail
+        if (track.trail && track.trail.length > 1) {
+          ctx.beginPath();
+          for (let i = 0; i < track.trail.length; i++) {
+            const ptx = toScreenX(track.trail[i][0]);
+            const pty = toScreenY(track.trail[i][1]);
+            if (i === 0) ctx.moveTo(ptx, pty);
+            else ctx.lineTo(ptx, pty);
+          }
+          ctx.strokeStyle = track.triggered ? 'rgba(255, 51, 102, 0.4)' : 'rgba(0, 255, 170, 0.35)';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+
+        // Track Aura & Entity circle
+        ctx.beginPath();
+        ctx.arc(tx, ty, tRadius, 0, Math.PI * 2);
+        ctx.fillStyle = track.triggered ? 'rgba(255, 51, 102, 0.18)' : 'rgba(0, 255, 170, 0.12)';
+        ctx.fill();
+        ctx.strokeStyle = track.triggered ? '#ff3366' : '#00ffaa';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        // Adaptive Deadzone Ring
+        if (tracker.adaptive_deadzone_enabled !== false) {
+          const dzR = Math.max(3, (tracker.deadzone_base_m ?? 0.004) * canvasScale);
+          ctx.beginPath();
+          ctx.arc(tx, ty, dzR, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(168, 85, 247, 0.7)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 2]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // Anchor Target Crosshair
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(tx - 6, ty); ctx.lineTo(tx + 6, ty);
+        ctx.moveTo(tx, ty - 6); ctx.lineTo(tx, ty + 6);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(tx, ty, 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+
+        // Track Badge
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`T${track.id} [${tracker.touch_anchor_mode || 'WRIST'}]`, tx, ty - tRadius - 4);
+      }
+    }
+
+    // 8. Sensor Puck Core & Heading Beam
     // Center Orientation Beam
     ctx.strokeStyle = 'rgba(0, 255, 170, 0.9)';
     ctx.lineWidth = 1.5;
@@ -588,9 +751,35 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
       sensorScreenX,
       sensorScreenY - 20
     );
-  }, [display, sensor, calibration, state, dispWidthM, dispHeightM, isDraggingSensor]);
+  }, [
+    display,
+    sensor,
+    calibration,
+    filtering,
+    tracker,
+    state,
+    dispWidthM,
+    dispHeightM,
+    isDraggingSensor,
+    zoomFactor,
+    panOffset,
+    draggedZoneHandle,
+  ]);
 
-  // Drag sensor handlers
+  // Zoom on mouse wheel
+  const handleCanvasWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 0.87;
+    setZoomFactor((prev) => Math.max(0.4, Math.min(15.0, prev * factor)));
+  };
+
+  // Reset zoom & pan
+  const handleResetCanvasView = () => {
+    setZoomFactor(1.0);
+    setPanOffset({ x: 0, y: 0 });
+  };
+
+  // Canvas mouse handlers (Puck drag, Zone resize handle drag, or Viewport pan)
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -600,22 +789,57 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
 
     const w = rect.width;
     const h = rect.height;
-    const cx = w / 2;
-    const cy = h / 2 + 20;
+    const cx = w / 2 + panOffset.x;
+    const cy = h / 2 + 20 + panOffset.y;
 
     const maxDimensionM = Math.max(dispWidthM, dispHeightM, 3.0);
-    const canvasScale = Math.min(w / (maxDimensionM * 1.8), h / (maxDimensionM * 1.8));
+    const canvasScale = Math.min(w / (maxDimensionM * 1.8), h / (maxDimensionM * 1.8)) * zoomFactor;
 
+    // 1. Check if clicking on Zone Corner Resize Handles (Rectangle mode)
+    if (calibration.zone_shape === 'RECTANGLE') {
+      const minX = Math.min(calibration.rect_min_x, calibration.rect_max_x);
+      const maxX = Math.max(calibration.rect_min_x, calibration.rect_max_x);
+      const minY = Math.min(calibration.rect_min_y, calibration.rect_max_y);
+      const maxY = Math.max(calibration.rect_min_y, calibration.rect_max_y);
+
+      const zx1 = cx + minX * canvasScale;
+      const zx2 = cx + maxX * canvasScale;
+      const zy1 = cy - maxY * canvasScale;
+      const zy2 = cy - minY * canvasScale;
+
+      const handleHitDist = 12;
+      if (Math.hypot(clickX - zx1, clickY - zy1) <= handleHitDist) {
+        setDraggedZoneHandle('TL');
+        return;
+      }
+      if (Math.hypot(clickX - zx2, clickY - zy1) <= handleHitDist) {
+        setDraggedZoneHandle('TR');
+        return;
+      }
+      if (Math.hypot(clickX - zx1, clickY - zy2) <= handleHitDist) {
+        setDraggedZoneHandle('BL');
+        return;
+      }
+      if (Math.hypot(clickX - zx2, clickY - zy2) <= handleHitDist) {
+        setDraggedZoneHandle('BR');
+        return;
+      }
+    }
+
+    // 2. Check if clicking on Sensor Puck
     const sensorX = cx + sensor.offset_x_m * canvasScale;
     const sensorY = cy - sensor.offset_y_m * canvasScale;
-
     if (Math.hypot(clickX - sensorX, clickY - sensorY) <= 25) {
       setIsDraggingSensor(true);
+      return;
     }
+
+    // 3. Otherwise: Start panning the canvas
+    setIsPanning(true);
+    setPanStart({ x: e.clientX - panOffset.x, y: e.clientY - panOffset.y });
   };
 
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!isDraggingSensor) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -624,30 +848,72 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
 
     const w = rect.width;
     const h = rect.height;
-    const cx = w / 2;
-    const cy = h / 2 + 20;
+    const cx = w / 2 + panOffset.x;
+    const cy = h / 2 + 20 + panOffset.y;
 
     const maxDimensionM = Math.max(dispWidthM, dispHeightM, 3.0);
-    const canvasScale = Math.min(w / (maxDimensionM * 1.8), h / (maxDimensionM * 1.8));
+    const canvasScale = Math.min(w / (maxDimensionM * 1.8), h / (maxDimensionM * 1.8)) * zoomFactor;
 
-    const newOffsetX = parseFloat(((currX - cx) / canvasScale).toFixed(2));
-    const newOffsetY = parseFloat((-(currY - cy) / canvasScale).toFixed(2));
+    // Handle Zone Corner Resizing
+    if (draggedZoneHandle) {
+      const curStageX = parseFloat(((currX - cx) / canvasScale).toFixed(2));
+      const curStageY = parseFloat((-(currY - cy) / canvasScale).toFixed(2));
 
-    if (config) {
-      onUpdateConfig({
-        ...config,
-        sensor: {
-          ...sensor,
-          offset_x_m: newOffsetX,
-          sensor_x_m: newOffsetX,
-          offset_y_m: newOffsetY,
-          sensor_y_m: newOffsetY,
-        },
+      const updated = { ...calibration };
+      if (draggedZoneHandle === 'TL') {
+        updated.rect_min_x = Math.min(curStageX, updated.rect_max_x - 0.05);
+        updated.rect_max_y = Math.max(curStageY, updated.rect_min_y + 0.05);
+      } else if (draggedZoneHandle === 'TR') {
+        updated.rect_max_x = Math.max(curStageX, updated.rect_min_x + 0.05);
+        updated.rect_max_y = Math.max(curStageY, updated.rect_min_y + 0.05);
+      } else if (draggedZoneHandle === 'BL') {
+        updated.rect_min_x = Math.min(curStageX, updated.rect_max_x - 0.05);
+        updated.rect_min_y = Math.min(curStageY, updated.rect_max_y - 0.05);
+      } else if (draggedZoneHandle === 'BR') {
+        updated.rect_max_x = Math.max(curStageX, updated.rect_min_x + 0.05);
+        updated.rect_min_y = Math.min(curStageY, updated.rect_max_y - 0.05);
+      }
+
+      if (config) {
+        onUpdateConfig({ ...config, calibration: updated });
+      }
+      return;
+    }
+
+    // Handle Sensor Dragging
+    if (isDraggingSensor) {
+      const newOffsetX = parseFloat(((currX - cx) / canvasScale).toFixed(2));
+      const newOffsetY = parseFloat((-(currY - cy) / canvasScale).toFixed(2));
+
+      if (config) {
+        onUpdateConfig({
+          ...config,
+          sensor: {
+            ...sensor,
+            offset_x_m: newOffsetX,
+            sensor_x_m: newOffsetX,
+            offset_y_m: newOffsetY,
+            sensor_y_m: newOffsetY,
+          },
+        });
+      }
+      return;
+    }
+
+    // Handle Viewport Panning
+    if (isPanning) {
+      setPanOffset({
+        x: e.clientX - panStart.x,
+        y: e.clientY - panStart.y,
       });
     }
   };
 
-  const handleCanvasMouseUp = () => setIsDraggingSensor(false);
+  const handleCanvasMouseUp = () => {
+    setIsDraggingSensor(false);
+    setIsPanning(false);
+    setDraggedZoneHandle(null);
+  };
 
   // Status computation
   const isSerial = state?.source === 'serial';
@@ -1884,7 +2150,7 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                 </h4>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Min Dist (m)</label>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Min Dist (m)</label>
                     <input
                       type="number"
                       step="0.05"
@@ -1900,9 +2166,12 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                         fontFamily: 'var(--text-mono)',
                       }}
                     />
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      Clip close reflections & casing
+                    </span>
                   </div>
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Max Dist (m)</label>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Max Dist (m)</label>
                     <input
                       type="number"
                       step="0.5"
@@ -1918,9 +2187,12 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                         fontFamily: 'var(--text-mono)',
                       }}
                     />
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      Far-field range cutoff
+                    </span>
                   </div>
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Min Intensity</label>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Min Intensity</label>
                     <input
                       type="number"
                       step="1"
@@ -1936,6 +2208,9 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                         fontFamily: 'var(--text-mono)',
                       }}
                     />
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      Filter low reflectivity glare & dust
+                    </span>
                   </div>
                 </div>
 
@@ -1946,7 +2221,11 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                     onChange={(e) => updateFiltering('near_noise_filter', e.target.checked)}
                     style={{ width: 16, height: 16, accentColor: 'var(--accent-cyan)', cursor: 'pointer' }}
                   />
-                  <span>Suppress Near-Noise Reflection Halo (&lt; 0.15m)</span>
+                  <span>Suppress Near-Noise Reflection Halo (&lt; 0.15m)
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginLeft: 6 }}>
+                      (Eliminates sensor lens optical crosstalk & housing reflections)
+                    </span>
+                  </span>
                 </label>
               </div>
 
@@ -1963,7 +2242,7 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: 10 }}>
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Filter Algorithm</label>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Filter Algorithm</label>
                     <select
                       value={tracker.filter_type || 'DEMA'}
                       onChange={(e) => updateTracker('filter_type', e.target.value)}
@@ -1981,9 +2260,16 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                       <option value="EMA">EMA (Standard Exponential)</option>
                       <option value="MEDIAN">MEDIAN (Outlier Rolling Median)</option>
                     </select>
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      {tracker.filter_type === 'MEDIAN'
+                        ? 'Rejects sudden 1-frame outlier spikes'
+                        : tracker.filter_type === 'EMA'
+                        ? 'Standard exponential smoothing'
+                        : 'Predictive double-EMA with ~40% lower lag'}
+                    </span>
                   </div>
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
                       Smoothing Alpha ({tracker.smoothing_factor ?? 0.3})
                     </label>
                     <input
@@ -1995,13 +2281,16 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                       onChange={(e) => updateTracker('smoothing_factor', parseFloat(e.target.value))}
                       style={{ width: '100%', accentColor: '#a855f7', cursor: 'pointer', marginTop: 6 }}
                     />
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      Lower = smoother, Higher = faster reaction
+                    </span>
                   </div>
                 </div>
 
                 {/* Adaptive Deadzone & Touch Anchor */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
                       Adaptive Deadzone (mm)
                     </label>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -2032,10 +2321,13 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                       />
                       <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>mm</span>
                     </div>
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      Kills stationary jitter, contracts dynamically when moving
+                    </span>
                   </div>
 
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
                       Touch Anchor Mode
                     </label>
                     <select
@@ -2055,13 +2347,20 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                       <option value="LEADING_EDGE">LEADING_EDGE (Fast Reach)</option>
                       <option value="FINGERTIP_PROXY">FINGERTIP_PROXY (Pen-Point)</option>
                     </select>
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      {tracker.touch_anchor_mode === 'FINGERTIP_PROXY'
+                        ? '2D PCA extremity detection for pointing'
+                        : tracker.touch_anchor_mode === 'LEADING_EDGE'
+                        ? 'Nearest cluster point to display perimeter'
+                        : 'Spatial median of cluster (maximum stability)'}
+                    </span>
                   </div>
                 </div>
 
                 {/* Hand Touch Mode, Confirmation & Timeout */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
                       Hand Touch Mode
                     </label>
                     <select
@@ -2080,9 +2379,12 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                       <option value="FINGERTIP">FINGERTIP</option>
                       <option value="CENTROID">CENTROID</option>
                     </select>
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      Calibration point mode
+                    </span>
                   </div>
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
                       Confirm (frames)
                     </label>
                     <input
@@ -2102,9 +2404,12 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                         fontSize: 12,
                       }}
                     />
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      Frames to confirm touch
+                    </span>
                   </div>
                   <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
+                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
                       Lost Timeout (ms)
                     </label>
                     <input
@@ -2125,6 +2430,9 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                         fontSize: 12,
                       }}
                     />
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                      Hold window before release
+                    </span>
                   </div>
                 </div>
 
@@ -2135,7 +2443,7 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                   </h5>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                     <div>
-                      <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
+                      <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
                         Jump Threshold (mm)
                       </label>
                       <input
@@ -2156,9 +2464,12 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                           fontSize: 12,
                         }}
                       />
+                      <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                        Max allowed displacement before new track
+                      </span>
                     </div>
                     <div>
-                      <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
+                      <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
                         Min Cluster Points
                       </label>
                       <input
@@ -2178,6 +2489,9 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                           fontSize: 12,
                         }}
                       />
+                      <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                        Min reflections to form a valid entity
+                      </span>
                     </div>
                   </div>
 
@@ -2191,13 +2505,16 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                         style={{ width: 16, height: 16, accentColor: '#a855f7', cursor: 'pointer' }}
                       />
                       <span>Use DBSCAN Clustering
-                        <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginLeft: 6 }}>(requires scikit-learn)</span>
+                        <span style={{ fontSize: 10, color: '#00ffaa', marginLeft: 6 }}>(Density-based noise rejection)</span>
                       </span>
                     </label>
+                    <span style={{ fontSize: 10, color: 'var(--text-secondary)' }}>
+                      Uses density-reachability clustering to separate touch blobs from scattered ambient noise.
+                    </span>
                     {!!(tracker as any).use_dbscan && (
                       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                         <div>
-                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>DBSCAN ε (mm)</label>
+                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>DBSCAN ε (mm)</label>
                           <input
                             type="number"
                             min="20"
@@ -2207,9 +2524,12 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                             onChange={(e) => updateTracker('dbscan_epsilon_m', (parseInt(e.target.value) || 80) / 1000)}
                             style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
                           />
+                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                            Neighborhood search radius
+                          </span>
                         </div>
                         <div>
-                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Min Samples</label>
+                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Min Samples</label>
                           <input
                             type="number"
                             min="1"
@@ -2218,6 +2538,9 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                             onChange={(e) => updateTracker('dbscan_min_samples', parseInt(e.target.value) || 3)}
                             style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
                           />
+                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                            Density threshold for core point
+                          </span>
                         </div>
                       </div>
                     )}
@@ -2284,7 +2607,7 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
           {/* Canvas Title Bar */}
           <div
             style={{
-              padding: '12px 18px',
+              padding: '10px 18px',
               borderBottom: '1px solid var(--border-subtle)',
               display: 'flex',
               justifyContent: 'space-between',
@@ -2296,12 +2619,83 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
               <Eye size={16} color="var(--accent-cyan)" />
               <span style={{ fontSize: 13, fontWeight: 700 }}>2D Top-Down Interactive Diagram</span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <span style={{ fontSize: 11, color: 'var(--text-tertiary)', fontFamily: 'var(--text-mono)' }}>
-                Drag LiDAR puck to move
-              </span>
+
+            {/* Viewport Zoom & Pan Controls */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  backgroundColor: 'var(--bg-base)',
+                  borderRadius: 6,
+                  border: '1px solid var(--border-subtle)',
+                  padding: 2,
+                }}
+              >
+                <button
+                  onClick={() => setZoomFactor((z) => Math.max(0.4, parseFloat((z / 1.25).toFixed(2))))}
+                  style={{
+                    padding: '3px 7px',
+                    backgroundColor: 'transparent',
+                    border: 'none',
+                    color: '#fff',
+                    cursor: 'pointer',
+                    borderRadius: 4,
+                  }}
+                  title="Zoom Out (Mouse Wheel Down)"
+                >
+                  <ZoomOut size={13} />
+                </button>
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontFamily: 'var(--text-mono)',
+                    padding: '0 6px',
+                    color: 'var(--accent-cyan)',
+                    fontWeight: 700,
+                  }}
+                >
+                  {Math.round(zoomFactor * 100)}%
+                </span>
+                <button
+                  onClick={() => setZoomFactor((z) => Math.min(15.0, parseFloat((z * 1.25).toFixed(2))))}
+                  style={{
+                    padding: '3px 7px',
+                    backgroundColor: 'transparent',
+                    border: 'none',
+                    color: '#fff',
+                    cursor: 'pointer',
+                    borderRadius: 4,
+                  }}
+                  title="Zoom In (Mouse Wheel Up)"
+                >
+                  <ZoomIn size={13} />
+                </button>
+                <button
+                  onClick={handleResetCanvasView}
+                  style={{
+                    padding: '3px 7px',
+                    backgroundColor: 'transparent',
+                    border: 'none',
+                    color: 'var(--text-tertiary)',
+                    cursor: 'pointer',
+                    borderRadius: 4,
+                  }}
+                  title="Reset View (100% Zoom & Pan Center)"
+                >
+                  <RotateCcw size={13} />
+                </button>
+              </div>
+
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <div style={{ width: 8, height: 8, borderRadius: '50%', backgroundColor: isConnected ? '#00ffaa' : '#f59e0b' }} />
+                <div
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    backgroundColor: isConnected ? '#00ffaa' : '#f59e0b',
+                  }}
+                />
                 <span style={{ fontSize: 11, fontWeight: 600, color: isConnected ? '#00ffaa' : '#f59e0b' }}>
                   {isConnected ? 'LIVE LIDAR' : isMock ? 'SYNTHETIC' : 'OFFLINE'}
                 </span>
@@ -2310,17 +2704,31 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
           </div>
 
           {/* Canvas Element */}
-          <div style={{ position: 'relative', width: '100%', height: 500, cursor: isDraggingSensor ? 'grabbing' : 'crosshair' }}>
+          <div
+            style={{
+              position: 'relative',
+              width: '100%',
+              height: 500,
+              cursor: isDraggingSensor
+                ? 'grabbing'
+                : draggedZoneHandle
+                ? 'crosshair'
+                : isPanning
+                ? 'grab'
+                : 'default',
+            }}
+          >
             <canvas
               ref={canvasRef}
               style={{ width: '100%', height: '100%', display: 'block' }}
+              onWheel={handleCanvasWheel}
               onMouseDown={handleCanvasMouseDown}
               onMouseMove={handleCanvasMouseMove}
               onMouseUp={handleCanvasMouseUp}
               onMouseLeave={handleCanvasMouseUp}
             />
 
-            {/* Bottom Floating Canvas Legend */}
+            {/* Bottom Floating Canvas Legend & HUD */}
             <div
               style={{
                 position: 'absolute',
@@ -2330,7 +2738,7 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                 display: 'flex',
                 justifyContent: 'space-between',
                 padding: '6px 14px',
-                backgroundColor: 'rgba(10, 12, 16, 0.85)',
+                backgroundColor: 'rgba(10, 12, 16, 0.88)',
                 backdropFilter: 'blur(6px)',
                 borderRadius: 8,
                 border: '1px solid var(--border-subtle)',
@@ -2338,25 +2746,36 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                 color: 'var(--text-secondary)',
               }}
             >
-              <div style={{ display: 'flex', gap: 14 }}>
+              <div style={{ display: 'flex', gap: 14, alignItems: 'center' }}>
                 <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <div style={{ width: 10, height: 2, backgroundColor: '#38bdf8' }} /> Display Surface
+                  <div style={{ width: 10, height: 2, backgroundColor: '#38bdf8' }} /> Display
                 </span>
                 <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <div style={{ width: 10, height: 2, backgroundColor: '#00ffaa', borderStyle: 'dashed' }} /> Interaction Zone
+                  <div style={{ width: 10, height: 2, backgroundColor: '#00ffaa', borderStyle: 'dashed' }} /> Zone
                 </span>
                 <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <div style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: '#00ffaa' }} /> Live Points
+                  <div style={{ width: 7, height: 7, borderRadius: '50%', backgroundColor: '#00ffaa' }} /> In-Zone: (
+                  <strong style={{ color: '#00ffaa' }}>{state?.points?.filter((p) => p[3] === 1).length || 0}</strong>)
+                </span>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                  <div style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: 'rgba(56, 189, 248, 0.75)' }} /> Outside: (
+                  <strong style={{ color: '#38bdf8' }}>{state?.points?.filter((p) => p[3] === 0).length || 0}</strong>)
+                </span>
+                <span style={{ color: 'var(--text-tertiary)' }}>
+                  Total Points: <strong style={{ color: '#fff' }}>{state?.points?.length || 0}</strong>
                 </span>
               </div>
-              <div style={{ fontFamily: 'var(--text-mono)', color: 'var(--text-tertiary)', display: 'flex', gap: 10, alignItems: 'center' }}>
+              <div style={{ fontFamily: 'var(--text-mono)', color: 'var(--text-tertiary)', display: 'flex', gap: 12, alignItems: 'center' }}>
+                <span style={{ color: state?.speed_hz ? 'var(--accent-cyan)' : 'var(--text-tertiary)', fontWeight: 600 }}>
+                  {state?.speed_hz ? `${state.speed_hz} Hz` : '0 Hz'}
+                </span>
+                <span style={{ color: tracker.use_dbscan ? '#a855f7' : 'var(--accent-cyan)', fontWeight: 600 }}>
+                  {tracker.use_dbscan ? 'DBSCAN' : 'BFS'} • {tracker.filter_type || 'DEMA'}
+                </span>
+                <span style={{ color: '#00ffaa', fontWeight: 600 }}>
+                  Tracks: {state?.tracks?.length || 0}
+                </span>
                 <span>Offset: X={sensor.offset_x_m.toFixed(2)}m, Y={sensor.offset_y_m.toFixed(2)}m</span>
-                <span style={{ color: '#00ffaa', fontWeight: 600 }}>{sensor.scan_direction === 'COUNTER_CLOCKWISE' ? '↺ CCW' : '↻ CW'}</span>
-                {(sensor.flip_x || sensor.flip_y) && (
-                  <span style={{ color: '#f59e0b', fontWeight: 600 }}>
-                    {sensor.flip_x ? 'FlipX ' : ''}{sensor.flip_y ? 'FlipY' : ''}
-                  </span>
-                )}
               </div>
             </div>
           </div>

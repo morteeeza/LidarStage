@@ -1,0 +1,290 @@
+{
+  "profile_name": "Main LED WallDDD",
+  "timestamp": "2026-09-23T18:33:07.520222",
+  "software_version": "2.0.0",
+  "sensor_model": "LD19 / STL-19P / D500",
+  "fingerprint": "81d9e7f669ad919c",
+  "display": {
+    "width_mm": 5000.0,
+    "height_mm": 3500.0,
+    "res_width": 3840,
+    "res_height": 2160
+  },
+  "sensor_placement": {
+    "mount_position": "TOP",
+    "sensor_x_m": 0,
+    "sensor_y_m": -1.95,
+    "sensor_z_m": 0.05,
+    "sensor_yaw_deg": 0,
+    "sensor_pitch_deg": 0,
+    "sensor_roll_deg": 0,
+    "offset_x_m": 0,
+    "offset_y_m": -1.95,
+    "distance_from_plane_m": 0.05,
+    "rotation_deg": 0,
+    "orientation": "PARALLEL",
+    "scan_direction": "COUNTER_CLOCKWISE",
+    "flip_x": false,
+    "flip_y": false,
+    "interaction_plane_offset_m": 0.01,
+    "min_range_m": 0.1,
+    "max_range_m": 4
+  },
+  "calibration": {
+    "mode": "4_POINT",
+    "points": [
+      {
+        "id": 1,
+        "name": "Top-Left",
+        "norm_x": 0.06,
+        "norm_y": 0.06,
+        "screen_x": 230,
+        "screen_y": 130,
+        "captured": true,
+        "captured_sensor_x": -2.0373,
+        "captured_sensor_y": 1.542,
+        "pixel_error": 0.57,
+        "physical_error_mm": 0.87,
+        "is_validation": false,
+        "samples_count": 1,
+        "session_id": "2fb37add",
+        "captured_at": 1790202740.4626315,
+        "adaptive_min_pts": 3,
+        "expected_dispersion_m": 0.02
+      },
+      {
+        "id": 2,
+        "name": "Top-Right",
+        "norm_x": 0.94,
+        "norm_y": 0.06,
+        "screen_x": 3609,
+        "screen_y": 130,
+        "captured": true,
+        "captured_sensor_x": 1.9972,
+        "captured_sensor_y": 1.4315,
+        "pixel_error": 0.57,
+        "physical_error_mm": 0.87,
+        "is_validation": false,
+        "samples_count": 1,
+        "session_id": "2fb37add",
+        "captured_at": 1790202741.8001513,
+        "adaptive_min_pts": 3,
+        "expected_dispersion_m": 0.02
+      },
+      {
+        "id": 3,
+        "name": "Bottom-Right",
+        "norm_x": 0.94,
+        "norm_y": 0.94,
+        "screen_x": 3609,
+        "screen_y": 2029,
+        "captured": true,
+        "captured_sensor_x": -2.1364,
+        "captured_sensor_y": -1.5231,
+        "pixel_error": 0.57,
+        "physical_error_mm": 0.87,
+        "is_validation": false,
+        "samples_count": 1,
+        "session_id": "2fb37add",
+        "captured_at": 1790202763.11968,
+        "adaptive_min_pts": 2,
+        "expected_dispersion_m": 0.0287
+      },
+      {
+        "id": 4,
+        "name": "Bottom-Left",
+        "norm_x": 0.06,
+        "norm_y": 0.94,
+        "screen_x": 230,
+        "screen_y": 2029,
+        "captured": true,
+        "captured_sensor_x": -2.193,
+        "captured_sensor_y": 1.3901,
+        "pixel_error": 0.57,
+        "physical_error_mm": 0.87,
+        "is_validation": false,
+        "samples_count": 1,
+        "session_id": "2fb37add",
+        "captured_at": 1790202781.4129362,
+        "adaptive_min_pts": 2,
+        "expected_dispersion_m": 0.0287
+      }
+    ],
+    "homography_matrix": [
+      0.25921422654255105,
+      -0.26546633961923444,
+      0.9400503649933933,
+      0.009355877121754489,
+      -0.25738798575554267,
+      0.41855712806059187,
+      0.26606040350094046,
+      -0.2688411460382363,
+      1.0
+    ],
+    "local_warp": [
+      {
+        "u": 0.06,
+        "v": 0.06,
+        "du": -3.740063814205996e-15,
+        "dv": -5.016820292524926e-15
+      },
+      {
+        "u": 0.94,
+        "v": 0.06,
+        "du": 1.1102230246251565e-16,
+        "dv": -2.0816681711721685e-17
+      },
+      {
+        "u": 0.94,
+        "v": 0.94,
+        "du": -5.551115123125783e-16,
+        "dv": 1.1102230246251565e-16
+      },
+      {
+        "u": 0.06,
+        "v": 0.94,
+        "du": 1.2420620087993939e-15,
+        "dv": -6.439293542825908e-15
+      }
+    ],
+    "metrics": {
+      "mean_pixel_error": 0.57,
+      "max_pixel_error": 0.57,
+      "rms_pixel_error": 0.57,
+      "p95_pixel_error": 0.57,
+      "mean_physical_error_mm": 0.87,
+      "max_physical_error_mm": 0.87,
+      "rms_physical_error_mm": 0.87,
+      "p95_physical_error_mm": 0.87,
+      "val_mean_mm": 0.0,
+      "val_rms_mm": 0.0,
+      "val_p95_mm": 0.0,
+      "val_max_mm": 0.0,
+      "val_mean_px": 0.0,
+      "val_rms_px": 0.0,
+      "validation_pixel_error": 0.0,
+      "raw_dlt_rms_mm": 0.87,
+      "raw_dlt_max_mm": 0.87,
+      "local_warp_max_residual_mm": 0.0,
+      "error_map": [
+        {
+          "id": 1,
+          "name": "Top-Left",
+          "is_validation": false,
+          "target_norm": [
+            0.06,
+            0.06
+          ],
+          "actual_norm": [
+            0.06,
+            0.06
+          ],
+          "target_mm": [
+            300.0,
+            210.0
+          ],
+          "actual_mm": [
+            300.0,
+            210.0
+          ],
+          "error_mm": 0.87,
+          "error_px": 0.57,
+          "raw_dlt_residual_mm": 0.87,
+          "vector_px": [
+            0.3,
+            -0.5
+          ]
+        },
+        {
+          "id": 2,
+          "name": "Top-Right",
+          "is_validation": false,
+          "target_norm": [
+            0.94,
+            0.06
+          ],
+          "actual_norm": [
+            0.94,
+            0.06
+          ],
+          "target_mm": [
+            4700.0,
+            210.0
+          ],
+          "actual_mm": [
+            4700.0,
+            210.0
+          ],
+          "error_mm": 0.87,
+          "error_px": 0.57,
+          "raw_dlt_residual_mm": 0.87,
+          "vector_px": [
+            -0.3,
+            -0.5
+          ]
+        },
+        {
+          "id": 3,
+          "name": "Bottom-Right",
+          "is_validation": false,
+          "target_norm": [
+            0.94,
+            0.94
+          ],
+          "actual_norm": [
+            0.94,
+            0.94
+          ],
+          "target_mm": [
+            4700.0,
+            3290.0
+          ],
+          "actual_mm": [
+            4700.0,
+            3290.0
+          ],
+          "error_mm": 0.87,
+          "error_px": 0.57,
+          "raw_dlt_residual_mm": 0.87,
+          "vector_px": [
+            -0.3,
+            0.5
+          ]
+        },
+        {
+          "id": 4,
+          "name": "Bottom-Left",
+          "is_validation": false,
+          "target_norm": [
+            0.06,
+            0.94
+          ],
+          "actual_norm": [
+            0.06,
+            0.94
+          ],
+          "target_mm": [
+            300.0,
+            3290.0
+          ],
+          "actual_mm": [
+            300.0,
+            3290.0
+          ],
+          "error_mm": 0.87,
+          "error_px": 0.57,
+          "raw_dlt_residual_mm": 0.87,
+          "vector_px": [
+            0.3,
+            0.5
+          ]
+        }
+      ],
+      "quality": "EXCELLENT",
+      "passed": true,
+      "failure_reason": "",
+      "warning": ""
+    }
+  },
+  "metadata": {}
+}

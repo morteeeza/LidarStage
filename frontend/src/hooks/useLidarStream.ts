@@ -34,7 +34,9 @@ export function useLidarStream() {
     const currentConnectionId = connectionIdRef.current;
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const host = window.location.port === '3000' ? '127.0.0.1:8080' : window.location.host;
+    const host = (window.location.port && window.location.port !== '8080')
+      ? `${window.location.hostname || '127.0.0.1'}:8080`
+      : window.location.host;
     const wsUrl = `${protocol}//${host}/ws`;
 
     const ws = new WebSocket(wsUrl);
@@ -77,6 +79,9 @@ export function useLidarStream() {
           if (data.recordings) setRecordings(data.recordings);
         } else if (data.action === 'set_preset' || data.action === 'update_config') {
           if (data.config) setConfig(data.config);
+        } else if (data.action === 'connect_serial' || data.action === 'set_source') {
+          if (data.config) setConfig(data.config);
+          if (data.state) setState(data.state as LidarState);
         } else if (data.action === 'profile_list' || data.action === 'profile_save' || data.action === 'profile_delete') {
           if (data.profiles) setProfiles(data.profiles);
         } else if (data.action === 'profile_load') {

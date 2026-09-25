@@ -191,6 +191,7 @@ class CalibrationConfig:
     # Homography / Projective Matrix (9 numbers for 3x3 matrix)
     homography_matrix: Optional[List[float]] = None
     local_warp: Optional[List[Dict[str, Any]]] = None
+    background_model: Optional[Dict[str, Any]] = None
     calibration_mode: str = "4_POINT"
     calibration_quality: str = "PENDING"
     calibration_profile_name: str = "Default Setup"
@@ -361,6 +362,9 @@ class OutputConfig:
     mouse_screen_height: int = 1080
     mouse_click_on_dwell: bool = False
     mouse_pointer_speed: float = 1.0
+    mouse_smoothing_factor: float = 0.35
+    mouse_dwell_duration_sec: float = 1.0
+    mouse_edge_dead_zone_px: int = 20
 
     def __init__(
         self,
@@ -377,6 +381,9 @@ class OutputConfig:
         mouse_screen_height: int = 1080,
         mouse_click_on_dwell: bool = False,
         mouse_pointer_speed: float = 1.0,
+        mouse_smoothing_factor: float = 0.35,
+        mouse_dwell_duration_sec: float = 1.0,
+        mouse_edge_dead_zone_px: int = 20,
         osc_ip: Optional[str] = None,
         udp_ip: Optional[str] = None,
         udp_format: str = "JSON"
@@ -399,6 +406,9 @@ class OutputConfig:
         self.mouse_screen_height = mouse_screen_height
         self.mouse_click_on_dwell = mouse_click_on_dwell
         self.mouse_pointer_speed = mouse_pointer_speed
+        self.mouse_smoothing_factor = mouse_smoothing_factor
+        self.mouse_dwell_duration_sec = mouse_dwell_duration_sec
+        self.mouse_edge_dead_zone_px = mouse_edge_dead_zone_px
 
 
 @dataclass

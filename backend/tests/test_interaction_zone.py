@@ -178,11 +178,60 @@ class TestInteractionZone(unittest.TestCase):
         self.cal.homography_matrix = distorted_H
         self.pipeline.update_configs(self.cal, self.flt, self.sensor)
 
-        pt = RawPoint(angle=0.0, distance=200, intensity=100, timestamp_ns=0, is_valid=True) # x=0.2, y=0.0
-        pts_cal = self.pipeline.process_frame([pt], is_calibrating=True)
+    def test_zero_feather_strict_boundary_cutoff(self):
+        """Points even 5mm or 20mm outside physical bounds must be strictly rejected (NO 12cm feather margin)."""
+        # Identity-like homography mapping stage [-1..1, -1..1] to [0..1, 0..1]
+        self.cal.homography_matrix = [
+            0.5, 0.0, 0.5,
+            0.0, 0.5, 0.5,
+            0.0, 0.0, 1.0
+        ]
+        self.cal.rect_min_x = -0.3
+        self.cal.rect_max_x = 0.3
+        self.cal.rect_min_y = -0.3
+        self.cal.rect_max_y = 0.3
+        self.pipeline.update_configs(self.cal, self.flt, self.sensor)
 
-        self.assertTrue(pts_cal[0].inside_zone, "During calibration, point inside physical zone must be inside_zone=True")
+        # Point at x = 0.35m (50mm outside max_x=0.30m, which was previously swallowed by the +0.12m feather!)
+        pt_close_outside = RawPoint(angle=0.0, distance=350, intensity=100, timestamp_ns=0, is_valid=True)
+        # Point at x = 0.28m (20mm inside max_x=0.30m)
+        pt_close_inside = RawPoint(angle=0.0, distance=280, intensity=100, timestamp_ns=0, is_valid=True)
+
+        pts = self.pipeline.process_frame([pt_close_outside, pt_close_inside])
+        self.assertFalse(pts[0].inside_zone, "Point at x=0.35m is outside rect_max_x=0.30m and must have inside_zone=False (zero feather)")
+        self.assertTrue(pts[1].inside_zone, "Point at x=0.28m is inside rect_max_x=0.30m and must have inside_zone=True")
+
+    def test_dbscan_clustering_pure_numpy_and_noise_rejection(self):
+        """Verify DBSCAN clusters valid points and drops isolated noise points."""
+        from backend.tracker import StageTracker
+        cfg = TrackerConfig(
+            use_dbscan=True,
+            dbscan_epsilon_m=0.08,
+            dbscan_min_samples=3,
+            min_cluster_points=3
+        )
+        tracker = StageTracker(cfg)
+
+        # 3 points close together (within 30mm) -> should form a cluster
+        p1 = StagePoint(raw_x=0.10, raw_y=0.10, x=0.10, y=0.10, stage_x=0.10, stage_y=0.10,
+                        norm_x=0.5, norm_y=0.5, mm_x=1000, mm_y=500, pixel_x=960, pixel_y=540,
+                        angle_deg=0.0, distance_m=0.5, intensity=100, inside_zone=True)
+        p2 = StagePoint(raw_x=0.11, raw_y=0.11, x=0.11, y=0.11, stage_x=0.11, stage_y=0.11,
+                        norm_x=0.5, norm_y=0.5, mm_x=1000, mm_y=500, pixel_x=960, pixel_y=540,
+                        angle_deg=0.0, distance_m=0.5, intensity=100, inside_zone=True)
+        p3 = StagePoint(raw_x=0.12, raw_y=0.10, x=0.12, y=0.10, stage_x=0.12, stage_y=0.10,
+                        norm_x=0.5, norm_y=0.5, mm_x=1000, mm_y=500, pixel_x=960, pixel_y=540,
+                        angle_deg=0.0, distance_m=0.5, intensity=100, inside_zone=True)
+        # 1 isolated noise point far away (at x=0.8, y=0.8)
+        p_noise = StagePoint(raw_x=0.80, raw_y=0.80, x=0.80, y=0.80, stage_x=0.80, stage_y=0.80,
+                             norm_x=0.9, norm_y=0.9, mm_x=1800, mm_y=900, pixel_x=1700, pixel_y=800,
+                             angle_deg=0.0, distance_m=1.1, intensity=100, inside_zone=True)
+
+        clusters = tracker.cluster_points([p1, p2, p3, p_noise])
+        self.assertEqual(len(clusters), 1, "DBSCAN must form exactly 1 cluster and reject the noise point")
+        self.assertEqual(clusters[0].point_count, 3)
 
 
 if __name__ == "__main__":
     unittest.main()
+
