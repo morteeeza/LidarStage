@@ -33,7 +33,10 @@ from backend.pointer import PointerEngine, PointerConfig
 from backend.display import enumerate_monitors
 from backend.sensor_master import SensorMasterCalibration
 from backend.background import BackgroundModel
-from backend.manual_grid import ManualGridSession, compute_base_calibration_fingerprint
+from backend.manual_grid import ManualGridSession, compute_base_calibration_fingerprint, compute_max_tolerable_error_mm
+from backend.telemetry import TelemetryObserver
+from backend.metrics_collector import BaselineMetrics
+from backend.latency_compensator import LatencyCompensator
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -146,6 +149,20 @@ class LidarStageCore:
         self.latency_ms = 0.0
         self.recent_events: List[dict] = []
         self.active_source = "mock"  # "serial", "mock", "replay"
+        self.telemetry = TelemetryObserver(capacity=2000)
+
+        # Phase 0: Baseline metrics collection
+        self.baseline_metrics = BaselineMetrics()
+        self.baseline_collection_active = False
+        self._last_frame_time = None
+        
+        # Phase 2: Latency measurement and compensation
+        self.latency_compensator = LatencyCompensator(
+            max_extrapolation_ms=150.0,
+            min_speed_threshold=0.1,
+            min_latency_for_compensation_ms=50.0
+        )
+        self._latency_samples = []
 
         # Latest state snapshot for broadcast
         self.last_state: Dict[str, Any] = {}
@@ -190,9 +207,60 @@ class LidarStageCore:
         if self.broadcast_callback:
             self.broadcast_callback(st)
 
+    # === Phase 0: Baseline Metrics Collection ===
+    def start_baseline_collection(self):
+        """Start collecting baseline metrics"""
+        self.baseline_collection_active = True
+        self.baseline_metrics = BaselineMetrics()
+        self._last_frame_time = None
+        print("📊 Baseline metrics collection started")
+        print("   - Place a stationary object in front of sensor")
+        print("   - Keep it still for 30+ seconds")
+        print("   - Call stop_baseline_collection() when done")
+
+    def stop_baseline_collection(self) -> Dict[str, Any]:
+        """Stop and generate baseline report"""
+        self.baseline_collection_active = False
+        summary = self.baseline_metrics.get_summary()
+        
+        # Save report
+        report_path = "h:/lidar new/baseline_metrics.json"
+        self.baseline_metrics.save_report(report_path)
+        
+        print("\n" + "=" * 70)
+        print("📊 BASELINE METRICS REPORT")
+        print("=" * 70)
+        print(f"\n✅ Jitter (Stationary):")
+        print(f"   RMS:  {summary['jitter']['rms_mm']:.2f} mm")
+        print(f"   P95:  {summary['jitter']['p95_mm']:.2f} mm")
+        print(f"   Max:  {summary['jitter']['max_mm']:.2f} mm")
+        print(f"   Samples: {summary['jitter']['samples']}")
+        
+        print(f"\n✅ Latency (End-to-End):")
+        print(f"   Mean: {summary['latency']['mean_ms']:.2f} ms")
+        print(f"   P50:  {summary['latency']['p50_ms']:.2f} ms")
+        print(f"   P95:  {summary['latency']['p95_ms']:.2f} ms")
+        print(f"   P99:  {summary['latency']['p99_ms']:.2f} ms")
+        
+        print(f"\n✅ Frame Rate:")
+        print(f"   Effective Hz: {summary['frame_rate']['effective_hz']:.1f} Hz")
+        print(f"   Mean Interval: {summary['frame_rate']['mean_interval_ms']:.2f} ms")
+        print(f"   Std Dev: {summary['frame_rate']['std_interval_ms']:.2f} ms")
+        
+        print(f"\n✅ Calibration (Validation):")
+        print(f"   RMS: {summary['calibration']['validation_rms_mm']:.2f} mm")
+        print(f"   P95: {summary['calibration']['validation_p95_mm']:.2f} mm")
+        print(f"   Max: {summary['calibration']['validation_max_mm']:.2f} mm")
+        
+        print(f"\n📁 Report saved to: {report_path}")
+        print("=" * 70 + "\n")
+        
+        return summary
+
     def on_serial_bytes(self, chunk: bytes):
         if self.active_source != "replay":
-            packets = self.framer.feed(chunk)
+            arrival_mono_ns = time.monotonic_ns()
+            packets = self.framer.feed(chunk, arrival_time_ns=arrival_mono_ns)
             for pkt in packets:
                 self.assembler.add_packet(pkt)
 
@@ -233,7 +301,9 @@ class LidarStageCore:
             self.recorder.record_frame(raw_points, speed_hz)
 
         # 1. Pipeline: Cartesian transform, filtering, zone checking, homography projection
+        t_pipe_start = time.perf_counter()
         stage_points = self.pipeline.process_frame(raw_points, is_calibrating=is_cal, arrival_mono=arrival_mono)
+        t_pipe_end = time.perf_counter()
 
         # Auto-persist background model upon capture completion
         if getattr(self, "_was_bg_capturing", False) and not self.background_model.is_capturing and self.background_model.is_calibrated:
@@ -245,8 +315,10 @@ class LidarStageCore:
             self._was_bg_capturing = True
 
         # 2. Tracking: Clustering & Track Association
+        t_track_start = time.perf_counter()
         clusters = self.tracker.cluster_points(stage_points)
         tracks, events = self.tracker.update(clusters)
+        t_track_end = time.perf_counter()
 
         # 3. Live Calibration Target Feeding via Precision HandTracker:
         hand_obs = None
@@ -315,36 +387,98 @@ class LidarStageCore:
 
         # Feed touch observation to manual precision grid session if active
         if not is_cal and hasattr(self, "manual_grid_session") and tracks:
-            active_pt = self.manual_grid_session.get_active_point()
-            if active_pt:
-                cand_touches = [t for t in tracks if t.state in ("CONFIRMING", "ACTIVE")]
-                if cand_touches:
-                    best_t = min(cand_touches, key=lambda t: math.hypot(t.norm_x - active_pt.target_norm_x, t.norm_y - active_pt.target_norm_y))
+            cand_touches = [t for t in tracks if t.state in ("CONFIRMING", "ACTIVE")]
+            if cand_touches:
+                active_pt = self.manual_grid_session.get_active_point()
+                disp_w_m = max(0.1, self.pipeline.disp_w_m)
+                disp_h_m = max(0.1, self.pipeline.disp_h_m)
+                max_cand_dist_m = compute_max_tolerable_error_mm(
+                    self.pipeline.disp_w_mm, self.pipeline.disp_h_mm,
+                    self.manual_grid_session.COLS, self.manual_grid_session.ROWS
+                ) * 0.001
+
+                # If auto_select_nearest is enabled, detect if user touched near any target point
+                if getattr(self.manual_grid_session, "auto_select_nearest", False):
+                    best_cand_pt = None
+                    min_cand_dist = 1e9
+                    best_cand_t = None
+                    for pt in self.manual_grid_session.working_points:
+                        for t in cand_touches:
+                            dist = math.hypot(
+                                (t.pre_manual_norm_x - pt.target_norm_x) * disp_w_m,
+                                (t.pre_manual_norm_y - pt.target_norm_y) * disp_h_m
+                            )
+                            if dist < min_cand_dist:
+                                min_cand_dist = dist
+                                best_cand_pt = pt
+                                best_cand_t = t
+                    if best_cand_pt and min_cand_dist <= max_cand_dist_m and best_cand_t:
+                        if active_pt and best_cand_pt.id != active_pt.id:
+                            self.manual_grid_session.select_point(best_cand_pt.id)
+                            active_pt = best_cand_pt
+                        self.manual_grid_session.feed_touch(best_cand_t.pre_manual_norm_x, best_cand_t.pre_manual_norm_y)
+                elif active_pt:
+                    best_t = min(cand_touches, key=lambda t: math.hypot(
+                        (t.pre_manual_norm_x - active_pt.target_norm_x) * disp_w_m,
+                        (t.pre_manual_norm_y - active_pt.target_norm_y) * disp_h_m
+                    ))
                     dist_to_target = math.hypot(
-                        (best_t.norm_x - active_pt.target_norm_x) * self.pipeline.disp_w_m,
-                        (best_t.norm_y - active_pt.target_norm_y) * self.pipeline.disp_h_m
+                        (best_t.pre_manual_norm_x - active_pt.target_norm_x) * disp_w_m,
+                        (best_t.pre_manual_norm_y - active_pt.target_norm_y) * disp_h_m
                     )
-                    if dist_to_target < 0.45:
-                        import logging
-                        logging.getLogger(__name__).debug(
-                            "[ManualGrid Feed] pt=%d track.norm=(%.4f,%.4f) target_norm=(%.4f,%.4f) "
-                            "existing_dx=%.1f existing_dy=%.1f pipeline_has_manual_grid=%s pre_manual=(%.4f,%.4f)",
-                            active_pt.id, best_t.norm_x, best_t.norm_y,
-                            active_pt.target_norm_x, active_pt.target_norm_y,
-                            active_pt.dx_mm, active_pt.dy_mm,
-                            self.manual_grid_session.corrector.is_active_for_pipeline(),
-                            best_t.pre_manual_norm_x, best_t.pre_manual_norm_y
-                        )
+                    if dist_to_target <= max_cand_dist_m:
                         self.manual_grid_session.feed_touch(best_t.pre_manual_norm_x, best_t.pre_manual_norm_y)
 
         # 4. Output Dispatch (OSC, UDP, Pointer Engine)
         diag_dict = self.framer.diagnostics.to_dict()
         self.outputs.dispatch_frame(tracks, events, diag_dict)
+        t_dispatch = time.perf_counter()
 
         # Calculate Latency & FPS
         t_proc = (time.perf_counter() - t0) * 1000.0
         self.latency_ms = round(t_proc, 2)
         self.frame_counter += 1
+        
+        # Phase 2: Measure end-to-end latency for compensation
+        self._latency_samples.append(t_proc)
+        if len(self._latency_samples) > 100:
+            # Calculate rolling average every 100 frames
+            avg_latency = sum(self._latency_samples[-100:]) / 100.0
+            self.config.tracker.measured_latency_ms = avg_latency
+            
+            # Auto-enable compensation if latency >50ms and not already enabled
+            if avg_latency > 50.0 and not self.config.tracker.enable_latency_compensation:
+                print(f"⚠️  High latency detected ({avg_latency:.1f}ms). Consider enabling latency_compensation.")
+
+        # Phase 0: Record baseline metrics if active
+        if self.baseline_collection_active:
+            # Frame interval
+            if self._last_frame_time is not None:
+                interval_ms = (now - self._last_frame_time) * 1000.0
+                self.baseline_metrics.add_frame_interval(interval_ms)
+            self._last_frame_time = now
+            
+            # Stationary positions (if only one stable track)
+            stable_tracks = [t for t in tracks if t.state == "ACTIVE" and t.dwell_time_sec > 0.5]
+            if len(stable_tracks) == 1:
+                t = stable_tracks[0]
+                self.baseline_metrics.add_stationary_sample(t.x, t.y, now)
+
+        # Phase 0 Ultra-lean zero-allocation telemetry recording
+        self.telemetry.record_frame(
+            frame_seq=self.frame_counter,
+            frame_arrival_mono=arrival_mono,
+            pipeline_start_mono=t_pipe_start,
+            pipeline_end_mono=t_pipe_end,
+            tracker_start_mono=t_track_start,
+            tracker_end_mono=t_track_end,
+            output_dispatch_mono=t_dispatch,
+            point_count=len(stage_points),
+            cluster_count=len(clusters),
+            active_track_count=len([t for t in tracks if t.state in ("CONFIRMING", "ACTIVE")]),
+            sensor_speed_dps=int(round(speed_hz * 360.0))
+        )
+
         if now - self.last_fps_time >= 1.0:
             self.fps = round(self.frame_counter / (now - self.last_fps_time), 1)
             self.frame_counter = 0
@@ -423,6 +557,8 @@ class LidarStageCore:
                     "id": t.id,
                     "norm_x": round(t.norm_x, 4),
                     "norm_y": round(t.norm_y, 4),
+                    "pred_norm_x": round(t.pred_norm_x, 4),
+                    "pred_norm_y": round(t.pred_norm_y, 4),
                     "mm_x": round(t.mm_x, 1),
                     "mm_y": round(t.mm_y, 1),
                     "state": t.state,
@@ -437,15 +573,19 @@ class LidarStageCore:
                 "sensor_state_hash": getattr(self.background_model, "sensor_state_hash", None),
                 "is_valid": getattr(self.background_model, "is_valid", True)
             },
-            "events": self.recent_events[-10:],
+            "filter_stats": getattr(self.pipeline, "last_filter_stats", {}),
             "diagnostics": {
                 **self.framer.diagnostics.to_dict(),
                 "osc_sent": self.outputs.osc_messages_sent,
                 "udp_sent": self.outputs.udp_packets_sent,
                 "mouse_moves": self.outputs.mouse_moves_count,
+                "mouse_dry_run": self.pointer_engine._is_dry_run(),
+                "dry_run": self.pointer_engine._is_dry_run(),
+                "reconnects": self.transport.reconnect_count,
                 "osc_error": self.outputs.last_osc_error,
                 "udp_error": self.outputs.last_udp_error,
             },
+            "telemetry": self.telemetry.get_summary(),
             "recording": {
                 "is_recording": self.recorder.is_recording,
                 "filename": self.recorder.current_filename,
@@ -772,6 +912,11 @@ class LidarStageCore:
             height_mm = float(cmd.get("display_height_mm", self.config.display.get_height_in_mm()))
             tolerances = cmd.get("tolerances", None)
 
+            if "monitor_id" in cmd:
+                self.config.display.output_monitor_id = int(cmd["monitor_id"])
+            if "monitor_name" in cmd:
+                self.config.display.output_monitor_name = str(cmd["monitor_name"])
+
             # Pointer safety: disable pointer while calibrating!
             self.pointer_engine.release_all()
 
@@ -884,8 +1029,11 @@ class LidarStageCore:
             )
             save_config(self.config, self.config_path)
 
-            # Auto-save named profile with background model and local warp
-            extra_meta = {}
+            # Auto-save named profile with background model, local warp, and monitor metadata
+            extra_meta = {
+                "monitor_id": getattr(self.config.display, "output_monitor_id", 0),
+                "monitor_name": getattr(self.config.display, "output_monitor_name", ""),
+            }
             if self.background_model.is_calibrated:
                 extra_meta["background"] = self.background_model.to_dict()
 
@@ -920,7 +1068,7 @@ class LidarStageCore:
             }
 
         # --------------------------------------------------------------------
-        # Manual Precision Grid Fine-Tuning Commands ("تنظیم دستی دقت")
+        # Manual Precision Grid Fine-Tuning Commands (Manual Grid)
         # --------------------------------------------------------------------
         elif action == "manual_grid_get_state":
             return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
@@ -946,8 +1094,37 @@ class LidarStageCore:
 
         elif action == "manual_grid_capture_sample":
             p_id = cmd.get("point_id")
-            ok = self.manual_grid_session.capture_sample(p_id)
+            auto_align = bool(cmd.get("auto_align", False))
+            ok = self.manual_grid_session.capture_sample(p_id, auto_align=auto_align)
             return {"status": "ok" if ok else "error", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_smart_record":
+            p_id = cmd.get("point_id")
+            advance = bool(cmd.get("advance", False))
+            ok = self.manual_grid_session.smart_record_point(p_id)
+            if ok and advance:
+                cur_id = self.manual_grid_session.active_point_id
+                next_id = 1 if cur_id >= self.manual_grid_session.TOTAL_TARGETS else cur_id + 1
+                self.manual_grid_session.select_point(next_id)
+            return {"status": "ok" if ok else "error", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_auto_align":
+            p_id = cmd.get("point_id")
+            ok = self.manual_grid_session.auto_align_point(p_id)
+            return {"status": "ok" if ok else "error", "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_auto_align_all":
+            count = self.manual_grid_session.auto_align_all()
+            return {"status": "ok", "aligned_count": count, "manual_grid": self.manual_grid_session.to_dict()}
+
+        elif action == "manual_grid_configure_smart":
+            if "auto_record_on_stable" in cmd:
+                self.manual_grid_session.auto_record_on_stable = bool(cmd["auto_record_on_stable"])
+            if "auto_advance" in cmd:
+                self.manual_grid_session.auto_advance = bool(cmd["auto_advance"])
+            if "auto_select_nearest" in cmd:
+                self.manual_grid_session.auto_select_nearest = bool(cmd["auto_select_nearest"])
+            return {"status": "ok", "manual_grid": self.manual_grid_session.to_dict()}
 
         elif action == "manual_grid_reset_point":
             p_id = cmd.get("point_id")
@@ -1160,6 +1337,13 @@ class LidarStageCore:
                 self.config.outputs.mouse_click_on_dwell = cfg.click_enabled
             if "safe_test_mode" in cmd:
                 cfg.safe_test_mode = bool(cmd["safe_test_mode"])
+                cfg.dry_run = cfg.safe_test_mode
+                self.config.outputs.mouse_dry_run = cfg.safe_test_mode
+            if "mouse_dry_run" in cmd or "dry_run" in cmd:
+                dry = bool(cmd.get("mouse_dry_run", cmd.get("dry_run", False)))
+                cfg.safe_test_mode = dry
+                cfg.dry_run = dry
+                self.config.outputs.mouse_dry_run = dry
             if "smoothing_factor" in cmd:
                 cfg.smoothing_factor = float(cmd["smoothing_factor"])
                 self.config.outputs.mouse_smoothing_factor = cfg.smoothing_factor
@@ -1178,10 +1362,28 @@ class LidarStageCore:
             self.outputs.config.mouse_enabled = cfg.pointer_enabled
             self.outputs.config.mouse_click_on_dwell = cfg.click_enabled
             self.outputs.config.mouse_pointer_speed = cfg.pointer_speed
+            self.outputs.config.mouse_dry_run = cfg.safe_test_mode
             
             save_config(self.config, self.config_path)
 
             return {"status": "ok", "pointer": self.pointer_engine.get_state_dict()}
+
+        elif action == "set_dry_run":
+            dry = bool(cmd.get("enabled", True))
+            self.pointer_engine.config.safe_test_mode = dry
+            self.pointer_engine.config.dry_run = dry
+            self.config.outputs.mouse_dry_run = dry
+            self.outputs.config.mouse_dry_run = dry
+            save_config(self.config, self.config_path)
+            return {"status": "ok", "dry_run": dry}
+
+        elif action == "set_prediction":
+            pred = bool(cmd.get("enabled", True))
+            self.config.tracker.prediction_enabled = pred
+            self.tracker.config.prediction_enabled = pred
+            self.pointer_engine.config.use_prediction = pred
+            save_config(self.config, self.config_path)
+            return {"status": "ok", "prediction_enabled": pred}
 
         elif action == "pointer_emergency_stop":
             reason = cmd.get("reason", "Operator Triggered Emergency Stop")
@@ -1257,6 +1459,21 @@ class LidarStageCore:
         elif action == "replay_speed":
             speed = float(cmd.get("speed", 1.0))
             self.replay.set_speed(speed)
+            return {"status": "ok"}
+
+        elif action == "get_telemetry":
+            return {"status": "ok", "telemetry": self.telemetry.get_summary()}
+
+        elif action == "export_telemetry":
+            fn = cmd.get("filename", f"telemetry_{int(time.time())}.json")
+            rec_dir = os.path.join(os.path.dirname(self.config_path), "recordings")
+            os.makedirs(rec_dir, exist_ok=True)
+            path = os.path.join(rec_dir, fn) if not os.path.isabs(fn) else fn
+            ok = self.telemetry.export_json(path)
+            return {"status": "ok" if ok else "error", "path": path}
+
+        elif action == "reset_telemetry":
+            self.telemetry.reset()
             return {"status": "ok"}
 
         return {"status": "error", "message": f"Unknown action: {action}"}

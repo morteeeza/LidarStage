@@ -32,8 +32,8 @@ class CalibrationPoint:
     screen_x: int = 0               # Expected screen pixel X
     screen_y: int = 0               # Expected screen pixel Y
     captured: bool = False
-    captured_sensor_x: float = 0.0  # Measured sensor X (meters)
-    captured_sensor_y: float = 0.0  # Measured sensor Y (meters)
+    captured_sensor_x: float = 0.0  # Measured Stage coordinate X (meters, legacy alias)
+    captured_sensor_y: float = 0.0  # Measured Stage coordinate Y (meters, legacy alias)
     pixel_error: float = 0.0        # Residual error in display pixels
     physical_error_mm: float = 0.0  # Residual error in physical millimeters
     is_validation: bool = False     # If True, evaluated for quality but excluded from fitting
@@ -42,20 +42,34 @@ class CalibrationPoint:
     captured_at: float = 0.0
     adaptive_min_pts: int = 4       # Angular density adaptive cluster points requirement
     expected_dispersion_m: float = 0.020 # Target-specific dispersion tolerance (meters)
+    captured_stage_x: float = 0.0   # Explicit physical Stage coordinate X (meters)
+    captured_stage_y: float = 0.0   # Explicit physical Stage coordinate Y (meters)
+
+    def __post_init__(self):
+        # Guarantee strict synchronization between captured_stage_x/y and captured_sensor_x/y (Stage coordinates in meters)
+        if self.captured_stage_x != 0.0 and self.captured_sensor_x == 0.0:
+            self.captured_sensor_x = self.captured_stage_x
+        elif self.captured_sensor_x != 0.0 and self.captured_stage_x == 0.0:
+            self.captured_stage_x = self.captured_sensor_x
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["captured_stage_x"] = self.captured_sensor_x
+        d["captured_stage_y"] = self.captured_sensor_y
+        return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CalibrationPoint":
         valid_keys = {
             "id", "name", "norm_x", "norm_y", "screen_x", "screen_y", "captured",
-            "captured_sensor_x", "captured_sensor_y", "pixel_error", "physical_error_mm",
+            "captured_sensor_x", "captured_sensor_y", "captured_stage_x", "captured_stage_y",
+            "pixel_error", "physical_error_mm",
             "is_validation", "samples_count", "session_id", "captured_at",
             "adaptive_min_pts", "expected_dispersion_m"
         }
         clean = {k: v for k, v in data.items() if k in valid_keys}
         return cls(**clean)
+
 
 
 @dataclass
@@ -78,6 +92,9 @@ class CalibrationMetrics:
     raw_dlt_rms_mm: float = 0.0     # Pre-local-warp DLT fitting RMS error (mm)
     raw_dlt_max_mm: float = 0.0     # Pre-local-warp DLT fitting max error (mm)
     local_warp_max_residual_mm: float = 0.0 # Maximum correction magnitude from local grid warp (mm)
+    loocv_mean_mm: float = 0.0      # Leave-One-Out Cross-Validation mean error (mm)
+    loocv_p95_mm: float = 0.0       # Leave-One-Out Cross-Validation p95 error (mm)
+    loocv_max_mm: float = 0.0       # Leave-One-Out Cross-Validation max error (mm)
     error_map: List[Dict[str, Any]] = field(default_factory=list)
     quality: str = "PENDING"        # "EXCELLENT", "GOOD", "NEEDS_REVIEW", "FAILED"
     passed: bool = False
@@ -206,6 +223,16 @@ def compute_homography_dlt(src_pts: np.ndarray, dst_pts: np.ndarray) -> Optional
         inv_T_dst = np.linalg.inv(T_dst)
         H = inv_T_dst @ H_norm @ T_src
 
+        # Validate that H is well-conditioned and non-singular
+        det = np.linalg.det(H)
+        if abs(det) < 1e-12:
+            logger.warning("[Calibration] Singular homography matrix detected (det=%.2e)", det)
+            return None
+        cond = np.linalg.cond(H)
+        if cond > 1e8:
+            logger.warning("[Calibration] Ill-conditioned homography matrix detected (cond=%.2e)", cond)
+            return None
+
         # Normalize so bottom-right element is 1.0 if non-zero
         if abs(H[2, 2]) > 1e-9:
             H = H / H[2, 2]
@@ -240,6 +267,32 @@ def compute_homography_ransac(
         return None, np.zeros(n, dtype=bool)
     if n == 4:
         H = compute_homography_dlt(src_pts, dst_pts)
+        if H is None:
+            return None, np.zeros(n, dtype=bool)
+        # Note: With N=4 points, 8-DOF homography is minimally determined (residuals are identically 0).
+        # Projective RANSAC cannot statistically isolate outliers without N >= 5 points.
+        # We perform an Affine Leave-One-Out Cross-Validation (LOOCV) check across 3-point triplets:
+        cv_errors = []
+        for i in range(4):
+            src_3 = np.delete(src_pts, i, axis=0)
+            dst_3 = np.delete(dst_pts, i, axis=0)
+            A = compute_affine(src_3, dst_3)
+            if A is not None:
+                pred = apply_transform(A, src_pts[i:i+1])[0]
+                err = float(np.linalg.norm(pred - dst_pts[i]))
+                cv_errors.append(err)
+            else:
+                cv_errors.append(0.0)
+
+        cv_arr = np.array(cv_errors)
+        max_err = float(np.max(cv_arr))
+        med_err = float(np.median(cv_arr))
+        if max_err > 0.05 and med_err > 0.025:
+            logger.warning(
+                "[Calibration] 4-point LOOCV: high affine discrepancy (max=%.3f, median=%.3f). "
+                "One or more corners may be outliers. Consider 5+ point calibration for robust outlier rejection.",
+                max_err, med_err
+            )
         return H, np.ones(n, dtype=bool)
 
     best_H = None
@@ -379,6 +432,49 @@ def apply_transform(H: np.ndarray, points: np.ndarray) -> np.ndarray:
     return out
 
 
+def evaluate_loocv(
+    src_pts: np.ndarray,
+    dst_pts: np.ndarray,
+    display_width_mm: float,
+    display_height_mm: float
+) -> Tuple[float, float, float]:
+    """
+    Evaluates Leave-One-Out Cross-Validation (LOOCV) on fitting points.
+    For each point i (when N >= 6):
+      - Fits homography H^{(-i)} on remaining N-1 points using normalized DLT.
+      - Projects left-out point src_pts[i] using H^{(-i)}.
+      - Measures reprojection error against dst_pts[i] in physical millimeters.
+    Returns (loocv_mean_mm, loocv_p95_mm, loocv_max_mm).
+    For N < 6 (where N-1 would be <= 4 points, insufficiently overdetermined for 8-DOF projective mapping), returns (0.0, 0.0, 0.0).
+    """
+    n = len(src_pts)
+    if n < 6:
+        return 0.0, 0.0, 0.0
+
+    loocv_errors_mm = []
+    for i in range(n):
+        src_sub = np.delete(src_pts, i, axis=0)
+        dst_sub = np.delete(dst_pts, i, axis=0)
+
+        H_sub = compute_homography_dlt(src_sub, dst_sub)
+        if H_sub is None or np.isnan(H_sub).any():
+            continue
+
+        proj = apply_transform(H_sub, src_pts[i:i+1])[0]
+        dx_mm = (proj[0] - dst_pts[i, 0]) * display_width_mm
+        dy_mm = (proj[1] - dst_pts[i, 1]) * display_height_mm
+        err_mm = math.hypot(dx_mm, dy_mm)
+        loocv_errors_mm.append(err_mm)
+
+    if not loocv_errors_mm:
+        return 0.0, 0.0, 0.0
+
+    mean_err = float(np.mean(loocv_errors_mm))
+    p95_err = float(np.percentile(loocv_errors_mm, 95))
+    max_err = float(np.max(loocv_errors_mm))
+    return round(mean_err, 2), round(p95_err, 2), round(max_err, 2)
+
+
 # ============================================================================
 # Degeneracy & Sanity Checks
 # ============================================================================
@@ -469,19 +565,21 @@ def check_geometric_degeneracy(
 class MultiFrameSampleAccumulator:
     """
     Studio-grade multi-frame sample accumulator for calibration targets.
-    - Collects 25 to 40 frames per corner/target.
+    - Collects samples across a rapid 400-600ms stabilization window (default 500ms).
     - Trims extreme 15% farthest Euclidean distance outliers from candidate centroid.
     - Computes robust central estimate using component-wise Median.
-    - Computes hand dispersion (standard deviation sigma_disp <= 15mm threshold).
+    - Enforces hand dispersion (standard deviation sigma_disp <= 20mm, MAD <= 16mm).
+    - Enforces physical hand velocity (velocity <= 0.05 m/s or 50 mm/s) using real sample timestamps.
     - Exposes live quality indicator ('EXCELLENT' < 8mm, 'GOOD' < 15mm, 'UNSTABLE' >= 15mm).
     """
     def __init__(
         self,
-        required_duration_sec: float = 1.0,
+        required_duration_sec: float = 0.5,
         max_movement_m: float = 0.04,
-        min_samples: int = 10,
-        target_samples: int = 14,
+        min_samples: int = 6,
+        target_samples: int = 12,
         max_dispersion_m: float = 0.020,
+        max_velocity_mps: float = 0.05,
         outlier_trim_ratio: float = 0.15,
         outlier_rejection: bool = True
     ):
@@ -490,6 +588,7 @@ class MultiFrameSampleAccumulator:
         self.min_samples = min_samples
         self.target_samples = target_samples
         self.max_dispersion_m = max_dispersion_m
+        self.max_velocity_mps = max_velocity_mps
         self.outlier_trim_ratio = outlier_trim_ratio
         self.outlier_rejection = outlier_rejection
 
@@ -499,7 +598,10 @@ class MultiFrameSampleAccumulator:
         self.progress: float = 0.0  # 0.0 to 1.0
         self.sample_count: int = 0
         self.dispersion_mm: float = 0.0
+        self.mad_dispersion_mm: float = 0.0
         self.dispersion_quality: str = "UNSTABLE"
+        self.velocity_mps: float = 0.0
+        self.is_velocity_stable: bool = True
         self.phase: str = "WAITING_FOR_HAND"
         self._filtered_coord: Optional[Tuple[float, float]] = None
 
@@ -510,7 +612,10 @@ class MultiFrameSampleAccumulator:
         self.progress = 0.0
         self.sample_count = 0
         self.dispersion_mm = 0.0
+        self.mad_dispersion_mm = 0.0
         self.dispersion_quality = "UNSTABLE"
+        self.velocity_mps = 0.0
+        self.is_velocity_stable = True
         self.phase = "WAITING_FOR_HAND"
         self._filtered_coord = None
 
@@ -534,6 +639,8 @@ class MultiFrameSampleAccumulator:
             self.phase = "ACCUMULATING" if n > 0 else "WAITING_FOR_HAND"
             self.dispersion_mm = 0.0
             self.dispersion_quality = "UNSTABLE"
+            self.velocity_mps = 0.0
+            self.is_velocity_stable = True
             self._filtered_coord = (round(x, 4), round(y, 4))
             return False
 
@@ -557,7 +664,33 @@ class MultiFrameSampleAccumulator:
         y_med = float(np.median(inliers[:, 1]))
         self._filtered_coord = (round(x_med, 4), round(y_med, 4))
 
-        # 3. Hand Dispersion Control: Standard deviation and Median Absolute Deviation (MAD)
+        # 3. Hand Velocity Control: Smoothed inlier drift speed over chronological window
+        drift_vel_mps = 0.0
+        if len(inliers) >= 4 and len(self.samples) >= 4:
+            inlier_tuples = {(round(p[0], 4), round(p[1], 4)) for p in inliers}
+            chrono_inliers = [s for s in self.samples if (round(s[0], 4), round(s[1], 4)) in inlier_tuples]
+            if len(chrono_inliers) >= 4:
+                win_len = max(2, len(chrono_inliers) // 3)
+                start_pts = chrono_inliers[:win_len]
+                end_pts = chrono_inliers[-win_len:]
+
+                t_start = float(np.mean([s[2] for s in start_pts]))
+                t_end = float(np.mean([s[2] for s in end_pts]))
+                dt_win = t_end - t_start
+
+                if dt_win >= 0.04:  # At least 40ms span between window centroids
+                    c_start_x = float(np.mean([s[0] for s in start_pts]))
+                    c_start_y = float(np.mean([s[1] for s in start_pts]))
+                    c_end_x = float(np.mean([s[0] for s in end_pts]))
+                    c_end_y = float(np.mean([s[1] for s in end_pts]))
+
+                    drift_dist = math.hypot(c_end_x - c_start_x, c_end_y - c_start_y)
+                    drift_vel_mps = float(drift_dist / dt_win)
+
+        self.velocity_mps = round(drift_vel_mps, 3)
+        self.is_velocity_stable = (drift_vel_mps <= self.max_velocity_mps) if n >= 3 else True
+
+        # 4. Hand Dispersion Control: Standard deviation and Median Absolute Deviation (MAD)
         std_x = float(np.std(inliers[:, 0])) if len(inliers) > 1 else 0.0
         std_y = float(np.std(inliers[:, 1])) if len(inliers) > 1 else 0.0
         sigma_disp = float(math.hypot(std_x, std_y))
@@ -569,7 +702,7 @@ class MultiFrameSampleAccumulator:
         mad_disp = float(math.hypot(mad_x, mad_y))
         self.mad_dispersion_mm = round(mad_disp * 1000.0, 1)
 
-        # 4. Dispersion Quality Grade (Strict threshold: std <= 8mm and MAD <= 6mm)
+        # 5. Dispersion Quality Grade (Strict threshold: std <= 8mm and MAD <= 6mm)
         if sigma_disp <= 0.008 and mad_disp <= 0.006:
             self.dispersion_quality = "EXCELLENT"
         elif sigma_disp <= self.max_dispersion_m:
@@ -577,15 +710,17 @@ class MultiFrameSampleAccumulator:
         else:
             self.dispersion_quality = "UNSTABLE"
 
-        # 5. Stability & Progress Evaluation
+        # 6. Stability & Progress Evaluation
         progress_count = min(1.0, n / float(self.min_samples))
         progress_disp = 1.0 if (sigma_disp <= self.max_dispersion_m and mad_disp <= self.max_dispersion_m * 0.8) else max(0.0, 1.0 - (sigma_disp - self.max_dispersion_m) / 0.03)
-        self.progress = round(min(1.0, progress_count * 0.7 + progress_disp * 0.3), 2)
+        progress_vel = 1.0 if self.is_velocity_stable else max(0.0, 1.0 - (self.velocity_mps - self.max_velocity_mps) / 0.05)
+        self.progress = round(min(1.0, progress_count * 0.5 + progress_disp * 0.3 + progress_vel * 0.2), 2)
 
-        # Strict AND stability condition: BOTH standard deviation AND MAD must be below threshold
+        # Strict stability condition: Dispersion, MAD, AND Velocity must all be below thresholds
         is_stable_disp = (sigma_disp <= self.max_dispersion_m) and (mad_disp <= self.max_dispersion_m * 0.8)
+        is_stable_vel = self.is_velocity_stable
 
-        if n >= self.min_samples and is_stable_disp:
+        if n >= self.min_samples and is_stable_disp and is_stable_vel:
             if self.start_stable_time is None:
                 self.start_stable_time = t
             elapsed = t - self.start_stable_time
@@ -600,7 +735,12 @@ class MultiFrameSampleAccumulator:
         else:
             self.start_stable_time = None
             self.is_stable = False
-            self.phase = "ACCUMULATING"
+            if not is_stable_vel and n >= 3:
+                self.phase = "MOVING_TOO_FAST"
+            elif not is_stable_disp and n >= 3:
+                self.phase = "SPREAD_TOO_LARGE"
+            else:
+                self.phase = "ACCUMULATING"
 
         return False
 
@@ -637,8 +777,11 @@ class CalibrationSession:
         "4_POINT": (2, 2),
         "5_POINT": (2, 2),   # 4 corners + 1 center point
         "9_POINT": (3, 3),
+        "9_POINT_VAL": (3, 3), # 9 grid points + 4 quadrant validation points
+        "9_POINT_WITH_VALIDATION": (3, 3),
         "12_POINT": (4, 3),
         "16_POINT": (4, 4),
+        "25_POINT": (5, 5),
         "AUTO_GRID": (None, None),
     }
 
@@ -784,7 +927,7 @@ class CalibrationSession:
                 ("Bottom-Left", margin_x, 1.0 - margin_y, False),
                 ("Center (Validation)", 0.5, 0.5, True),
             ]
-        elif mode == "9_POINT":
+        elif mode in ("9_POINT", "9_POINT_VAL", "9_POINT_WITH_VALIDATION"):
             xs = [margin_x, 0.5, 1.0 - margin_x]
             ys = [margin_y, 0.5, 1.0 - margin_y]
             specs = [
@@ -798,6 +941,18 @@ class CalibrationSession:
                 ("Bottom-Center", xs[1], ys[2], False),
                 ("Bottom-Right", xs[2], ys[2], False),
             ]
+            if mode in ("9_POINT_VAL", "9_POINT_WITH_VALIDATION"):
+                # 4 independent quadrant holdout validation targets midway between perimeter and center
+                val_x1 = (xs[0] + xs[1]) / 2.0
+                val_x2 = (xs[1] + xs[2]) / 2.0
+                val_y1 = (ys[0] + ys[1]) / 2.0
+                val_y2 = (ys[1] + ys[2]) / 2.0
+                specs.extend([
+                    ("Validation Top-Left Quadrant", round(val_x1, 4), round(val_y1, 4), True),
+                    ("Validation Top-Right Quadrant", round(val_x2, 4), round(val_y1, 4), True),
+                    ("Validation Bottom-Right Quadrant", round(val_x2, 4), round(val_y2, 4), True),
+                    ("Validation Bottom-Left Quadrant", round(val_x1, 4), round(val_y2, 4), True),
+                ])
         else:
             cols, rows = self.GRID_MODES.get(mode, (3, 3))
             cols = cols or 3
@@ -878,7 +1033,11 @@ class CalibrationSession:
                 "sensor_y": 0.0,
             }
 
-        if hasattr(hand_obs, "raw_position_m") and hand_obs.raw_position_m is not None:
+        if hasattr(hand_obs, "centroid") and hand_obs.centroid is not None:
+            # Primary default: use wrist centroid for stable, jitter-free calibration targets
+            x = float(hand_obs.centroid[0])
+            y = float(hand_obs.centroid[1])
+        elif hasattr(hand_obs, "raw_position_m") and hand_obs.raw_position_m is not None:
             x = float(hand_obs.raw_position_m[0])
             y = float(hand_obs.raw_position_m[1])
         elif hasattr(hand_obs, "position_m"):
@@ -1010,6 +1169,8 @@ class CalibrationSession:
         pt.captured = True
         pt.captured_sensor_x = round(coord[0], 4)
         pt.captured_sensor_y = round(coord[1], 4)
+        pt.captured_stage_x = pt.captured_sensor_x
+        pt.captured_stage_y = pt.captured_sensor_y
         pt.samples_count = max(1, len(self.stability.samples))
         pt.session_id = self.session_id
         pt.captured_at = time.time()
@@ -1077,6 +1238,11 @@ class CalibrationSession:
             corner_indices = [0, 1, 2, 3]
         elif len(fit_pts) == 9:
             corner_indices = [0, 2, 8, 6]  # TL, TR, BR, BL
+        elif len(fit_pts) > 4:
+            # General row-major grid corner mapping: TL=0, TR=cols-1, BR=total-1, BL=total-cols
+            cols = len(set(round(p.norm_x, 4) for p in fit_pts))
+            if cols >= 2 and len(fit_pts) >= cols * 2:
+                corner_indices = [0, cols - 1, len(fit_pts) - 1, len(fit_pts) - cols]
 
         valid_geom, err_msg = check_geometric_degeneracy(
             src_coords,
@@ -1095,18 +1261,54 @@ class CalibrationSession:
         src_arr = np.array(src_coords, dtype=np.float64)
         dst_arr = np.array([(p.norm_x, p.norm_y) for p in fit_pts], dtype=np.float64)
 
-        # 1. Primary: Direct Linear Transformation (DLT) across all captured points
+        # 1. Primary: Direct Linear Transformation (DLT) across all captured fitting points
         H = compute_homography_dlt(src_arr, dst_arr)
-        if H is not None and not np.isnan(H).any():
-            # Non-linear refinement on all points for sub-pixel accuracy
-            H_lm = _refine_homography_lm(H, src_arr, dst_arr)
-            if H_lm is not None and not np.isnan(H_lm).any():
-                H = H_lm
+        inlier_mask = np.ones(len(fit_pts), dtype=bool)
+        use_ransac = False
 
-        # 2. Fallback: RANSAC outlier rejection if DLT has degeneracy
         if H is None or np.isnan(H).any():
-            H, inlier_mask = compute_homography_ransac(src_arr, dst_arr)
-            if H is None or np.isnan(H).any():
+            use_ransac = True
+        elif len(fit_pts) >= 5:
+            # Check reprojection residuals of the global DLT fit
+            proj_all = apply_transform(H, src_arr)
+            dx_mm = (proj_all[:, 0] - dst_arr[:, 0]) * self.display_width_mm
+            dy_mm = (proj_all[:, 1] - dst_arr[:, 1]) * self.display_height_mm
+            dlt_residuals_mm = np.hypot(dx_mm, dy_mm)
+            # If any residual exceeds outlier threshold (~30mm) or mean exceeds ~15mm, trigger RANSAC
+            if np.mean(dlt_residuals_mm) > 15.0 or np.max(dlt_residuals_mm) > 30.0:
+                use_ransac = True
+
+        # 2. Robust fitting: RANSAC outlier rejection if residuals exceed threshold or DLT degenerate
+        if use_ransac and len(fit_pts) >= 5:
+            thresh_norm = 25.0 / max(self.display_width_mm, self.display_height_mm)
+            H_ransac, mask = compute_homography_ransac(
+                src_arr, dst_arr,
+                inlier_threshold_norm=max(0.015, thresh_norm),
+                use_lm_refinement=True
+            )
+            if H_ransac is not None and not np.isnan(H_ransac).any() and np.sum(mask) >= 4:
+                H = H_ransac
+                inlier_mask = mask
+                logger.info(
+                    "[Calibration] RANSAC invoked: selected %d/%d inliers (rejected %d outliers)",
+                    int(np.sum(mask)), len(fit_pts), len(fit_pts) - int(np.sum(mask))
+                )
+
+        if H is not None and not np.isnan(H).any():
+            # Non-linear LM refinement on inliers for sub-pixel accuracy
+            src_inliers = src_arr[inlier_mask]
+            dst_inliers = dst_arr[inlier_mask]
+            if len(src_inliers) >= 4:
+                H_lm = _refine_homography_lm(H, src_inliers, dst_inliers)
+                if H_lm is not None and not np.isnan(H_lm).any():
+                    H = H_lm
+        else:
+            # Fallback to Affine if Homography completely failed
+            H_cand, mask = compute_homography_ransac(src_arr, dst_arr)
+            if H_cand is not None and not np.isnan(H_cand).any():
+                H = H_cand
+                inlier_mask = mask
+            else:
                 H = compute_affine(src_arr, dst_arr)
 
         if H is None or np.isnan(H).any():
@@ -1119,10 +1321,12 @@ class CalibrationSession:
 
         self.homography_matrix = [float(v) for v in H.flatten()]
 
-        # Precompute target residuals for Local Grid Warp (IDW interpolation)
+        # Precompute target residuals for Local Grid Warp (IDW interpolation) on INLIERS only
         warp_pts: List[Dict[str, Any]] = []
         max_warp_residual_mm = 0.0
-        for pt in fit_pts:
+        for i, pt in enumerate(fit_pts):
+            if not inlier_mask[i]:
+                continue
             raw_pt = np.array([[pt.captured_sensor_x, pt.captured_sensor_y]], dtype=np.float64)
             projected = apply_transform(H, raw_pt)[0]
             du = pt.norm_x - float(projected[0])
@@ -1139,6 +1343,10 @@ class CalibrationSession:
 
         self.local_warp = LocalGridWarp(warp_pts, influence_radius=0.45)
 
+        # Scale alignment: display_width_mm / max(1, res_width - 1) matches screen pixel coordinates
+        mm_per_px_x = self.display_width_mm / max(1, self.res_width - 1)
+        mm_per_px_y = self.display_height_mm / max(1, self.res_height - 1)
+
         # Evaluate pixel and physical millimeter errors for all captured points (post-warp true residuals)
         pixel_errors = []
         mm_errors = []
@@ -1147,9 +1355,7 @@ class CalibrationSession:
         raw_dlt_fit_mm_errors = []
         error_map: List[Dict[str, Any]] = []
 
-        mm_per_px_x = self.display_width_mm / max(1, self.res_width)
-        mm_per_px_y = self.display_height_mm / max(1, self.res_height)
-
+        fit_idx = 0
         for pt in captured_pts:
             raw_pt = np.array([[pt.captured_sensor_x, pt.captured_sensor_y]], dtype=np.float64)
             projected = apply_transform(H, raw_pt)[0]
@@ -1175,10 +1381,16 @@ class CalibrationSession:
             pt.pixel_error = round(px_err, 2)
             pt.physical_error_mm = round(mm_err, 2)
 
+            is_inlier = True
+            if not pt.is_validation:
+                is_inlier = bool(inlier_mask[fit_idx]) if fit_idx < len(inlier_mask) else True
+                fit_idx += 1
+
             error_map.append({
                 "id": pt.id,
                 "name": pt.name,
                 "is_validation": pt.is_validation,
+                "is_inlier": is_inlier,
                 "target_norm": [pt.norm_x, pt.norm_y],
                 "actual_norm": [round(float(proj_u), 4), round(float(proj_v), 4)],
                 "target_mm": [round(pt.norm_x * self.display_width_mm, 1), round(pt.norm_y * self.display_height_mm, 1)],
@@ -1217,32 +1429,71 @@ class CalibrationSession:
         val_mean_px = float(np.mean(val_pixel_errors)) if val_pixel_errors else 0.0
         val_rms_px = float(np.sqrt(np.mean(np.array(val_pixel_errors) ** 2))) if val_pixel_errors else 0.0
 
-        # Operator warning threshold for RMS reprojection error and warp residual
-        warning = ""
-        if raw_dlt_rms_mm > 15.0:
-            warning = f"Raw DLT RMS error is {raw_dlt_rms_mm:.1f}mm (> 15.0mm target). Check sensor mounting pitch/roll parallelism."
-        elif max_warp_residual_mm > 20.0:
-            warning = f"Local warp correction is {max_warp_residual_mm:.1f}mm (> 20.0mm limit). High fitting distortion detected."
-        elif rms_mm > 15.0:
-            warning = f"RMS physical error is {rms_mm:.1f}mm (> 15.0mm target)."
+        # 4-point Affine LOOCV geometry check
+        affine_cv_warning = ""
+        if len(fit_pts) == 4:
+            cv_errors_mm = []
+            for i in range(4):
+                src_3 = np.delete(src_arr, i, axis=0)
+                dst_3 = np.delete(dst_arr, i, axis=0)
+                A = compute_affine(src_3, dst_3)
+                if A is not None:
+                    pred = apply_transform(A, src_arr[i:i+1])[0]
+                    dx = (pred[0] - dst_arr[i, 0]) * self.display_width_mm
+                    dy = (pred[1] - dst_arr[i, 1]) * self.display_height_mm
+                    cv_errors_mm.append(math.hypot(dx, dy))
+                else:
+                    cv_errors_mm.append(0.0)
+            if cv_errors_mm:
+                max_cv = max(cv_errors_mm)
+                med_cv = float(np.median(cv_errors_mm))
+                if max_cv > 80.0 and med_cv > 40.0:
+                    affine_cv_warning = f"4-point setup: possible corner outlier detected (affine CV deviation {max_cv:.1f}mm). Recommend 5+ points or recalibrating."
 
-        # Grade quality (using physical millimeters and raw DLT as ground truth)
-        if rms_mm <= 15.0 and max_mm <= 35.0 and raw_dlt_rms_mm <= 15.0 and max_warp_residual_mm <= 20.0:
+        # Determine honest evaluation error:
+        # If independent validation targets exist (e.g., 9_POINT_VAL or 5_POINT), use holdout error.
+        # Otherwise, use raw DLT reprojection error (since post-warp fitting residuals are optimistic).
+        if val_mm_errors:
+            eval_rms_mm = val_rms_mm
+            eval_max_mm = val_max_mm
+        else:
+            eval_rms_mm = raw_dlt_rms_mm
+            eval_max_mm = raw_dlt_max_mm
+
+        # Operator warning threshold for RMS reprojection error and warp residual
+        warning = affine_cv_warning
+        if not warning:
+            if val_mm_errors and val_rms_mm > 15.0:
+                warning = f"Validation RMS error is {val_rms_mm:.1f}mm (> 15.0mm target)."
+            elif raw_dlt_rms_mm > 15.0:
+                warning = f"Raw DLT RMS error is {raw_dlt_rms_mm:.1f}mm (> 15.0mm target). Check sensor mounting pitch/roll parallelism."
+            elif max_warp_residual_mm > 20.0:
+                warning = f"Local warp correction is {max_warp_residual_mm:.1f}mm (> 20.0mm limit). High fitting distortion detected."
+            elif rms_mm > 15.0:
+                warning = f"RMS physical error is {rms_mm:.1f}mm (> 15.0mm target)."
+
+        # Grade quality (using physical millimeters with validation / raw DLT as ground truth)
+        if eval_rms_mm <= 15.0 and eval_max_mm <= 35.0 and max_warp_residual_mm <= 20.0:
             quality = "EXCELLENT"
             passed = True
             reason = ""
-        elif rms_mm <= 30.0 and max_mm <= 60.0:
+        elif eval_rms_mm <= 30.0 and eval_max_mm <= 60.0:
             quality = "GOOD"
             passed = True
             reason = ""
-        elif rms_mm <= 50.0 and max_mm <= 90.0:
+        elif eval_rms_mm <= 50.0 and eval_max_mm <= 90.0:
             quality = "NEEDS_REVIEW"
             passed = True
-            reason = warning or f"Residual physical error ({rms_mm:.1f}mm RMS) is acceptable but high. Check sensor stability."
+            reason = warning or f"Residual physical error ({eval_rms_mm:.1f}mm RMS) is acceptable but high. Check sensor stability."
         else:
             quality = "FAILED"
             passed = False
-            reason = f"Residual physical error exceeds tolerance limit ({rms_mm:.1f}mm RMS > 50.0mm)."
+            reason = f"Residual physical error exceeds tolerance limit ({eval_rms_mm:.1f}mm RMS > 50.0mm)."
+
+        # Evaluate Leave-One-Out Cross-Validation (LOOCV) for holdout error verification
+        loocv_mean_mm, loocv_p95_mm, loocv_max_mm = evaluate_loocv(
+            src_arr, dst_arr, self.display_width_mm, self.display_height_mm
+        )
 
         self.metrics = CalibrationMetrics(
             mean_pixel_error=round(mean_px, 2),
@@ -1263,6 +1514,9 @@ class CalibrationSession:
             raw_dlt_rms_mm=round(raw_dlt_rms_mm, 2),
             raw_dlt_max_mm=round(raw_dlt_max_mm, 2),
             local_warp_max_residual_mm=round(max_warp_residual_mm, 2),
+            loocv_mean_mm=loocv_mean_mm,
+            loocv_p95_mm=loocv_p95_mm,
+            loocv_max_mm=loocv_max_mm,
             error_map=error_map,
             quality=quality,
             passed=passed,
@@ -1298,6 +1552,9 @@ class CalibrationSession:
             "dispersion_mm": getattr(self.stability, "dispersion_mm", 0.0),
             "dispersion_threshold_mm": 20.0,
             "dispersion_quality": getattr(self.stability, "dispersion_quality", "UNSTABLE"),
+            "velocity_mps": getattr(self.stability, "velocity_mps", 0.0),
+            "max_velocity_mps": getattr(self.stability, "max_velocity_mps", 0.05),
+            "is_velocity_stable": getattr(self.stability, "is_velocity_stable", True),
             "phase": getattr(self.stability, "phase", "WAITING_FOR_HAND"),
             "recent_samples": self.stability.get_recent_samples_list(20) if hasattr(self.stability, "get_recent_samples_list") else [],
             "display": {
@@ -1310,276 +1567,10 @@ class CalibrationSession:
 
 
 # ============================================================================
-# Named Profile Storage & Audit Persistence
+# Named Profile Storage & Audit Persistence (delegated to backend.profile)
 # ============================================================================
-
-def compute_setup_fingerprint(
-    width_mm: Any = 2000.0,
-    height_mm: Any = 1125.0,
-    res_w: Optional[int] = None,
-    res_h: Optional[int] = None,
-    sensor_x: Optional[float] = None,
-    sensor_y: Optional[float] = None,
-    sensor_yaw: Optional[float] = None,
-    touch_plane_offset_mm: float = 120.0
-) -> str:
-    import hashlib
-    # Handle passing (sensor_config, display_config)
-    if hasattr(width_mm, "sensor_x_m") or hasattr(height_mm, "sensor_x_m"):
-        sensor = width_mm if hasattr(width_mm, "sensor_x_m") else height_mm
-        display = height_mm if hasattr(width_mm, "sensor_x_m") else width_mm
-        w_mm = getattr(display, "get_width_in_mm", lambda: 2000.0)() if hasattr(display, "get_width_in_mm") else 2000.0
-        h_mm = getattr(display, "get_height_in_mm", lambda: 1125.0)() if hasattr(display, "get_height_in_mm") else 1125.0
-        rw = getattr(display, "resolution_width", 1920)
-        rh = getattr(display, "resolution_height", 1080)
-        sx = getattr(sensor, "sensor_x_m", 0.0)
-        sy = getattr(sensor, "sensor_y_m", 0.0)
-        syaw = getattr(sensor, "sensor_yaw_deg", 0.0)
-        t_off = getattr(display, "touch_plane_offset_mm", 120.0)
-        raw = f"{w_mm:.1f}:{h_mm:.1f}:{rw}:{rh}:{sx:.3f}:{sy:.3f}:{syaw:.1f}:{t_off:.1f}"
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-    w_mm = float(width_mm)
-    h_mm = float(height_mm)
-    rw = res_w or 1920
-    rh = res_h or 1080
-    sx = sensor_x or 0.0
-    sy = sensor_y or 0.0
-    syaw = sensor_yaw or 0.0
-    raw = f"{w_mm:.1f}:{h_mm:.1f}:{rw}:{rh}:{sx:.3f}:{sy:.3f}:{syaw:.1f}:{touch_plane_offset_mm:.1f}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
-class ProfileManager:
-    """Manages saving, loading, listing, and comparison of named calibration profiles."""
-    def __init__(self, profiles_dir: str = PROFILES_DIR):
-        self.profiles_dir = profiles_dir
-        os.makedirs(self.profiles_dir, exist_ok=True)
-
-    def _get_path(self, name: str) -> str:
-        safe_name = "".join(c for c in name if c.isalnum() or c in (" ", "_", "-")).strip() or "default"
-        return os.path.join(self.profiles_dir, f"{safe_name}.json")
-
-    def save_profile(
-        self,
-        name: str,
-        session: Any,
-        sensor_placement: Optional[Any] = None,
-        extra_metadata: Optional[Any] = None
-    ) -> bool:
-        path = self._get_path(name)
-        sp = sensor_placement or {}
-        if hasattr(sp, "sensor_x_m"):
-            sx = float(getattr(sp, "sensor_x_m", 0.0))
-            sy = float(getattr(sp, "sensor_y_m", 0.0))
-            syaw = float(getattr(sp, "sensor_yaw_deg", 0.0))
-            plane_offset = float(getattr(sp, "touch_plane_offset_mm", getattr(sp, "sensor_z_m", 0.12) * 1000.0))
-            sp_dict = asdict(sp) if hasattr(sp, "__dataclass_fields__") else vars(sp)
-        elif isinstance(sp, dict):
-            sx = float(sp.get("sensor_x_m", sp.get("offset_x_m", 0.0)))
-            sy = float(sp.get("sensor_y_m", sp.get("offset_y_m", 0.0)))
-            syaw = float(sp.get("sensor_yaw_deg", sp.get("rotation_deg", 0.0)))
-            plane_offset = float(sp.get("touch_plane_offset_mm", sp.get("distance_from_plane_m", 0.12) * 1000.0 if sp.get("distance_from_plane_m") else 120.0))
-            sp_dict = sp
-        else:
-            sx, sy, syaw, plane_offset, sp_dict = 0.0, 0.0, 0.0, 120.0, {}
-
-        # Display info
-        if hasattr(extra_metadata, "resolution_width"):
-            disp_w_mm = extra_metadata.get_width_in_mm() if hasattr(extra_metadata, "get_width_in_mm") else 2000.0
-            disp_h_mm = extra_metadata.get_height_in_mm() if hasattr(extra_metadata, "get_height_in_mm") else 1125.0
-            res_w = extra_metadata.resolution_width
-            res_h = extra_metadata.resolution_height
-            metadata_dict = {}
-        elif isinstance(extra_metadata, dict):
-            disp_w_mm = getattr(session, "display_width_mm", 2000.0)
-            disp_h_mm = getattr(session, "display_height_mm", 1125.0)
-            res_w = getattr(session, "res_width", 1920)
-            res_h = getattr(session, "res_height", 1080)
-            metadata_dict = extra_metadata
-        else:
-            disp_w_mm = getattr(session, "display_width_mm", 2000.0)
-            disp_h_mm = getattr(session, "display_height_mm", 1125.0)
-            res_w = getattr(session, "res_width", 1920)
-            res_h = getattr(session, "res_height", 1080)
-            metadata_dict = {}
-
-        if hasattr(sp, "sensor_x_m") and hasattr(extra_metadata, "resolution_width"):
-            fingerprint = compute_setup_fingerprint(sp, extra_metadata)
-        else:
-            fingerprint = compute_setup_fingerprint(
-                width_mm=disp_w_mm,
-                height_mm=disp_h_mm,
-                res_w=res_w,
-                res_h=res_h,
-                sensor_x=sx,
-                sensor_y=sy,
-                sensor_yaw=syaw,
-                touch_plane_offset_mm=plane_offset
-            )
-
-        # Calibration info
-        if hasattr(session, "points"):
-            mode = getattr(session, "mode", "4_POINT")
-            points = [p.to_dict() for p in session.points]
-            homography = session.homography_matrix
-            local_warp = session.local_warp.to_dict() if session.local_warp else []
-            metrics = session.metrics.to_dict() if hasattr(session.metrics, "to_dict") else {}
-        else:
-            mode = getattr(session, "calibration_mode", "4_POINT")
-            points = []
-            homography = getattr(session, "homography_matrix", None)
-            local_warp = []
-            metrics = {"quality": getattr(session, "calibration_quality", "VALID")}
-
-        data = {
-            "profile_name": name,
-            "timestamp": datetime.now().isoformat(),
-            "software_version": "2.0.0",
-            "sensor_model": "LD19 / STL-19P / D500",
-            "fingerprint": fingerprint,
-            "display": {
-                "width_mm": disp_w_mm,
-                "height_mm": disp_h_mm,
-                "res_width": res_w,
-                "res_height": res_h,
-            },
-            "sensor_placement": sp_dict,
-            "calibration": {
-                "mode": mode,
-                "points": points,
-                "homography_matrix": homography,
-                "local_warp": local_warp,
-                "metrics": metrics,
-            },
-            "metadata": metadata_dict
-        }
-
-        try:
-            dir_name = os.path.dirname(os.path.abspath(path))
-            os.makedirs(dir_name, exist_ok=True)
-            with tempfile.NamedTemporaryFile("w", dir=dir_name, delete=False, encoding="utf-8") as tf:
-                json.dump(data, tf, indent=2)
-                temp_path = tf.name
-            shutil.move(temp_path, path)
-            return True
-        except Exception as e:
-            print(f"[ProfileManager] Error saving profile {name}: {e}")
-            return False
-
-    def load_profile(self, name: str, sensor: Optional[Any] = None, display: Optional[Any] = None) -> Any:
-        path = self._get_path(name)
-        if not os.path.exists(path):
-            return (None, "NOT_FOUND", "Profile does not exist") if sensor is not None else None
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception as e:
-            print(f"[ProfileManager] Error loading profile {name}: {e}")
-            return (None, "ERROR", str(e)) if sensor is not None else None
-
-        if sensor is None:
-            return data
-
-        # Verification mode
-        expected_fp = compute_setup_fingerprint(sensor, display)
-        saved_fp = data.get("fingerprint", "")
-        status = "VALID" if (saved_fp and saved_fp == expected_fp) else "INVALIDATED"
-        msg = "Setup matches stored fingerprint" if status == "VALID" else "Hardware setup or display changed"
-
-        cal_data = data.get("calibration", {})
-        cal = CalibrationConfig(
-            homography_matrix=cal_data.get("homography_matrix"),
-            local_warp=cal_data.get("local_warp"),
-            calibration_mode=cal_data.get("mode", "4_POINT"),
-            calibration_quality=cal_data.get("metrics", {}).get("quality", "PENDING"),
-            calibration_profile_name=name,
-            profile_fingerprint=saved_fp,
-            profile_status=status
-        )
-        return cal, status, msg
-
-    def list_profiles(self) -> List[Dict[str, Any]]:
-        profiles = []
-        if not os.path.exists(self.profiles_dir):
-            return []
-
-        for f in os.listdir(self.profiles_dir):
-            if f.endswith(".json"):
-                path = os.path.join(self.profiles_dir, f)
-                try:
-                    with open(path, "r", encoding="utf-8") as fp:
-                        data = json.load(fp)
-                        profiles.append({
-                            "name": data.get("profile_name", f[:-5]),
-                            "timestamp": data.get("timestamp", ""),
-                            "fingerprint": data.get("fingerprint", ""),
-                            "quality": data.get("calibration", {}).get("metrics", {}).get("quality", "UNKNOWN"),
-                            "mean_pixel_error": data.get("calibration", {}).get("metrics", {}).get("mean_pixel_error", 0.0),
-                            "mean_physical_error_mm": data.get("calibration", {}).get("metrics", {}).get("mean_physical_error_mm", 0.0),
-                            "res_width": data.get("display", {}).get("res_width", 1920),
-                            "res_height": data.get("display", {}).get("res_height", 1080),
-                            "width_mm": data.get("display", {}).get("width_mm", 2000.0),
-                            "height_mm": data.get("display", {}).get("height_mm", 1125.0),
-                            "file_size": os.path.getsize(path),
-                        })
-                except Exception:
-                    pass
-        return sorted(profiles, key=lambda p: p.get("timestamp", ""), reverse=True)
-
-    def delete_profile(self, name: str) -> bool:
-        path = self._get_path(name)
-        if os.path.exists(path):
-            try:
-                os.remove(path)
-                return True
-            except Exception:
-                return False
-        return False
-
-    def compare_setup(
-        self,
-        profile_data: Dict[str, Any],
-        current_display: Dict[str, Any],
-        current_sensor: Optional[Dict[str, Any]] = None
-    ) -> List[str]:
-        """
-        Checks for material discrepancies between loaded profile and current setup.
-        Returns list of warning messages.
-        """
-        warnings = []
-        disp = profile_data.get("display", {})
-
-        cur_w = current_display.get("res_width", 1920)
-        cur_h = current_display.get("res_height", 1080)
-        saved_w = disp.get("res_width", 1920)
-        saved_h = disp.get("res_height", 1080)
-
-        if cur_w != saved_w or cur_h != saved_h:
-            warnings.append(f"Resolution changed: profile was saved for {saved_w}x{saved_h}, current is {cur_w}x{cur_h}.")
-
-        cur_pw = current_display.get("width_mm", 2000.0)
-        cur_ph = current_display.get("height_mm", 1125.0)
-        saved_pw = disp.get("width_mm", 2000.0)
-        saved_ph = disp.get("height_mm", 1125.0)
-
-        if abs(cur_pw - saved_pw) > 50.0 or abs(cur_ph - saved_ph) > 50.0:
-            warnings.append(f"Physical display size differs from saved profile ({saved_pw:.0f}x{saved_ph:.0f}mm vs {cur_pw:.0f}x{cur_ph:.0f}mm).")
-
-        # Check sensor pose fingerprint
-        saved_fp = profile_data.get("fingerprint")
-        if saved_fp and current_sensor:
-            cur_fp = compute_setup_fingerprint(
-                width_mm=cur_pw,
-                height_mm=cur_ph,
-                res_w=cur_w,
-                res_h=cur_h,
-                sensor_x=float(current_sensor.get("sensor_x_m", current_sensor.get("offset_x_m", 0.0))),
-                sensor_y=float(current_sensor.get("sensor_y_m", current_sensor.get("offset_y_m", 0.0))),
-                sensor_yaw=float(current_sensor.get("sensor_yaw_deg", current_sensor.get("rotation_deg", 0.0))),
-                touch_plane_offset_mm=float(current_sensor.get("touch_plane_offset_mm", 120.0))
-            )
-            if saved_fp != cur_fp:
-                warnings.append("Profile fingerprint mismatch: sensor mount pose or display dimensions have changed since calibration. Calibration status is marked INVALIDATED / NEEDS_RECALIBRATION.")
-
-        return warnings
+from backend.profile import (
+    PROFILES_DIR,
+    compute_setup_fingerprint,
+    ProfileManager,
+)

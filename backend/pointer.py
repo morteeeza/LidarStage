@@ -29,6 +29,7 @@ class PointerConfig:
     pointer_enabled: bool = False
     click_enabled: bool = False
     safe_test_mode: bool = True           # True: simulates events without dispatching to OS
+    dry_run: bool = False                 # Explicit dry-run mode alias
     emergency_stop_active: bool = False
 
     # Mapping & Area
@@ -50,6 +51,9 @@ class PointerConfig:
     pointer_speed: float = 1.0
     edge_dead_zone_px: int = 12           # Disallow clicks within this boundary margin
     allow_edge_clicks: bool = False
+    max_jump_px: float = 600.0            # Configurable jump threshold (prevents glitch release on fast motion)
+    min_confidence: float = 0.25          # Minimum confidence to permit interaction
+    use_prediction: bool = False          # Consume predicted coordinates when available
 
     # Interaction & Click Timing
     dwell_click_enabled: bool = True
@@ -60,7 +64,7 @@ class PointerConfig:
     debounce_time_sec: float = 0.25
     double_click_interval_sec: float = 0.35
     drag_threshold_px: float = 20.0
-    stale_timeout_sec: float = 0.25       # Release pointer if no valid update within 250ms
+    stale_timeout_sec: float = 0.40       # Release pointer if no valid update within 400ms (aligned with tracker)
     auto_disable_timeout_sec: float = 60.0
 
 
@@ -163,8 +167,11 @@ class PointerEngine:
         if len(self.event_logs) > 60:
             self.event_logs = self.event_logs[-60:]
 
+    def _is_dry_run(self) -> bool:
+        return self.config.safe_test_mode or getattr(self.config, "dry_run", False) or not self.is_windows
+
     def _dispatch_os_cursor_pos(self, x: int, y: int):
-        if self.config.safe_test_mode or not self.is_windows:
+        if self._is_dry_run():
             return
         try:
             target_x = x + self.config.desktop_offset_x
@@ -174,7 +181,7 @@ class PointerEngine:
             print(f"[Pointer] SetCursorPos error: {e}")
 
     def _dispatch_os_mouse_button(self, down: bool):
-        if self.config.safe_test_mode or not self.is_windows:
+        if self._is_dry_run():
             return
         try:
             flags = MOUSEEVENTF_LEFTDOWN if down else MOUSEEVENTF_LEFTUP
@@ -244,10 +251,11 @@ class PointerEngine:
 
         self.last_valid_tracking_time = t
 
-        # Safety Rule: Check for multi-target ambiguity
-        if len(tracks) > 1:
-            # If multiple targets are present and none was locked previously
-            if self.active_track_id is None:
+        # Safety Rule: Check for multi-target ambiguity when no prior track is locked
+        if len(tracks) > 1 and self.active_track_id is None:
+            sorted_tracks = sorted(tracks, key=lambda trk: (trk.confidence, trk.dwell_time_sec), reverse=True)
+            top1, top2 = sorted_tracks[0], sorted_tracks[1]
+            if abs(top1.confidence - top2.confidence) < 0.2 and abs(top1.dwell_time_sec - top2.dwell_time_sec) < 0.3:
                 self.interaction_state = "BLOCKED"
                 if self.is_mouse_button_down:
                     self._dispatch_os_mouse_button(False)
@@ -255,7 +263,7 @@ class PointerEngine:
                 self._log_event("BLOCKED", "Multiple ambiguous targets detected")
                 return self.get_state_dict()
 
-        # Pick primary track
+        # Multi-target handling: lock onto active track or select highest confidence candidate
         target_track: Optional[Track] = None
         if self.active_track_id is not None:
             for trk in tracks:
@@ -265,14 +273,26 @@ class PointerEngine:
 
         track_switched = False
         if target_track is None:
-            # Pick track with highest dwell time or nearest center
-            target_track = max(tracks, key=lambda trk: trk.dwell_time_sec)
+            # Pick track with highest confidence, then longest dwell time
+            target_track = max(tracks, key=lambda trk: (trk.confidence, trk.dwell_time_sec))
             if self.active_track_id is not None and self.active_track_id != target_track.id:
                 track_switched = True
             self.active_track_id = target_track.id
 
+        is_temporarily_missing = target_track.state in ("PREDICTED", "LOST")
+
+        # Forward Motion Predictor wire-up: consume pred_norm when enabled with sufficient confidence
+        use_prediction = getattr(self.config, "use_prediction", False)
+        if (use_prediction and getattr(target_track, "pred_norm_x", None) is not None
+                and target_track.confidence >= getattr(self.config, "min_confidence", 0.25)):
+            target_norm_x = target_track.pred_norm_x
+            target_norm_y = target_track.pred_norm_y
+        else:
+            target_norm_x = target_track.norm_x
+            target_norm_y = target_track.norm_y
+
         # Calculate raw screen coordinates
-        raw_x, raw_y = self._map_norm_to_screen(target_track.norm_x, target_track.norm_y)
+        raw_x, raw_y = self._map_norm_to_screen(target_norm_x, target_norm_y)
 
         # Race Condition Protection 1: Target Track Switch
         if track_switched:
@@ -291,12 +311,14 @@ class PointerEngine:
             self.pointer_filter.update(raw_x, raw_y)
 
         # Race Condition Protection 2: Discontinuous Position Jump
+        # (suppressed if target is in temporary PREDICTED / LOST state to prevent false button drop)
+        max_jump = float(getattr(self.config, "max_jump_px", 600.0))
         jump_dist = math.hypot(raw_x - self.current_screen_x, raw_y - self.current_screen_y)
-        if jump_dist > 300.0 and self.interaction_state not in ("HOVERING", "RELEASED", "STALE"):
+        if jump_dist > max_jump and self.interaction_state not in ("HOVERING", "RELEASED", "STALE") and not is_temporarily_missing:
             if self.is_mouse_button_down:
                 self._dispatch_os_mouse_button(False)
                 self.is_mouse_button_down = False
-                self._log_event("JUMP_RELEASE", f"Position jump of {int(jump_dist)}px detected - released button")
+                self._log_event("JUMP_RELEASE", f"Position jump of {int(jump_dist)}px detected (limit {int(max_jump)}px) - released button")
             self.dwell_start_time = None
             self.current_screen_x = raw_x
             self.current_screen_y = raw_y
@@ -335,8 +357,9 @@ class PointerEngine:
             self.current_screen_x = filtered[0]
             self.current_screen_y = filtered[1]
 
-        cur_x = int(round(self.current_screen_x))
-        cur_y = int(round(self.current_screen_y))
+        # Strict screen coordinate clamping [0..W-1, 0..H-1]
+        cur_x = max(0, min(self.config.screen_width - 1, int(round(self.current_screen_x))))
+        cur_y = max(0, min(self.config.screen_height - 1, int(round(self.current_screen_y))))
 
         # Dispatch pointer position if enabled
         if self.config.pointer_enabled:
@@ -429,7 +452,8 @@ class PointerEngine:
         return {
             "pointer_enabled": self.config.pointer_enabled,
             "click_enabled": self.config.click_enabled,
-            "safe_test_mode": self.config.safe_test_mode,
+            "safe_test_mode": self._is_dry_run(),
+            "dry_run": self._is_dry_run(),
             "emergency_stop": self.config.emergency_stop_active,
             "interaction_state": self.interaction_state,
             "cursor_x": int(round(self.current_screen_x)),

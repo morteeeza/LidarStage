@@ -46,6 +46,17 @@ def compute_base_calibration_fingerprint(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def compute_max_tolerable_error_mm(disp_w_mm: float, disp_h_mm: float, cols: int = 5, rows: int = 4) -> float:
+    """
+    Computes the maximum allowable fine-tune offset magnitude (mm) based on grid geometry.
+    Prevents touch confusion across adjacent targets and Delaunay triangulation folding.
+    """
+    col_step_mm = ((1.0 - 0.16) / max(1, cols - 1)) * max(10.0, disp_w_mm)
+    row_step_mm = ((1.0 - 0.16) / max(1, rows - 1)) * max(10.0, disp_h_mm)
+    return max(60.0, min(col_step_mm, row_step_mm) * 0.65)
+
+
+
 @dataclass
 class ManualGridPoint:
     id: int                         # 1 to 20
@@ -69,8 +80,42 @@ class ManualGridPoint:
     captured_at: float = 0.0        # Timestamp of sample acquisition
     updated_at: float = 0.0         # Timestamp of last adjustment
 
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+    def calculate_auto_offsets(self, disp_w_mm: float, disp_h_mm: float) -> Tuple[float, float]:
+        """Calculates exact dx_mm and dy_mm to eliminate error between sample and target."""
+        auto_dx = round((self.target_norm_x - self.sample_norm_x) * disp_w_mm, 1)
+        auto_dy = round((self.sample_norm_y - self.target_norm_y) * disp_h_mm, 1)
+        return auto_dx, auto_dy
+
+    def residual_error_mm(self, disp_w_mm: float, disp_h_mm: float) -> float:
+        """Calculates residual alignment error in mm between corrected position and target."""
+        if not self.captured:
+            return 0.0
+        du = self.dx_mm / max(1.0, disp_w_mm)
+        dv = -self.dy_mm / max(1.0, disp_h_mm)
+        corr_u = self.sample_norm_x + du
+        corr_v = self.sample_norm_y + dv
+        err_x = (corr_u - self.target_norm_x) * disp_w_mm
+        err_y = (corr_v - self.target_norm_y) * disp_h_mm
+        return round(float(math.hypot(err_x, err_y)), 1)
+
+    def to_dict(self, disp_w_mm: Optional[float] = None, disp_h_mm: Optional[float] = None) -> Dict[str, Any]:
+        d = asdict(self)
+        w = disp_w_mm or getattr(self, "_disp_w_mm", None)
+        h = disp_h_mm or getattr(self, "_disp_h_mm", None)
+        if w and h and self.captured:
+            auto_dx, auto_dy = self.calculate_auto_offsets(w, h)
+            d["auto_dx_mm"] = auto_dx
+            d["auto_dy_mm"] = auto_dy
+            d["residual_error_mm"] = self.residual_error_mm(w, h)
+            raw_err_x = (self.sample_norm_x - self.target_norm_x) * w
+            raw_err_y = (self.sample_norm_y - self.target_norm_y) * h
+            d["raw_offset_mm"] = round(float(math.hypot(raw_err_x, raw_err_y)), 1)
+        else:
+            d["auto_dx_mm"] = 0.0
+            d["auto_dy_mm"] = 0.0
+            d["residual_error_mm"] = 0.0
+            d["raw_offset_mm"] = 0.0
+        return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ManualGridPoint":
@@ -183,20 +228,38 @@ class ManualGridCorrector:
         dxs = []
         dys = []
 
+        max_tolerable_err_mm = compute_max_tolerable_error_mm(self.display_width_mm, self.display_height_mm)
+
         for p in self.points:
-            # Control point position in normalized [0..1] coordinates
+            # Control point position in normalized [0..1] coordinates:
+            # Sanity check: ensure sample distance and offsets are within physical limits
+            is_valid_sample = False
             if p.captured and math.isfinite(p.sample_norm_x) and math.isfinite(p.sample_norm_y):
+                err_mm = math.hypot(
+                    (p.sample_norm_x - p.target_norm_x) * self.display_width_mm,
+                    (p.sample_norm_y - p.target_norm_y) * self.display_height_mm
+                )
+                off_mm = math.hypot(p.dx_mm, p.dy_mm)
+                if err_mm <= max_tolerable_err_mm and off_mm <= max_tolerable_err_mm:
+                    is_valid_sample = True
+
+            if is_valid_sample:
                 u = p.sample_norm_x
                 v = p.sample_norm_y
+                dx = p.dx_mm
+                dy = p.dy_mm
             else:
                 u = p.target_norm_x
                 v = p.target_norm_y
+                off_mm = math.hypot(p.dx_mm, p.dy_mm)
+                dx = p.dx_mm if off_mm <= max_tolerable_err_mm else 0.0
+                dy = p.dy_mm if off_mm <= max_tolerable_err_mm else 0.0
 
             xs.append(u)
             ys.append(v)
             # Offset in mm
-            dxs.append(p.dx_mm)
-            dys.append(p.dy_mm)
+            dxs.append(dx)
+            dys.append(dy)
 
         pts_x = np.array(xs, dtype=np.float64)
         pts_y = np.array(ys, dtype=np.float64)
@@ -355,12 +418,19 @@ class ManualGridSession:
         self.enabled: bool = True
         self.is_valid: bool = True
         self.invalidation_reason: str = ""
-        self.is_bypassed: bool = False             # Temporary comparison toggle ("مقایسه قبل/بعد")
+        self.is_bypassed: bool = False             # Temporary comparison toggle (Before/After bypass)
         self.live_test_enabled: bool = False       # Live test mode toggle
         self.has_unsaved_changes: bool = False
         self.active_point_id: int = 1             # 1-indexed: 1 to 20
         self.step_fine_mm: float = 1.0            # Default 1 mm
         self.step_coarse_mm: float = 10.0         # Default 10 mm
+
+        # Smart Calibration & Auto-Offset Toggles
+        self.auto_record_on_stable: bool = False   # Automatically capture & record offset when touch stabilizes
+        self.auto_advance: bool = True             # Automatically advance to next point after recording
+        self.auto_select_nearest: bool = True      # Automatically select nearest target when touching screen
+        self.last_auto_recorded_id: Optional[int] = None
+        self.last_auto_record_time: float = 0.0
 
         # Multi-frame stable sample accumulator
         self.accumulator = MultiFrameSampleAccumulator(
@@ -491,26 +561,190 @@ class ManualGridSession:
         if not pt:
             return {"status": "error", "message": "No active target"}
 
+        max_allowed_dist_mm = compute_max_tolerable_error_mm(
+            self.display_width_mm, self.display_height_mm, self.COLS, self.ROWS
+        )
+
+        dist_mm = math.hypot(
+            (norm_x - pt.target_norm_x) * self.display_width_mm,
+            (norm_y - pt.target_norm_y) * self.display_height_mm
+        )
+
+        if dist_mm > max_allowed_dist_mm:
+            return {
+                "status": "rejected",
+                "message": f"Touch too far from target ({dist_mm:.1f}mm > {max_allowed_dist_mm:.1f}mm limit)",
+                "active_point_id": pt.id
+            }
+
         is_stable = self.accumulator.feed(norm_x, norm_y)
         disp_mm = self.accumulator.dispersion_mm
         quality = self.accumulator.dispersion_quality
+
+        # Auto-record on stable touch if feature enabled
+        auto_recorded = False
+        if self.auto_record_on_stable and is_stable:
+            now = time.time()
+            can_record = (self.last_auto_recorded_id != pt.id and (now - self.last_auto_record_time > 0.4)) or (now - self.last_auto_record_time > 1.5)
+            if can_record:
+                ok = self.smart_record_point(pt.id)
+                if ok:
+                    self.last_auto_recorded_id = pt.id
+                    self.last_auto_record_time = now
+                    auto_recorded = True
+                    if self.auto_advance:
+                        next_id = 1 if pt.id >= self.TOTAL_TARGETS else pt.id + 1
+                        self.select_point(next_id)
+
+        # Compute live preview offset against target
+        live_dx_mm = round((pt.target_norm_x - norm_x) * self.display_width_mm, 1)
+        live_dy_mm = round((norm_y - pt.target_norm_y) * self.display_height_mm, 1)
+        live_err_mm = round(float(math.hypot(live_dx_mm, live_dy_mm)), 1)
 
         return {
             "status": "ok",
             "active_point_id": pt.id,
             "is_stable": is_stable,
+            "auto_recorded": auto_recorded,
             "progress": round(self.accumulator.progress, 2),
             "sample_count": self.accumulator.sample_count,
             "dispersion_mm": disp_mm,
             "quality": quality,
             "candidate_norm": [round(norm_x, 4), round(norm_y, 4)],
-            "candidate_mm": [round(norm_x * self.display_width_mm, 1), round(norm_y * self.display_height_mm, 1)]
+            "candidate_mm": [round(norm_x * self.display_width_mm, 1), round(norm_y * self.display_height_mm, 1)],
+            "live_offset_dx_mm": live_dx_mm,
+            "live_offset_dy_mm": live_dy_mm,
+            "live_error_mm": live_err_mm,
         }
 
-    def capture_sample(self, point_id: Optional[int] = None) -> bool:
+    def smart_record_point(self, point_id: Optional[int] = None) -> bool:
+        """
+        Smart one-step calibration: extracts stable touch sample,
+        automatically calculates exact dx_mm and dy_mm to eliminate error,
+        marks point as captured, and updates the spatial corrector.
+        """
+        p_id = point_id or self.active_point_id
+        pt = None
+        for p in self.working_points:
+            if p.id == p_id:
+                pt = p
+                break
+        if not pt:
+            return False
+
+        coord = self.accumulator.get_filtered_coordinate()
+        if coord is None:
+            if self.accumulator.samples:
+                xs = [s[0] for s in self.accumulator.samples]
+                ys = [s[1] for s in self.accumulator.samples]
+                coord = (float(np.median(xs)), float(np.median(ys)))
+            elif pt.captured and math.isfinite(pt.sample_norm_x) and math.isfinite(pt.sample_norm_y):
+                coord = (pt.sample_norm_x, pt.sample_norm_y)
+            else:
+                return False
+
+        max_allowed_dist_mm = compute_max_tolerable_error_mm(
+            self.display_width_mm, self.display_height_mm, self.COLS, self.ROWS
+        )
+        sample_dist_mm = math.hypot(
+            (coord[0] - pt.target_norm_x) * self.display_width_mm,
+            (coord[1] - pt.target_norm_y) * self.display_height_mm
+        )
+        if sample_dist_mm > max_allowed_dist_mm:
+            logger.warning(
+                "[ManualGrid SmartRecord] REJECTED pt=%d: sample distance %.1fmm exceeds threshold %.1fmm.",
+                pt.id, sample_dist_mm, max_allowed_dist_mm
+            )
+            return False
+
+        pt.captured = True
+        pt.sample_norm_x = round(coord[0], 4)
+        pt.sample_norm_y = round(coord[1], 4)
+        pt.sample_mm_x = round(coord[0] * self.display_width_mm, 1)
+        pt.sample_mm_y = round(coord[1] * self.display_height_mm, 1)
+        pt.sample_quality = self.accumulator.dispersion_quality if self.accumulator.dispersion_quality != "PENDING" else "GOOD"
+        pt.dispersion_mm = self.accumulator.dispersion_mm
+        pt.samples_count = max(1, self.accumulator.sample_count)
+        pt.captured_at = time.time()
+
+        # Automatic offset calculation:
+        pt.dx_mm = round((pt.target_norm_x - pt.sample_norm_x) * self.display_width_mm, 1)
+        pt.dy_mm = round((pt.sample_norm_y - pt.target_norm_y) * self.display_height_mm, 1)
+        pt.updated_at = time.time()
+
+        logger.info(
+            "[ManualGrid SmartRecord] pt=%d target=(%.4f,%.4f) sample=(%.4f,%.4f) "
+            "auto_dx=%.1fmm auto_dy=%.1fmm residual_err=%.1fmm",
+            pt.id, pt.target_norm_x, pt.target_norm_y,
+            pt.sample_norm_x, pt.sample_norm_y,
+            pt.dx_mm, pt.dy_mm,
+            pt.residual_error_mm(self.display_width_mm, self.display_height_mm)
+        )
+
+        self.has_unsaved_changes = True
+        self.enabled = True
+        self.is_valid = True
+        self.invalidation_reason = ""
+        self.accumulator.reset()
+        self._sync_corrector()
+        return True
+
+    def auto_align_point(self, point_id: Optional[int] = None) -> bool:
+        """
+        Recalculates dx_mm and dy_mm for a captured point based on its stored sample position.
+        """
+        p_id = point_id or self.active_point_id
+        for p in self.working_points:
+            if p.id == p_id:
+                if not p.captured:
+                    return False
+                max_allowed_dist_mm = compute_max_tolerable_error_mm(
+                    self.display_width_mm, self.display_height_mm, self.COLS, self.ROWS
+                )
+                sample_dist_mm = math.hypot(
+                    (p.sample_norm_x - p.target_norm_x) * self.display_width_mm,
+                    (p.sample_norm_y - p.target_norm_y) * self.display_height_mm
+                )
+                if sample_dist_mm > max_allowed_dist_mm:
+                    logger.warning("[ManualGrid AutoAlign] Refusing to auto-align corrupt pt=%d (err=%.1fmm)", p.id, sample_dist_mm)
+                    return False
+                p.dx_mm = round((p.target_norm_x - p.sample_norm_x) * self.display_width_mm, 1)
+                p.dy_mm = round((p.sample_norm_y - p.target_norm_y) * self.display_height_mm, 1)
+                p.updated_at = time.time()
+                self.has_unsaved_changes = True
+                self._sync_corrector()
+                return True
+        return False
+
+    def auto_align_all(self) -> int:
+        """Recalculates dx_mm and dy_mm for all captured points in the grid."""
+        max_allowed_dist_mm = compute_max_tolerable_error_mm(
+            self.display_width_mm, self.display_height_mm, self.COLS, self.ROWS
+        )
+        count = 0
+        for p in self.working_points:
+            if p.captured:
+                sample_dist_mm = math.hypot(
+                    (p.sample_norm_x - p.target_norm_x) * self.display_width_mm,
+                    (p.sample_norm_y - p.target_norm_y) * self.display_height_mm
+                )
+                if sample_dist_mm <= max_allowed_dist_mm:
+                    p.dx_mm = round((p.target_norm_x - p.sample_norm_x) * self.display_width_mm, 1)
+                    p.dy_mm = round((p.sample_norm_y - p.target_norm_y) * self.display_height_mm, 1)
+                    p.updated_at = time.time()
+                    count += 1
+                else:
+                    logger.warning("[ManualGrid AutoAlignAll] Skipping corrupt pt=%d (err=%.1fmm)", p.id, sample_dist_mm)
+        if count > 0:
+            self.has_unsaved_changes = True
+            self._sync_corrector()
+        return count
+
+    def capture_sample(self, point_id: Optional[int] = None, auto_align: bool = False) -> bool:
         """
         Extracts and locks the stable median touch coordinate as the pre-correction sample position.
         The sample is now fixed, allowing hand-free arrow key steering.
+        If auto_align is True, automatically computes and applies the exact offset.
         """
         p_id = point_id or self.active_point_id
         pt = None
@@ -542,14 +776,18 @@ class ManualGridSession:
         pt.captured_at = time.time()
         pt.updated_at = time.time()
 
+        if auto_align:
+            pt.dx_mm = round((pt.target_norm_x - pt.sample_norm_x) * self.display_width_mm, 1)
+            pt.dy_mm = round((pt.sample_norm_y - pt.target_norm_y) * self.display_height_mm, 1)
+
         logger.info(
             "[ManualGrid Capture] pt=%d target=(%.4f,%.4f) sample=(%.4f,%.4f) "
-            "delta_mm=(%.1f,%.1f) existing_dx=%.1f existing_dy=%.1f",
+            "delta_mm=(%.1f,%.1f) existing_dx=%.1f existing_dy=%.1f auto_align=%s",
             pt.id, pt.target_norm_x, pt.target_norm_y,
             coord[0], coord[1],
             (coord[0] - pt.target_norm_x) * self.display_width_mm,
             (coord[1] - pt.target_norm_y) * self.display_height_mm,
-            pt.dx_mm, pt.dy_mm
+            pt.dx_mm, pt.dy_mm, auto_align
         )
 
         self.has_unsaved_changes = True
@@ -639,7 +877,7 @@ class ManualGridSession:
         self._sync_corrector()
 
     def toggle_bypass(self) -> bool:
-        """Toggles before/after comparison mode ('مقایسه قبل/بعد')."""
+        """Toggles before/after comparison mode (Bypass)."""
         self.is_bypassed = not self.is_bypassed
         self._sync_corrector()
         return self.is_bypassed
@@ -751,6 +989,31 @@ class ManualGridSession:
 
             if pts_data and len(pts_data) == self.TOTAL_TARGETS:
                 self.saved_points = [ManualGridPoint.from_dict(d) for d in pts_data]
+                max_allowed_dist_mm = compute_max_tolerable_error_mm(
+                    self.display_width_mm, self.display_height_mm, self.COLS, self.ROWS
+                )
+                for p in self.saved_points:
+                    if p.captured:
+                        sample_dist_mm = math.hypot(
+                            (p.sample_norm_x - p.target_norm_x) * self.display_width_mm,
+                            (p.sample_norm_y - p.target_norm_y) * self.display_height_mm
+                        )
+                        off_mm = math.hypot(p.dx_mm, p.dy_mm)
+                        if sample_dist_mm > max_allowed_dist_mm or off_mm > max_allowed_dist_mm:
+                            logger.warning(
+                                "[ManualGrid] Point %d corrupted in saved config (dist=%.1fmm, off=%.1fmm > %.1fmm limit). Sanitizing to uncaptured.",
+                                p.id, sample_dist_mm, off_mm, max_allowed_dist_mm
+                            )
+                            p.captured = False
+                            p.sample_norm_x = p.target_norm_x
+                            p.sample_norm_y = p.target_norm_y
+                            p.sample_mm_x = p.target_mm_x
+                            p.sample_mm_y = p.target_mm_y
+                            p.dx_mm = 0.0
+                            p.dy_mm = 0.0
+                            p.sample_quality = "PENDING"
+                            p.dispersion_mm = 0.0
+                            p.samples_count = 0
             else:
                 self.saved_points = self._generate_default_grid()
 
@@ -791,13 +1054,17 @@ class ManualGridSession:
             "rows": self.ROWS,
             "step_fine_mm": self.step_fine_mm,
             "step_coarse_mm": self.step_coarse_mm,
+            "auto_record_on_stable": self.auto_record_on_stable,
+            "auto_advance": self.auto_advance,
+            "auto_select_nearest": self.auto_select_nearest,
+            "last_auto_recorded_id": self.last_auto_recorded_id,
             "display": {
                 "width_mm": self.display_width_mm,
                 "height_mm": self.display_height_mm,
                 "res_width": self.res_w,
                 "res_height": self.res_h,
             },
-            "active_point": active_pt.to_dict() if active_pt else None,
+            "active_point": active_pt.to_dict(self.display_width_mm, self.display_height_mm) if active_pt else None,
             "stability": {
                 "is_stable": self.accumulator.is_stable,
                 "progress": round(self.accumulator.progress, 2),
@@ -806,5 +1073,5 @@ class ManualGridSession:
                 "quality": self.accumulator.dispersion_quality,
                 "phase": self.accumulator.phase,
             },
-            "points": [p.to_dict() for p in self.working_points]
+            "points": [p.to_dict(self.display_width_mm, self.display_height_mm) for p in self.working_points]
         }

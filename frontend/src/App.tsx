@@ -234,7 +234,7 @@ export const App: React.FC = () => {
             {[
               { id: 'setup', label: '1. Setup & Sensor', icon: Wrench },
               { id: 'calibration', label: '2. Calibration', icon: Crosshair },
-              { id: 'manual_tuning', label: '2.1 Fine Tuning (تنظیم دستی)', icon: Grid },
+              { id: 'manual_tuning', label: '2.1 Fine Tuning (Manual Grid)', icon: Grid },
               { id: 'stage', label: '3. Stage', icon: Monitor },
               { id: 'pointer', label: '4. Pointer Control', icon: MousePointer },
               { id: 'outputs', label: '5. Outputs', icon: Radio },

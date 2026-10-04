@@ -209,7 +209,7 @@ class TestManualGridPrecision(unittest.TestCase):
         self.assertFalse(self.session.corrector.is_active_for_pipeline())
 
     def test_bypass_comparison_toggle(self):
-        """Verify before/after comparison toggle ('مقایسه قبل/بعد')."""
+        """Verify before/after comparison toggle (Bypass)."""
         self.session.adjust_offset(1, 10.0, 10.0)
         self.assertTrue(self.session.corrector.is_active_for_pipeline())
 
@@ -276,6 +276,141 @@ class TestManualGridPrecision(unittest.TestCase):
         # Verify mm_x and pixel_x are shifted by manual offset
         self.assertAlmostEqual(st_pt.mm_x, round(st_pt.norm_x * 2000.0, 2))
         self.assertAlmostEqual(st_pt.pixel_x, int(round(st_pt.norm_x * 1919)))
+
+    def test_smart_record_point_and_auto_alignment(self):
+        """
+        Verify that smart_record_point automatically computes exact dx_mm and dy_mm
+        to eliminate all difference between detected touch and nominal target.
+        """
+        self.session.select_point(8)
+        pt8 = self.session.get_active_point()
+
+        # Simulate sensor offset: touch detected +35mm right and +25mm down (larger Y)
+        detected_u = pt8.target_norm_x + (35.0 / self.disp_w_mm)
+        detected_v = pt8.target_norm_y + (25.0 / self.disp_h_mm)
+
+        for _ in range(12):
+            self.session.feed_touch(detected_u, detected_v)
+
+        # Smart record point
+        ok = self.session.smart_record_point(8)
+        self.assertTrue(ok)
+        self.assertTrue(pt8.captured)
+
+        # dx should be -35.0mm (shift left), dy should be +25.0mm (shift up)
+        self.assertAlmostEqual(pt8.dx_mm, -35.0, places=1)
+        self.assertAlmostEqual(pt8.dy_mm, 25.0, places=1)
+
+        # Output of corrector at detected position must match nominal target exactly
+        u_out, v_out = self.session.corrector.apply(detected_u, detected_v, self.disp_w_mm, self.disp_h_mm)
+        out_mm_x = u_out * self.disp_w_mm
+        out_mm_y = v_out * self.disp_h_mm
+
+        self.assertAlmostEqual(out_mm_x, pt8.target_mm_x, delta=0.5)
+        self.assertAlmostEqual(out_mm_y, pt8.target_mm_y, delta=0.5)
+        self.assertAlmostEqual(pt8.residual_error_mm(self.disp_w_mm, self.disp_h_mm), 0.0, delta=0.5)
+
+        # Test auto_align_all
+        count = self.session.auto_align_all()
+        self.assertEqual(count, 1)
+
+    def test_auto_record_on_stable_and_advance(self):
+        """
+        Verify that enabling auto_record_on_stable automatically triggers smart record
+        and advances to next point once touch stabilizes.
+        """
+        self.session.auto_record_on_stable = True
+        self.session.auto_advance = True
+        self.session.select_point(1)
+        pt1 = self.session.get_active_point()
+        self.assertEqual(pt1.id, 1)
+
+        detected_u = pt1.target_norm_x + (15.0 / self.disp_w_mm)
+        detected_v = pt1.target_norm_y - (10.0 / self.disp_h_mm)
+
+        # Feed touches until stable
+        for _ in range(15):
+            res = self.session.feed_touch(detected_u, detected_v)
+
+        # Pt 1 should be captured and aligned
+        self.assertTrue(pt1.captured)
+        self.assertAlmostEqual(pt1.dx_mm, -15.0, delta=0.5)
+        self.assertAlmostEqual(pt1.dy_mm, -10.0, delta=0.5)
+
+        # Active point should have advanced to 2
+        self.assertEqual(self.session.active_point_id, 2)
+
+    def test_cross_target_touch_rejection(self):
+        """
+        Verify that touching near Target 16 (Bottom-Left) while Target 15 is active
+        is immediately rejected and does not corrupt Target 15.
+        """
+        self.session.select_point(15) # Target 15 is (0.92, 0.64)
+        pt15 = self.session.get_active_point()
+        pt16 = self.session.working_points[15] # Target 16 is Bottom-Left (0.08, 0.92)
+
+        # Feed touch located at Target 16 (Bottom-Left)
+        res = self.session.feed_touch(pt16.target_norm_x, pt16.target_norm_y)
+        self.assertEqual(res["status"], "rejected")
+        self.assertIn("too far", res["message"].lower())
+        self.assertEqual(self.session.accumulator.sample_count, 0)
+        self.assertFalse(pt15.captured)
+
+    def test_smart_record_rejects_distant_sample(self):
+        """Verify that smart_record_point rejects samples exceeding the geometry threshold."""
+        self.session.select_point(15)
+        pt15 = self.session.get_active_point()
+        pt16 = self.session.working_points[15]
+
+        # Force a distant sample into accumulator artificially
+        self.session.accumulator.samples = [(pt16.target_norm_x, pt16.target_norm_y)] * 10
+        ok = self.session.smart_record_point(15)
+        self.assertFalse(ok)
+        self.assertFalse(pt15.captured)
+        self.assertEqual(pt15.dx_mm, 0.0)
+
+    def test_load_sanitizes_corrupted_points(self):
+        """Verify that load() detects points with impossible offsets/samples and resets them."""
+        import json
+        # Write corrupted JSON where Target 15 stole Target 16's sample
+        corrupt_data = {
+            "version": "1.0",
+            "saved_at": "2026-09-28T00:00:00",
+            "enabled": True,
+            "base_calibration_fingerprint": self.session.base_fingerprint,
+            "display": {
+                "width_mm": self.disp_w_mm,
+                "height_mm": self.disp_h_mm,
+                "res_width": self.res_w,
+                "res_height": self.res_h,
+            },
+            "points": [p.to_dict() for p in self.session.saved_points]
+        }
+        # Corrupt Target 15
+        corrupt_data["points"][14]["captured"] = True
+        corrupt_data["points"][14]["sample_norm_x"] = 0.087
+        corrupt_data["points"][14]["sample_norm_y"] = 0.9085
+        corrupt_data["points"][14]["dx_mm"] = 599.8
+        corrupt_data["points"][14]["dy_mm"] = 107.4
+
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(corrupt_data, f)
+
+        # Load fresh session
+        fresh = ManualGridSession(
+            config_path=self.config_path,
+            display_width_mm=self.disp_w_mm,
+            display_height_mm=self.disp_h_mm,
+            res_w=self.res_w,
+            res_h=self.res_h,
+            base_calibration_fingerprint=self.session.base_fingerprint
+        )
+        # Target 15 must have been sanitized
+        fresh_pt15 = fresh.saved_points[14]
+        self.assertFalse(fresh_pt15.captured)
+        self.assertEqual(fresh_pt15.dx_mm, 0.0)
+        self.assertEqual(fresh_pt15.dy_mm, 0.0)
+        self.assertEqual(fresh_pt15.sample_norm_x, fresh_pt15.target_norm_x)
 
 
 if __name__ == "__main__":

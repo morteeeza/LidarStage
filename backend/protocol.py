@@ -82,22 +82,37 @@ class ProtocolDiagnostics:
     bytes_received: int = 0
     packets_received: int = 0
     packets_decoded: int = 0
+    invalid_packets: int = 0
     crc_failures: int = 0
     discarded_bytes: int = 0
     invalid_samples: int = 0
     dropped_packets: int = 0
+    incomplete_scans: int = 0
+    completed_scans: int = 0
+    dropped_scans: int = 0
+    reconnects: int = 0
     last_speed_hz: float = 0.0
     last_packet_time: float = 0.0
+
+    @property
+    def total_packets(self) -> int:
+        return self.packets_received
 
     def to_dict(self) -> dict:
         return {
             "bytes_received": self.bytes_received,
             "packets_received": self.packets_received,
+            "total_packets": self.packets_received,
             "packets_decoded": self.packets_decoded,
+            "invalid_packets": self.invalid_packets,
             "crc_failures": self.crc_failures,
             "discarded_bytes": self.discarded_bytes,
             "invalid_samples": self.invalid_samples,
             "dropped_packets": self.dropped_packets,
+            "incomplete_scans": self.incomplete_scans,
+            "completed_scans": self.completed_scans,
+            "dropped_scans": self.dropped_scans,
+            "reconnects": self.reconnects,
             "last_speed_hz": round(self.last_speed_hz, 2),
             "last_packet_time": round(self.last_packet_time, 3),
         }
@@ -115,10 +130,14 @@ class LdLidarPacketFramer:
         self.max_buffer_size = 65536  # Safety cap against memory exhaustion
         self._last_pkg_timestamp = 0
 
-    def feed(self, data: bytes) -> List[DecodedPacket]:
+    def feed(self, data: bytes, arrival_time_ns: Optional[int] = None) -> List[DecodedPacket]:
         """
         Feed raw serial bytes and return any successfully framed and decoded packets.
+        Uses single-pass cursor indexing to avoid O(N^2) bytearray slicing.
         """
+        if arrival_time_ns is None:
+            arrival_time_ns = time.monotonic_ns()
+
         self.diagnostics.bytes_received += len(data)
         self.buffer.extend(data)
 
@@ -129,31 +148,33 @@ class LdLidarPacketFramer:
             self.diagnostics.discarded_bytes += discard_len
 
         decoded_packets: List[DecodedPacket] = []
+        cursor = 0
+        buf_len = len(self.buffer)
 
-        while len(self.buffer) >= PACKET_SIZE:
+        while (buf_len - cursor) >= PACKET_SIZE:
             # Look for 0x54 header
-            if self.buffer[0] != PKG_HEADER:
+            if self.buffer[cursor] != PKG_HEADER:
                 # Find next candidate 0x54
-                next_header = self.buffer.find(bytes([PKG_HEADER]))
+                next_header = self.buffer.find(bytes([PKG_HEADER]), cursor)
                 if next_header == -1:
-                    self.diagnostics.discarded_bytes += len(self.buffer)
-                    self.buffer.clear()
+                    self.diagnostics.discarded_bytes += (buf_len - cursor)
+                    cursor = buf_len
                     break
                 else:
-                    self.diagnostics.discarded_bytes += next_header
-                    del self.buffer[:next_header]
-                    if len(self.buffer) < PACKET_SIZE:
+                    self.diagnostics.discarded_bytes += (next_header - cursor)
+                    cursor = next_header
+                    if (buf_len - cursor) < PACKET_SIZE:
                         break
 
             # Check secondary ver_len byte (0x2C)
-            if self.buffer[1] != DATA_PKG_INFO:
+            if self.buffer[cursor + 1] != DATA_PKG_INFO:
                 # Discard the single invalid header byte and resume search
                 self.diagnostics.discarded_bytes += 1
-                del self.buffer[0:1]
+                cursor += 1
                 continue
 
             # We have at least 47 bytes starting with 0x54 0x2C
-            candidate = bytes(self.buffer[:PACKET_SIZE])
+            candidate = bytes(self.buffer[cursor : cursor + PACKET_SIZE])
             self.diagnostics.packets_received += 1
 
             # Validate CRC8 (first 46 bytes)
@@ -162,26 +183,30 @@ class LdLidarPacketFramer:
 
             if computed_crc != expected_crc:
                 self.diagnostics.crc_failures += 1
+                self.diagnostics.invalid_packets += 1
                 # Slide forward by 1 byte to recover framing
-                del self.buffer[0:1]
+                cursor += 1
                 continue
 
-            # Valid packet! Remove exactly 47 bytes from buffer
-            del self.buffer[:PACKET_SIZE]
+            # Valid packet! Advance cursor by PACKET_SIZE
+            cursor += PACKET_SIZE
             self.diagnostics.packets_decoded += 1
 
-            packet = self._decode_packet(candidate)
+            packet = self._decode_packet(candidate, arrival_time_ns=arrival_time_ns)
             if packet:
                 decoded_packets.append(packet)
 
+        if cursor > 0:
+            del self.buffer[:cursor]
+
         return decoded_packets
 
-    def _decode_packet(self, raw_pkt: bytes) -> Optional[DecodedPacket]:
+    def _decode_packet(self, raw_pkt: bytes, arrival_time_ns: Optional[int] = None) -> Optional[DecodedPacket]:
         """
         Decodes a verified 47-byte packet.
         Follows ldlidar_dataprocess.cpp angle interpolation and endianness.
         """
-        now_ns = time.monotonic_ns()
+        now_ns = arrival_time_ns if arrival_time_ns is not None else time.monotonic_ns()
         self.diagnostics.last_packet_time = time.time()
 
         # Unpack header fields:
@@ -254,44 +279,75 @@ class FrameAssembler:
     def __init__(
         self,
         on_frame: Optional[Callable[..., None]] = None,
-        get_session_meta: Optional[Callable[[], Tuple[Optional[str], int]]] = None
+        get_session_meta: Optional[Callable[[], Tuple[Optional[str], int]]] = None,
+        diagnostics: Optional[ProtocolDiagnostics] = None,
+        max_scan_age_sec: float = 0.40
     ):
         self.accumulated_points: List[RawPoint] = []
         self.last_angle: float = 0.0
         self.on_frame = on_frame
         self.get_session_meta = get_session_meta
+        self.diagnostics = diagnostics
+        self.max_scan_age_sec = max(0.1, float(max_scan_age_sec))
+        self.scan_start_mono: float = time.monotonic()
         self.current_speed_hz: float = 10.0
         self.scan_session_id: Optional[str] = None
         self.scan_generation: int = 0
 
     def reset_scan(self):
         """Discards in-flight partial scan on session or generation change."""
+        if self.accumulated_points and self.diagnostics:
+            self.diagnostics.incomplete_scans += 1
         self.accumulated_points.clear()
         self.last_angle = 0.0
         self.scan_session_id = None
         self.scan_generation = 0
+        self.scan_start_mono = time.monotonic()
 
     def add_packet(self, packet: DecodedPacket) -> Optional[List[RawPoint]]:
         self.current_speed_hz = packet.speed_dps / 360.0 if packet.speed_dps > 0 else 10.0
         completed_frame: Optional[List[RawPoint]] = None
+        now_mono = time.monotonic()
+
+        # Check maximum scan age to prevent processing stale accumulated scans
+        if self.accumulated_points and (now_mono - self.scan_start_mono) > self.max_scan_age_sec:
+            if self.diagnostics:
+                self.diagnostics.dropped_scans += 1
+                self.diagnostics.incomplete_scans += 1
+            self.accumulated_points.clear()
+            self.scan_start_mono = now_mono
 
         if self.get_session_meta:
             curr_sid, curr_gen = self.get_session_meta()
             # If session or generation changed mid-scan, discard stale in-flight scan
             if self.accumulated_points and (self.scan_generation != curr_gen or self.scan_session_id != curr_sid):
+                if self.diagnostics:
+                    self.diagnostics.incomplete_scans += 1
                 self.accumulated_points.clear()
                 self.scan_session_id = curr_sid
                 self.scan_generation = curr_gen
+                self.scan_start_mono = now_mono
             elif not self.accumulated_points:
                 self.scan_session_id = curr_sid
                 self.scan_generation = curr_gen
 
         for pt in packet.points:
+            # Validate angle and distance
+            if pt.angle < 0.0 or pt.angle >= 360.0 or pt.distance > 15000:
+                if self.diagnostics:
+                    self.diagnostics.invalid_samples += 1
+                continue
+
+            if not self.accumulated_points:
+                self.scan_start_mono = now_mono
+
             # Check 360° boundary transition: > 340 to < 20
             if pt.angle < 20.0 and self.last_angle > 340.0:
                 if len(self.accumulated_points) >= 100:  # Minimum reasonable point count for full scan
                     arrival_mono = time.monotonic()
                     completed_frame = list(self.accumulated_points)
+                    if self.diagnostics:
+                        self.diagnostics.completed_scans += 1
                     env = FrameEnvelope(
                         points=completed_frame,
                         speed_hz=self.current_speed_hz,
@@ -305,6 +361,7 @@ class FrameAssembler:
                         except TypeError:
                             self.on_frame(completed_frame, self.current_speed_hz)
                     self.accumulated_points.clear()
+                    self.scan_start_mono = time.monotonic()
                     if self.get_session_meta:
                         self.scan_session_id, self.scan_generation = self.get_session_meta()
             self.accumulated_points.append(pt)
@@ -312,8 +369,11 @@ class FrameAssembler:
 
         # Safety flush if too many points without wrap (e.g. stalled or high frequency)
         if len(self.accumulated_points) > 1200:
+            if self.diagnostics:
+                self.diagnostics.incomplete_scans += 1
             completed_frame = list(self.accumulated_points)
             self.accumulated_points.clear()
+            self.scan_start_mono = time.monotonic()
 
         return completed_frame
 

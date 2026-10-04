@@ -1211,6 +1211,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                 {[
                   { id: '9_POINT', name: '9-Point High Accuracy', desc: '3x3 Grid (TL, TC, TR, ML, MC, MR, BL, BC, BR) - Recommended for LED walls & screens', recommended: true },
+                  { id: '9_POINT_VAL', name: '9-Point + 4 Validation', desc: '3x3 Fitting Grid + 4 Independent Holdout Validation points for certified real-world accuracy' },
                   { id: '4_POINT', name: '4-Corner Standard', desc: 'Fastest 4-corner alignment (TL, TR, BR, BL)' },
                   { id: '5_POINT', name: '5-Point (with Center)', desc: '4 corners + Center validation point' },
                   { id: '16_POINT', name: '16-Point Studio Grade', desc: '4x4 grid for complex curved projection surfaces' },
@@ -1348,6 +1349,15 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                 </div>
               </div>
 
+              {session.metrics.loocv_mean_mm !== undefined && session.metrics.loocv_mean_mm > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', backgroundColor: 'rgba(0, 229, 255, 0.08)', border: '1px solid rgba(0, 229, 255, 0.3)', borderRadius: 6, fontSize: 11 }} className="mono">
+                  <span style={{ color: 'var(--accent-cyan)', fontWeight: 600 }}>Leave-One-Out Cross-Validation (LOOCV Holdout):</span>
+                  <span style={{ color: '#fff' }}>
+                    Mean: <strong>{session.metrics.loocv_mean_mm.toFixed(1)} mm</strong> | P95: <strong>{(session.metrics.loocv_p95_mm ?? 0).toFixed(1)} mm</strong> | Max: <strong>{(session.metrics.loocv_max_mm ?? 0).toFixed(1)} mm</strong>
+                  </span>
+                </div>
+              )}
+
               {/* Advisory warning (e.g. RMS error > 8px) */}
               {session.metrics.warning && (
                 <div style={{ padding: '10px 14px', backgroundColor: 'rgba(245,158,11,0.12)', border: '1px solid #f59e0b', borderRadius: 6, fontSize: 12, color: '#f59e0b', display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1417,9 +1427,9 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                       gap: 6,
                       cursor: session.metrics.passed ? 'pointer' : 'not-allowed',
                     }}
-                    title="اعمال کالیبراسیون و ورود به صفحه تنظیم دستی دقت"
+                    title="Apply calibration and proceed to Manual Grid Fine-Tuning"
                   >
-                    <Grid size={16} /> ادامه به تنظیم دستی دقت →
+                    <Grid size={16} /> Proceed to Manual Fine Tuning →
                   </button>
                 )}
               </div>

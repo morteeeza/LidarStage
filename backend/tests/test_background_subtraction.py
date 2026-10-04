@@ -71,10 +71,22 @@ class TestBackgroundSubtraction(unittest.TestCase):
         # Foreground hand point (1.50m at 0 deg)
         pt_fg = RawPoint(angle=0.0, distance=1500, intensity=100, timestamp_ns=0, is_valid=True)
 
-        res = pipeline.process_frame([pt_bg, pt_fg])
-        self.assertEqual(len(res), 2)
-        self.assertTrue(res[0].is_background)
-        self.assertFalse(res[1].is_background)
+        # 1. Default drop_background=True: static background point is rejected
+        res_default = pipeline.process_frame([pt_bg, pt_fg])
+        self.assertEqual(len(res_default), 1)
+        self.assertFalse(res_default[0].is_background)
+        self.assertAlmostEqual(res_default[0].distance_m, 1.5, places=2)
+
+        # 2. Explicit drop_background=False: background point is preserved and flagged
+        res_kept = pipeline.process_frame([pt_bg, pt_fg], drop_background=False)
+        self.assertEqual(len(res_kept), 2)
+        self.assertTrue(res_kept[0].is_background)
+        self.assertFalse(res_kept[1].is_background)
+
+        # 3. is_calibrating=True: background point preserved for calibration touch detection
+        res_cal = pipeline.process_frame([pt_bg, pt_fg], is_calibrating=True)
+        self.assertEqual(len(res_cal), 2)
+        self.assertTrue(res_cal[0].is_background)
 
     def test_serialization(self):
         bg = BackgroundModel(bin_count=720, threshold_mm=50.0)

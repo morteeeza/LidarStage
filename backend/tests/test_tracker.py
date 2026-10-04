@@ -212,6 +212,125 @@ class TestTracker(unittest.TestCase):
         self.assertFalse(jump_obs.stable)
         self.assertEqual(jump_obs.rejection_reason, "LOW_CONFIDENCE")
 
+    def test_stage_tracker_palm_cohesion(self):
+        """Tests that a spread palm with gaps does not fragment into multiple tracks."""
+        cfg = TrackerConfig(
+            cluster_distance_m=0.25,
+            min_cluster_points=3,
+            max_cluster_radius_m=0.5,
+            hand_cluster_merge_distance_m=0.16,
+            max_hand_spread_m=0.22,
+            touch_anchor_mode="WRIST_CENTROID",
+            adaptive_clustering_enabled=True,
+            use_dbscan=False
+        )
+        tracker = StageTracker(cfg)
+
+        # Palm with two sub-regions separated by 4.5cm (common with palm hollow/thumb)
+        p1 = create_synthetic_stage_point(0.46, 0.50)
+        p2 = create_synthetic_stage_point(0.47, 0.50)
+        p3 = create_synthetic_stage_point(0.47, 0.51)
+        p4 = create_synthetic_stage_point(0.52, 0.50)
+        p5 = create_synthetic_stage_point(0.53, 0.50)
+        p6 = create_synthetic_stage_point(0.53, 0.51)
+
+        clusters = tracker.cluster_points([p1, p2, p3, p4, p5, p6])
+        self.assertEqual(len(clusters), 1, "Palm must be clustered as a single cohesive cluster")
+        self.assertEqual(clusters[0].point_count, 6)
+
+        tracks, _ = tracker.update(clusters)
+        self.assertEqual(len(tracks), 1, "Palm must produce exactly 1 active track")
+        self.assertAlmostEqual(tracks[0].x, 0.47, delta=0.05)
+        self.assertAlmostEqual(tracks[0].y, 0.50, delta=0.05)
+
+    def test_stage_tracker_thin_object_and_two_hands(self):
+        """Tests that thin objects (pencil/fingertip) and two separate hands maintain correct track counts."""
+        cfg = TrackerConfig(
+            cluster_distance_m=0.25,
+            min_cluster_points=3,
+            max_cluster_radius_m=0.5,
+            hand_cluster_merge_distance_m=0.16,
+            max_hand_spread_m=0.22,
+            adaptive_clustering_enabled=True
+        )
+        tracker = StageTracker(cfg)
+
+        # 1. Thin pencil (3 points within 1cm)
+        pencil_pts = [
+            create_synthetic_stage_point(0.350, 0.400),
+            create_synthetic_stage_point(0.355, 0.402),
+            create_synthetic_stage_point(0.352, 0.405),
+        ]
+        clusters_pencil = tracker.cluster_points(pencil_pts)
+        self.assertEqual(len(clusters_pencil), 1)
+        self.assertEqual(clusters_pencil[0].point_count, 3)
+
+        # 2. Two distinct hands 50cm apart
+        h1 = [
+            create_synthetic_stage_point(0.23, 0.40),
+            create_synthetic_stage_point(0.25, 0.40),
+            create_synthetic_stage_point(0.27, 0.40),
+        ]
+        h2 = [
+            create_synthetic_stage_point(0.73, 0.40),
+            create_synthetic_stage_point(0.75, 0.40),
+            create_synthetic_stage_point(0.77, 0.40),
+        ]
+        clusters_two_hands = tracker.cluster_points(h1 + h2)
+        self.assertEqual(len(clusters_two_hands), 2, "Two distinct hands must remain separate clusters")
+
+    def test_extract_fingertip_radius_cap(self):
+        """Verify that point selection radius is capped at 80mm even when points are far from target hint."""
+        from backend.tracker import extract_fingertip_coordinate
+
+        # Target hint at (0.0, 0.0)
+        # Cluster at distance ~15cm (0.15m), spanning to 0.25m
+        far_pts = [
+            create_synthetic_stage_point(0.15, 0.0),
+            create_synthetic_stage_point(0.16, 0.0),
+            create_synthetic_stage_point(0.25, 0.0),
+            create_synthetic_stage_point(0.26, 0.0),
+        ]
+        # With min_d = 0.15m, uncapped radius would be 0.15 + 0.025 = 0.175m.
+        # But capped at 0.080m, tip_mask has 0 points, so it cleanly falls through
+        # to normal spatial span/median instead of including arbitrary points.
+        tip_x, tip_y, _, _, _, _ = extract_fingertip_coordinate(far_pts, target_hint=(0.0, 0.0))
+        # Should not crash and should return median of the cluster
+        self.assertAlmostEqual(tip_x, 0.205, delta=0.06)
+
+    def test_configurable_display_scale(self):
+        """Verify that extract_fingertip_coordinate and compute_wrist_centroid use display dimensions."""
+        from backend.tracker import extract_fingertip_coordinate, compute_wrist_centroid
+
+        pts = [
+            StagePoint(raw_x=0.0, raw_y=0.0, x=0.0, y=0.0, norm_x=0.5, norm_y=0.5,
+                       angle_deg=0.0, distance_m=1.0, intensity=100, inside_zone=True, mm_x=0.0, mm_y=0.0)
+            for _ in range(4)
+        ]
+        # Custom screen 3000mm x 1500mm
+        _, _, _, _, mm_x, mm_y = extract_fingertip_coordinate(
+            pts, display_width_mm=3000.0, display_height_mm=1500.0
+        )
+        self.assertAlmostEqual(mm_x, 1500.0, places=1)
+        self.assertAlmostEqual(mm_y, 750.0, places=1)
+
+        # compute_wrist_centroid with custom screen
+        _, _, _, _, wmm_x, wmm_y, _ = compute_wrist_centroid(
+            pts, display_width_mm=4000.0, display_height_mm=2000.0
+        )
+        self.assertAlmostEqual(wmm_x, 2000.0, places=1)
+        self.assertAlmostEqual(wmm_y, 1000.0, places=1)
+
+    def test_app_config_sync_display_to_tracker(self):
+        """Verify that AppConfig automatically syncs display physical dimensions to tracker."""
+        from backend.config import AppConfig, DisplayConfig
+
+        app_cfg = AppConfig()
+        app_cfg.display = DisplayConfig(physical_width=3.5, physical_height=2.0, unit="m")
+        app_cfg.sync_display_to_tracker()
+        self.assertEqual(app_cfg.tracker.display_width_mm, 3500.0)
+        self.assertEqual(app_cfg.tracker.display_height_mm, 2000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

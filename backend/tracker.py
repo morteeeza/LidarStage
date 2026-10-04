@@ -4,6 +4,7 @@ Fast O(N) spatial-grid clustering, stable track association, Kalman/exponential 
 velocity estimation, dwell time tracking, and movement trail generation.
 """
 
+from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
 import math
@@ -14,6 +15,7 @@ from typing import List, Dict, Optional, Tuple, Any
 import numpy as np
 from backend.config import TrackerConfig
 from backend.pipeline import StagePoint
+from backend.kalman import KalmanTrackFilter
 
 
 class DEMAFilter:
@@ -95,7 +97,9 @@ def adaptive_deadzone(
 
 def extract_fingertip_coordinate(
     points: List[StagePoint],
-    target_hint: Optional[Tuple[float, float]] = None
+    target_hint: Optional[Tuple[float, float]] = None,
+    display_width_mm: float = 2000.0,
+    display_height_mm: float = 1125.0
 ) -> Tuple[float, float, float, float, float, float]:
     """
     Extracts the precise fingertip touch coordinate from a cluster of StagePoints.
@@ -112,8 +116,14 @@ def extract_fingertip_coordinate(
     ys = np.array([p.y for p in points], dtype=np.float64)
     nxs = np.array([p.norm_x for p in points], dtype=np.float64)
     nys = np.array([p.norm_y for p in points], dtype=np.float64)
-    mmxs = np.array([getattr(p, "mm_x", p.norm_x * 2000.0) for p in points], dtype=np.float64)
-    mmys = np.array([getattr(p, "mm_y", p.norm_y * 1125.0) for p in points], dtype=np.float64)
+    mmxs = np.array([
+        getattr(p, "mm_x", None) if getattr(p, "mm_x", None) not in (None, 0.0) else p.norm_x * display_width_mm
+        for p in points
+    ], dtype=np.float64)
+    mmys = np.array([
+        getattr(p, "mm_y", None) if getattr(p, "mm_y", None) not in (None, 0.0) else p.norm_y * display_height_mm
+        for p in points
+    ], dtype=np.float64)
 
     if n <= 3:
         return (
@@ -127,8 +137,10 @@ def extract_fingertip_coordinate(
         dists_sq = (xs - target_hint[0]) ** 2 + (ys - target_hint[1]) ** 2
         min_idx = int(np.argmin(dists_sq))
         min_d = math.sqrt(float(dists_sq[min_idx]))
-        # Collect points within 25mm of closest contact point to target
-        tip_mask = dists_sq <= (max(0.015, min_d + 0.025) ** 2)
+        # Collect points within 25mm of closest contact point to target, capped at 80mm
+        # to prevent runaway radius over distant noisy clusters
+        radius = min(0.080, max(0.015, min_d + 0.025))
+        tip_mask = dists_sq <= (radius ** 2)
         if np.any(tip_mask):
             return (
                 float(np.median(xs[tip_mask])), float(np.median(ys[tip_mask])),
@@ -362,6 +374,79 @@ def kuhn_munkres(cost_matrix: np.ndarray) -> List[Tuple[int, int]]:
     return assignment
 
 
+def compute_wrist_centroid(
+    cluster_pts: List[StagePoint],
+    use_trimmed_mean: bool = False,
+    intensity_weighting: bool = False,
+    max_cluster_radius_m: float = 0.35,
+    display_width_mm: float = 2000.0,
+    display_height_mm: float = 1125.0
+) -> Tuple[float, float, float, float, float, float, float]:
+    """
+    Computes robust wrist/hand centroid coordinates and confidence:
+    Returns (x, y, norm_x, norm_y, mm_x, mm_y, confidence)
+    Defaults strictly to component-wise spatial median (robust to noise and zero PCA flips).
+    Optional: trimmed mean (top/bottom 10%) or intensity weighting.
+    """
+    n = len(cluster_pts)
+    if n == 0:
+        return 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0
+
+    xs = np.array([pt.x for pt in cluster_pts], dtype=np.float64)
+    ys = np.array([pt.y for pt in cluster_pts], dtype=np.float64)
+    nxs = np.array([pt.norm_x for pt in cluster_pts], dtype=np.float64)
+    nys = np.array([pt.norm_y for pt in cluster_pts], dtype=np.float64)
+    mmxs = np.array([
+        getattr(pt, "mm_x", None) if getattr(pt, "mm_x", None) not in (None, 0.0) else pt.norm_x * display_width_mm
+        for pt in cluster_pts
+    ], dtype=np.float64)
+    mmys = np.array([
+        getattr(pt, "mm_y", None) if getattr(pt, "mm_y", None) not in (None, 0.0) else pt.norm_y * display_height_mm
+        for pt in cluster_pts
+    ], dtype=np.float64)
+
+    if intensity_weighting and any(getattr(pt, "intensity", 0) > 0 for pt in cluster_pts):
+        weights = np.array([max(1.0, float(getattr(pt, "intensity", 1.0))) for pt in cluster_pts], dtype=np.float64)
+        w_sum = np.sum(weights)
+        if w_sum > 0:
+            cx = float(np.sum(xs * weights) / w_sum)
+            cy = float(np.sum(ys * weights) / w_sum)
+            cnx = float(np.sum(nxs * weights) / w_sum)
+            cny = float(np.sum(nys * weights) / w_sum)
+            cmx = float(np.sum(mmxs * weights) / w_sum)
+            cmy = float(np.sum(mmys * weights) / w_sum)
+        else:
+            cx, cy = float(np.median(xs)), float(np.median(ys))
+            cnx, cny = float(np.median(nxs)), float(np.median(nys))
+            cmx, cmy = float(np.median(mmxs)), float(np.median(mmys))
+    elif use_trimmed_mean and n >= 5:
+        trim_k = max(1, int(0.10 * n))
+        def _trim_mean(arr):
+            s = np.sort(arr)
+            return float(np.mean(s[trim_k:-trim_k]))
+        cx = _trim_mean(xs)
+        cy = _trim_mean(ys)
+        cnx = _trim_mean(nxs)
+        cny = _trim_mean(nys)
+        cmx = _trim_mean(mmxs)
+        cmy = _trim_mean(mmys)
+    else:
+        cx = float(np.median(xs))
+        cy = float(np.median(ys))
+        cnx = float(np.median(nxs))
+        cny = float(np.median(nys))
+        cmx = float(np.median(mmxs))
+        cmy = float(np.median(mmys))
+
+    # Calculate confidence based on point count and compactness
+    base_conf = min(1.0, max(0.25, n / 4.0))
+    spread = float(np.max(np.hypot(xs - cx, ys - cy))) if n > 1 else 0.02
+    spread_ratio = min(1.0, spread / max(0.05, max_cluster_radius_m))
+    conf = float(np.clip(base_conf * (1.1 - 0.5 * spread_ratio), 0.1, 1.0))
+
+    return cx, cy, cnx, cny, cmx, cmy, conf
+
+
 @dataclass
 class Cluster:
     x: float
@@ -370,6 +455,8 @@ class Cluster:
     norm_y: float
     point_count: int
     radius: float
+    confidence: float = 1.0
+    raw_centroid: Tuple[float, float] = (0.0, 0.0)
     pre_manual_norm_x: float = 0.5
     pre_manual_norm_y: float = 0.5
     mm_x: float = 0.0
@@ -378,6 +465,7 @@ class Cluster:
     leading_edge: Tuple[float, float] = (0.0, 0.0)
     fingertip_proxy: Tuple[float, float] = (0.0, 0.0)
     points: List[Tuple[float, float]] = field(default_factory=list)
+    spread: float = 0.01  # Phase 1: Spatial dispersion (meters) for adaptive Kalman R
 
 
 @dataclass
@@ -387,6 +475,11 @@ class Track:
     y: float
     norm_x: float
     norm_y: float
+    logical_id: int = 1
+    raw_x: float = 0.0
+    raw_y: float = 0.0
+    raw_norm_x: float = 0.5
+    raw_norm_y: float = 0.5
     pre_manual_norm_x: float = 0.5
     pre_manual_norm_y: float = 0.5
     mm_x: float = 0.0
@@ -397,7 +490,7 @@ class Track:
     confidence: float = 0.5
     point_count: int = 0
     radius: float = 0.3
-    state: str = "NEW"   # "NEW", "CONFIRMING", "ACTIVE", "LOST", "ENDED"
+    state: str = "NEW"   # "NEW", "CONFIRMING", "ACTIVE", "PREDICTED", "LOST", "ENDED"
     confirm_count: int = 1
     age_frames: int = 0
     missed_frames: int = 0
@@ -408,6 +501,18 @@ class Track:
     last_seen_time: float = field(default_factory=time.time)
     filter_stage: Any = field(default=None, repr=False)
     filter_norm: Any = field(default=None, repr=False)
+    # Phase 1 Parallel Shadow Kalman State Estimator (A/B evaluation only, zero impact on live outputs)
+    shadow_kalman_stage: Any = field(default=None, repr=False)
+    shadow_x: float = 0.0
+    shadow_y: float = 0.0
+    shadow_vx: float = 0.0
+    shadow_vy: float = 0.0
+    shadow_uncertainty_mm: float = 0.0
+    # Phase 3 Bounded Latency Predictor (populated when prediction_enabled=True)
+    pred_x: float = 0.0
+    pred_y: float = 0.0
+    pred_norm_x: float = 0.5
+    pred_norm_y: float = 0.5
 
     def init_filters(self, filter_type: str = "DEMA", alpha: float = 0.35, window: int = 5):
         if filter_type == "DEMA":
@@ -424,9 +529,24 @@ class Track:
         if self.filter_norm is not None:
             self.filter_norm.update(self.norm_x, self.norm_y)
 
+        # Initialize shadow Kalman state estimator
+        self.shadow_kalman_stage = KalmanTrackFilter(
+            initial_x=self.x,
+            initial_y=self.y,
+            initial_vx=self.vx,
+            initial_vy=self.vy
+        )
+        self.shadow_x = self.x
+        self.shadow_y = self.y
+
     def to_dict(self) -> dict:
         return {
             "id": self.id,
+            "logical_id": self.logical_id,
+            "raw_x": round(self.raw_x, 3),
+            "raw_y": round(self.raw_y, 3),
+            "raw_norm_x": round(self.raw_norm_x, 3),
+            "raw_norm_y": round(self.raw_norm_y, 3),
             "x": round(self.x, 3),
             "y": round(self.y, 3),
             "norm_x": round(self.norm_x, 3),
@@ -444,7 +564,171 @@ class Track:
             "dwell_time_sec": round(self.dwell_time_sec, 2),
             "triggered": self.triggered,
             "trail": [[round(p[0], 3), round(p[1], 3)] for p in self.trail[-15:]],
+            "pred_x": round(self.pred_x, 3),
+            "pred_y": round(self.pred_y, 3),
+            "pred_norm_x": round(self.pred_norm_x, 3),
+            "pred_norm_y": round(self.pred_norm_y, 3),
         }
+
+
+# ============================================================================
+# Clustering Strategies (Strategy Pattern)
+# ============================================================================
+
+class ClusteringStrategy(ABC):
+    """Abstract base class for LiDAR point cloud spatial clustering strategies."""
+    @abstractmethod
+    def cluster(self, points: List[StagePoint]) -> List[List[StagePoint]]:
+        """Partitions a list of StagePoints into clusters of StagePoints."""
+        pass
+
+
+class SpatialGridClustering(ClusteringStrategy):
+    """
+    Fast 2D spatial grid connected-component clustering with fixed cell neighborhood.
+    Runs in O(N) average time.
+    """
+    def __init__(self, cell_size_m: float = 0.05):
+        self.cell_size_m = max(0.005, float(cell_size_m))
+
+    def cluster(self, points: List[StagePoint]) -> List[List[StagePoint]]:
+        if not points:
+            return []
+
+        cell_size = self.cell_size_m
+        cell_sq = cell_size * cell_size
+        grid: Dict[Tuple[int, int], List[StagePoint]] = {}
+        for p in points:
+            gx = int(math.floor(p.x / cell_size))
+            gy = int(math.floor(p.y / cell_size))
+            grid.setdefault((gx, gy), []).append(p)
+
+        visited = set()
+        clusters: List[List[StagePoint]] = []
+
+        for p in points:
+            p_key = (p.x, p.y)
+            if p_key in visited:
+                continue
+
+            cluster_pts: List[StagePoint] = []
+            queue = [p]
+            visited.add(p_key)
+
+            while queue:
+                curr = queue.pop()
+                cluster_pts.append(curr)
+                cgx = int(math.floor(curr.x / cell_size))
+                cgy = int(math.floor(curr.y / cell_size))
+
+                for nx in (cgx - 1, cgx, cgx + 1):
+                    for ny in (cgy - 1, cgy, cgy + 1):
+                        if (nx, ny) in grid:
+                            for neighbor in grid[(nx, ny)]:
+                                n_key = (neighbor.x, neighbor.y)
+                                if n_key not in visited:
+                                    dist_sq = (curr.x - neighbor.x) ** 2 + (curr.y - neighbor.y) ** 2
+                                    if dist_sq <= cell_sq:
+                                        visited.add(n_key)
+                                        queue.append(neighbor)
+            if cluster_pts:
+                clusters.append(cluster_pts)
+
+        return clusters
+
+
+class BFSClustering(ClusteringStrategy):
+    """
+    BFS spatial connected-component clustering with optional range-dependent adaptive spacing.
+    """
+    def __init__(self, base_dist_m: float = 0.25, adaptive: bool = False):
+        self.base_dist_m = max(0.005, float(base_dist_m)) if base_dist_m > 0 else 0.25
+        self.adaptive = bool(adaptive)
+
+    def _adaptive_spacing(self, dist_m: float) -> float:
+        if not self.adaptive:
+            return self.base_dist_m
+        s = dist_m * 0.008726
+        return max(self.base_dist_m, min(0.35, s * 2.5))
+
+    def cluster(self, points: List[StagePoint]) -> List[List[StagePoint]]:
+        if not points:
+            return []
+
+        base_dist = self.base_dist_m
+        cell_size = max(0.05, base_dist, 0.35 if self.adaptive else base_dist)
+        grid: Dict[Tuple[int, int], List[StagePoint]] = {}
+        for p in points:
+            gx = int(math.floor(p.x / cell_size))
+            gy = int(math.floor(p.y / cell_size))
+            grid.setdefault((gx, gy), []).append(p)
+
+        visited = set()
+        clusters: List[List[StagePoint]] = []
+
+        for p in points:
+            p_key = (p.x, p.y)
+            if p_key in visited:
+                continue
+
+            cluster_pts: List[StagePoint] = []
+            queue = [p]
+            visited.add(p_key)
+
+            while queue:
+                curr = queue.pop()
+                cluster_pts.append(curr)
+                thresh_curr = self._adaptive_spacing(curr.distance_m)
+                cgx = int(math.floor(curr.x / cell_size))
+                cgy = int(math.floor(curr.y / cell_size))
+
+                for nx in (cgx - 1, cgx, cgx + 1):
+                    for ny in (cgy - 1, cgy, cgy + 1):
+                        if (nx, ny) in grid:
+                            for neighbor in grid[(nx, ny)]:
+                                n_key = (neighbor.x, neighbor.y)
+                                if n_key not in visited:
+                                    eff_thresh = max(thresh_curr, self._adaptive_spacing(neighbor.distance_m))
+                                    dist_sq = (curr.x - neighbor.x) ** 2 + (curr.y - neighbor.y) ** 2
+                                    if dist_sq <= (eff_thresh * eff_thresh):
+                                        visited.add(n_key)
+                                        queue.append(neighbor)
+
+            clusters.append(cluster_pts)
+
+        return clusters
+
+
+class DBSCANClustering(ClusteringStrategy):
+    """
+    DBSCAN clustering using sklearn when available, or built-in fast spatial NumPy DBSCAN.
+    Noise points (-1) are automatically excluded.
+    """
+    def __init__(self, epsilon_m: float = 0.08, min_samples: int = 3):
+        self.epsilon_m = max(0.001, float(epsilon_m))
+        self.min_samples = max(1, int(min_samples))
+
+    def cluster(self, points: List[StagePoint]) -> List[List[StagePoint]]:
+        if not points:
+            return []
+
+        coords = np.array([[p.x, p.y] for p in points], dtype=np.float64)
+
+        try:
+            from sklearn.cluster import DBSCAN as SklearnDBSCAN
+            db = SklearnDBSCAN(eps=self.epsilon_m, min_samples=self.min_samples, algorithm="ball_tree", metric="euclidean")
+            labels = db.fit_predict(coords)
+        except ImportError:
+            labels = StageTracker._dbscan_numpy(coords, eps=self.epsilon_m, min_samples=self.min_samples)
+
+        clusters: List[List[StagePoint]] = []
+        unique_labels = set(labels)
+        for label in unique_labels:
+            if label == -1:
+                continue
+            cluster_pts = [points[i] for i, lbl in enumerate(labels) if lbl == label]
+            clusters.append(cluster_pts)
+        return clusters
 
 
 class StageTracker:
@@ -454,6 +738,13 @@ class StageTracker:
         self.tracks: Dict[int, Track] = {}
         self.last_update_time = time.time()
         self.max_trail_points = 20
+        
+        # Phase 2: Latency compensator
+        from backend.latency_compensator import LatencyCompensator
+        self.latency_compensator = LatencyCompensator(
+            max_extrapolation_ms=getattr(config, 'max_extrapolation_ms', 150.0),
+            min_speed_threshold=getattr(config, 'min_speed_for_prediction', 0.1),
+        )
 
     def reset(self):
         self.tracks.clear()
@@ -487,39 +778,96 @@ class StageTracker:
         else:
             raw_clusters = self._cluster_bfs(active_pts)
 
+        # Sub-cluster aggregation for hand/palm cohesiveness:
+        # If multiple sub-clusters belong to the same hand (separated by palm folds, thumb gap, or beam density variation),
+        # merge them if their mutual proximity <= hand_cluster_merge_distance_m and combined span <= max_hand_spread_m.
+        # This prevents splitting a single palm or hand into multiple tracks.
+        merge_dist = float(getattr(self.config, "hand_cluster_merge_distance_m", 0.16))
+        max_spread = float(getattr(self.config, "max_hand_spread_m", 0.22))
+
+        cand_sub_clusters = [cl for cl in raw_clusters if len(cl) > 0]
+        num_sc = len(cand_sub_clusters)
+
+        if num_sc > 1 and merge_dist > 0:
+            sc_centroids = [
+                (float(np.mean([p.x for p in cl])), float(np.mean([p.y for p in cl])))
+                for cl in cand_sub_clusters
+            ]
+            adj: List[List[int]] = [[] for _ in range(num_sc)]
+            for i in range(num_sc):
+                for j in range(i + 1, num_sc):
+                    # Check centroid distance
+                    c_dist = math.hypot(sc_centroids[i][0] - sc_centroids[j][0], sc_centroids[i][1] - sc_centroids[j][1])
+                    if c_dist > merge_dist * 1.35:
+                        continue
+
+                    # Check combined bounding span
+                    all_xs = [p.x for p in cand_sub_clusters[i]] + [p.x for p in cand_sub_clusters[j]]
+                    all_ys = [p.y for p in cand_sub_clusters[i]] + [p.y for p in cand_sub_clusters[j]]
+                    if (max(all_xs) - min(all_xs)) > max_spread * 1.25 or (max(all_ys) - min(all_ys)) > max_spread * 1.25:
+                        continue
+
+                    # Check point-to-point min distance
+                    min_d_sq = min(
+                        (p1.x - p2.x)**2 + (p1.y - p2.y)**2
+                        for p1 in cand_sub_clusters[i]
+                        for p2 in cand_sub_clusters[j]
+                    )
+                    if min_d_sq <= (merge_dist * merge_dist):
+                        adj[i].append(j)
+                        adj[j].append(i)
+
+            visited_sc = set()
+            merged_clusters: List[List[StagePoint]] = []
+            for i in range(num_sc):
+                if i not in visited_sc:
+                    comp_pts: List[StagePoint] = []
+                    q = [i]
+                    visited_sc.add(i)
+                    while q:
+                        curr_i = q.pop()
+                        comp_pts.extend(cand_sub_clusters[curr_i])
+                        for neighbor_i in adj[curr_i]:
+                            if neighbor_i not in visited_sc:
+                                visited_sc.add(neighbor_i)
+                                q.append(neighbor_i)
+                    merged_clusters.append(comp_pts)
+        else:
+            merged_clusters = cand_sub_clusters
+
         clusters: List[Cluster] = []
-        for cluster_pts in raw_clusters:
+        for cluster_pts in merged_clusters:
             if len(cluster_pts) < self.config.min_cluster_points:
                 continue
 
-            xs = [pt.x for pt in cluster_pts]
-            ys = [pt.y for pt in cluster_pts]
-            nxs = [pt.norm_x for pt in cluster_pts]
-            nys = [pt.norm_y for pt in cluster_pts]
-            pre_nxs = [getattr(pt, "pre_manual_norm_x", pt.norm_x) for pt in cluster_pts]
-            pre_nys = [getattr(pt, "pre_manual_norm_y", pt.norm_y) for pt in cluster_pts]
-            mmxs = [getattr(pt, "mm_x", pt.norm_x * 2000.0) for pt in cluster_pts]
-            mmys = [getattr(pt, "mm_y", pt.norm_y * 1125.0) for pt in cluster_pts]
+            disp_w_mm = getattr(self.config, "display_width_mm", 2000.0)
+            disp_h_mm = getattr(self.config, "display_height_mm", 1125.0)
 
-            # 1. WRIST_CENTROID (median of hand cluster)
-            wrist_x = float(np.median(xs))
-            wrist_y = float(np.median(ys))
-            wrist_nx = float(np.median(nxs))
-            wrist_ny = float(np.median(nys))
-            wrist_mmx = float(np.median(mmxs))
-            wrist_mmy = float(np.median(mmys))
+            # 1. WRIST_CENTROID (Primary Default): Component-wise spatial median with outlier rejection
+            wx, wy, wnx, wny, wmx, wmy, cluster_conf = compute_wrist_centroid(
+                cluster_pts,
+                use_trimmed_mean=getattr(self.config, "use_trimmed_mean", False),
+                intensity_weighting=getattr(self.config, "intensity_weighting", False),
+                max_cluster_radius_m=self.config.max_cluster_radius_m,
+                display_width_mm=disp_w_mm,
+                display_height_mm=disp_h_mm
+            )
 
-            # 2. FINGERTIP (geometric fingertip contact point)
-            tip_x, tip_y, tip_nx, tip_ny, tip_mmx, tip_mmy = extract_fingertip_coordinate(cluster_pts)
+            # 2. Geometric Fingertip & Leading Edge (for visualization / fallback)
+            tip_x, tip_y, tip_nx, tip_ny, tip_mmx, tip_mmy = extract_fingertip_coordinate(
+                cluster_pts,
+                display_width_mm=disp_w_mm,
+                display_height_mm=disp_h_mm
+            )
             fingertip_proxy = (tip_x, tip_y)
 
             # 3. LEADING_EDGE (point closest to screen perimeter)
             edge_pt = min(cluster_pts, key=lambda pt: min(pt.norm_x, 1.0 - pt.norm_x, pt.norm_y, 1.0 - pt.norm_y))
             leading_edge = (edge_pt.x, edge_pt.y)
 
-            max_r = max(math.hypot(pt.x - wrist_x, pt.y - wrist_y) for pt in cluster_pts)
+            max_r = max(math.hypot(pt.x - wx, pt.y - wy) for pt in cluster_pts)
             if max_r <= self.config.max_cluster_radius_m:
-                anchor_mode = getattr(self.config, "touch_anchor_mode", "FINGERTIP")
+                anchor_mode = getattr(self.config, "touch_anchor_mode", "WRIST_CENTROID")
                 if anchor_mode in ("FINGERTIP", "FINGERTIP_PROXY"):
                     cx, cy = tip_x, tip_y
                     cn_x, cn_y = tip_nx, tip_ny
@@ -527,27 +875,45 @@ class StageTracker:
                 elif anchor_mode == "LEADING_EDGE":
                     cx, cy = leading_edge
                     cn_x, cn_y = edge_pt.norm_x, edge_pt.norm_y
-                    cm_x, cm_y = getattr(edge_pt, "mm_x", edge_pt.norm_x * 2000.0), getattr(edge_pt, "mm_y", edge_pt.norm_y * 1125.0)
-                else:  # WRIST_CENTROID
-                    cx, cy = wrist_x, wrist_y
-                    cn_x, cn_y = wrist_nx, wrist_ny
-                    cm_x, cm_y = wrist_mmx, wrist_mmy
+                    edge_mm_x = getattr(edge_pt, "mm_x", None)
+                    if edge_mm_x is None or edge_mm_x == 0.0:
+                        edge_mm_x = edge_pt.norm_x * disp_w_mm
+                    edge_mm_y = getattr(edge_pt, "mm_y", None)
+                    if edge_mm_y is None or edge_mm_y == 0.0:
+                        edge_mm_y = edge_pt.norm_y * disp_h_mm
+                    cm_x, cm_y = edge_mm_x, edge_mm_y
+                else:  # WRIST_CENTROID (Primary default)
+                    cx, cy = wx, wy
+                    cn_x, cn_y = wnx, wny
+                    cm_x, cm_y = wmx, wmy
+
+                pre_nxs = [getattr(pt, "pre_manual_norm_x", pt.norm_x) for pt in cluster_pts]
+                pre_nys = [getattr(pt, "pre_manual_norm_y", pt.norm_y) for pt in cluster_pts]
+
+                # Phase 1: Calculate cluster spatial spread for adaptive Kalman R
+                if len(cluster_pts) > 2:
+                    cluster_spread = float(np.std(np.sqrt(np.array([(pt.x - cx)**2 + (pt.y - cy)**2 for pt in cluster_pts]))))
+                else:
+                    cluster_spread = 0.01
 
                 clusters.append(Cluster(
                     x=cx,
                     y=cy,
                     norm_x=cn_x,
                     norm_y=cn_y,
+                    confidence=cluster_conf,
+                    raw_centroid=(wx, wy),
                     pre_manual_norm_x=float(np.median(pre_nxs)),
                     pre_manual_norm_y=float(np.median(pre_nys)),
                     mm_x=cm_x,
                     mm_y=cm_y,
                     point_count=len(cluster_pts),
                     radius=max(0.04, max_r),
-                    wrist_centroid=(wrist_x, wrist_y),
+                    wrist_centroid=(wx, wy),
                     leading_edge=leading_edge,
                     fingertip_proxy=fingertip_proxy,
-                    points=[(pt.x, pt.y) for pt in cluster_pts]
+                    points=[(pt.x, pt.y) for pt in cluster_pts],
+                    spread=cluster_spread  # Phase 1: Add spread
                 ))
 
         return clusters
@@ -627,84 +993,16 @@ class StageTracker:
         return labels
 
     def _cluster_dbscan(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
-        """
-        DBSCAN clustering using sklearn when available, or built-in fast spatial NumPy DBSCAN.
-        Returns list of cluster point lists (noise points excluded).
-        """
+        """DBSCAN clustering strategy (sklearn or fast spatial NumPy fallback)."""
         epsilon = float(getattr(self.config, "dbscan_epsilon_m", 0.08))
         min_samples = int(getattr(self.config, "dbscan_min_samples", 3))
-        coords = np.array([[p.x, p.y] for p in active_pts], dtype=np.float64)
-
-        try:
-            from sklearn.cluster import DBSCAN as SklearnDBSCAN
-            db = SklearnDBSCAN(eps=epsilon, min_samples=min_samples, algorithm="ball_tree", metric="euclidean")
-            labels = db.fit_predict(coords)
-        except ImportError:
-            labels = self._dbscan_numpy(coords, eps=epsilon, min_samples=min_samples)
-
-        clusters: List[List[StagePoint]] = []
-        unique_labels = set(labels)
-        for label in unique_labels:
-            if label == -1:
-                continue  # Exclude noise points
-            cluster_pts = [active_pts[i] for i, lbl in enumerate(labels) if lbl == label]
-            clusters.append(cluster_pts)
-        return clusters
+        return DBSCANClustering(epsilon_m=epsilon, min_samples=min_samples).cluster(active_pts)
 
     def _cluster_bfs(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
-        """
-        Fast BFS spatial connected-component clustering with range-dependent adaptive spacing.
-        """
+        """Fast BFS spatial connected-component clustering with range-dependent adaptive spacing."""
         use_adaptive = getattr(self.config, "adaptive_clustering_enabled", False)
-
-        def adaptive_spacing(dist_m: float) -> float:
-            if not use_adaptive:
-                return self.config.cluster_distance_m
-            # Angular resolution delta_theta approx 0.5 deg = 0.008726 rad
-            s = dist_m * 0.008726
-            return max(0.040, min(0.120, s * 1.75))
-
-        cell_size = 0.120 if use_adaptive else max(0.04, self.config.cluster_distance_m)
-        grid: Dict[Tuple[int, int], List[StagePoint]] = {}
-        for p in active_pts:
-            gx = int(math.floor(p.x / cell_size))
-            gy = int(math.floor(p.y / cell_size))
-            grid.setdefault((gx, gy), []).append(p)
-
-        visited = set()
-        clusters: List[List[StagePoint]] = []
-
-        for p in active_pts:
-            p_key = (p.x, p.y)
-            if p_key in visited:
-                continue
-
-            cluster_pts: List[StagePoint] = []
-            queue = [p]
-            visited.add(p_key)
-
-            while queue:
-                curr = queue.pop()
-                cluster_pts.append(curr)
-                thresh_curr = adaptive_spacing(curr.distance_m)
-                cgx = int(math.floor(curr.x / cell_size))
-                cgy = int(math.floor(curr.y / cell_size))
-
-                for nx in (cgx - 1, cgx, cgx + 1):
-                    for ny in (cgy - 1, cgy, cgy + 1):
-                        if (nx, ny) in grid:
-                            for neighbor in grid[(nx, ny)]:
-                                n_key = (neighbor.x, neighbor.y)
-                                if n_key not in visited:
-                                    eff_thresh = max(thresh_curr, adaptive_spacing(neighbor.distance_m))
-                                    dist_sq = (curr.x - neighbor.x)**2 + (curr.y - neighbor.y)**2
-                                    if dist_sq <= (eff_thresh * eff_thresh):
-                                        visited.add(n_key)
-                                        queue.append(neighbor)
-
-            clusters.append(cluster_pts)
-
-        return clusters
+        base_dist = float(getattr(self.config, "cluster_distance_m", 0.25))
+        return BFSClustering(base_dist_m=base_dist, adaptive=use_adaptive).cluster(active_pts)
 
 
     def update(self, clusters: List[Cluster]) -> Tuple[List[Track], List[dict]]:
@@ -802,20 +1100,129 @@ class StageTracker:
                             window=getattr(self.config, "filter_window", 5)
                         )
 
-                    if track.filter_stage is not None and track.filter_norm is not None:
-                        track.x, track.y = track.filter_stage.update(tgt_x, tgt_y)
-                        track.norm_x, track.norm_y = track.filter_norm.update(tgt_nx, tgt_ny)
-                        # Simple smoothing for pre-manual norms since they are just used for static capture
-                        track.pre_manual_norm_x = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_x + self.config.smoothing_factor * c.pre_manual_norm_x
-                        track.pre_manual_norm_y = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_y + self.config.smoothing_factor * c.pre_manual_norm_y
+                    # === Phase 1: Switchable Kalman vs DEMA Filter ===
+                    if self.config.use_kalman_filter:
+                        # KALMAN PRIMARY PATH
+                        if track.shadow_kalman_stage is not None:
+                            # Adaptive measurement uncertainty based on cluster spread
+                            measurement_uncertainty_m = None
+                            if self.config.kalman_adaptive_r and hasattr(c, 'spread'):
+                                # Bound between 1mm and 50mm
+                                measurement_uncertainty_m = max(0.001, min(0.050, c.spread))
+                            
+                            # Kalman predict + update
+                            kx, ky = track.shadow_kalman_stage.update(
+                                meas_x=tgt_x,
+                                meas_y=tgt_y,
+                                dt=dt,
+                                measurement_uncertainty_m=measurement_uncertainty_m
+                            )
+                            
+                            # Update track position from Kalman
+                            track.x, track.y = kx, ky
+                            track.vx, track.vy = track.shadow_kalman_stage.velocity
+                            track.speed = track.shadow_kalman_stage.speed
+                            
+                            # Store Kalman state for diagnostics
+                            track.shadow_x = kx
+                            track.shadow_y = ky
+                            track.shadow_vx, track.shadow_vy = track.shadow_kalman_stage.velocity
+                            track.shadow_uncertainty_mm = track.shadow_kalman_stage.position_uncertainty_mm
+                            
+                            # Also update normalized coordinates (pass through DEMA for smoothness)
+                            if track.filter_norm is not None:
+                                track.norm_x, track.norm_y = track.filter_norm.update(tgt_nx, tgt_ny)
+                        else:
+                            # Fallback to raw if Kalman not initialized
+                            track.x, track.y = tgt_x, tgt_y
+                            track.norm_x, track.norm_y = tgt_nx, tgt_ny
                     else:
-                        track.x = (1.0 - self.config.smoothing_factor) * track.x + self.config.smoothing_factor * tgt_x
-                        track.y = (1.0 - self.config.smoothing_factor) * track.y + self.config.smoothing_factor * tgt_y
-                        track.norm_x = (1.0 - self.config.smoothing_factor) * track.norm_x + self.config.smoothing_factor * tgt_nx
-                        track.norm_y = (1.0 - self.config.smoothing_factor) * track.norm_y + self.config.smoothing_factor * tgt_ny
-                        track.pre_manual_norm_x = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_x + self.config.smoothing_factor * c.pre_manual_norm_x
-                        track.pre_manual_norm_y = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_y + self.config.smoothing_factor * c.pre_manual_norm_y
+                        # === DEMA FALLBACK PATH (Original Code) ===
+                        if track.filter_stage is not None:
+                            track.x, track.y = track.filter_stage.update(tgt_x, tgt_y)
+                        else:
+                            track.x, track.y = tgt_x, tgt_y
+                        
+                        if track.filter_norm is not None:
+                            track.norm_x, track.norm_y = track.filter_norm.update(tgt_nx, tgt_ny)
+                        else:
+                            track.norm_x, track.norm_y = tgt_nx, tgt_ny
+                        
+                        # Update shadow Kalman in parallel (for A/B comparison)
+                        if track.shadow_kalman_stage is not None:
+                            track.shadow_x, track.shadow_y = track.shadow_kalman_stage.update(
+                                tgt_x, tgt_y, dt
+                            )
+                            track.shadow_vx, track.shadow_vy = track.shadow_kalman_stage.velocity
+                            track.shadow_uncertainty_mm = track.shadow_kalman_stage.position_uncertainty_mm
+                    
+                    # Pre-manual norms
+                    track.pre_manual_norm_x = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_x + self.config.smoothing_factor * c.pre_manual_norm_x
+                    track.pre_manual_norm_y = (1.0 - self.config.smoothing_factor) * track.pre_manual_norm_y + self.config.smoothing_factor * c.pre_manual_norm_y
 
+                    # Phase 2: Latency Compensation (Time-Based Prediction)
+                    if self.config.enable_latency_compensation and self.config.measured_latency_ms > 0:
+                        # Use latency compensator for forward prediction
+                        comp_x, comp_y = self.latency_compensator.predict(
+                            track.x, track.y, track.vx, track.vy,
+                            self.config.measured_latency_ms
+                        )
+                        comp_nx, comp_ny = self.latency_compensator.predict_normalized(
+                            track.norm_x, track.norm_y, track.vx, track.vy,
+                            self.config.measured_latency_ms,
+                            display_width_m=getattr(self.config, 'display_width_mm', 2000.0) / 1000.0,
+                            display_height_m=getattr(self.config, 'display_height_mm', 1125.0) / 1000.0
+                        )
+                        
+                        track.pred_x = comp_x
+                        track.pred_y = comp_y
+                        track.pred_norm_x = comp_nx
+                        track.pred_norm_y = comp_ny
+                    else:
+                        # Phase 3: Bounded Forward Latency Predictor (fallback)
+                        if getattr(self.config, "prediction_enabled", False):
+                            horizon_s = max(0.001, min(0.100, getattr(self.config, "prediction_horizon_ms", 30.0) / 1000.0))
+                            max_disp_m = max(0.005, getattr(self.config, "max_predict_displacement_mm", 35.0) / 1000.0)
+                            deadband = max(0.01, getattr(self.config, "prediction_velocity_deadband_mps", 0.06))
+
+                            if track.speed > deadband:
+                                dx = track.vx * horizon_s
+                                dy = track.vy * horizon_s
+                                disp = math.hypot(dx, dy)
+                                if disp > max_disp_m:
+                                    scale = max_disp_m / disp
+                                    dx *= scale
+                                    dy *= scale
+                                track.pred_x = track.x + dx
+                                track.pred_y = track.y + dy
+
+                                # Bounded normalized prediction
+                                dnx = (c.norm_x - track.norm_x) / dt * horizon_s if dt > 1e-4 else 0.0
+                                dny = (c.norm_y - track.norm_y) / dt * horizon_s if dt > 1e-4 else 0.0
+                                norm_disp = math.hypot(dnx, dny)
+                                disp_w_m = getattr(self.config, "display_width_mm", 2000.0) / 1000.0
+                                max_norm_disp = max_disp_m / max(0.1, disp_w_m)
+                                if norm_disp > max_norm_disp:
+                                    scale = max_norm_disp / norm_disp
+                                    dnx *= scale
+                                    dny *= scale
+                                track.pred_norm_x = max(0.0, min(1.0, track.norm_x + dnx))
+                                track.pred_norm_y = max(0.0, min(1.0, track.norm_y + dny))
+                            else:
+                                track.pred_x = track.x
+                                track.pred_y = track.y
+                                track.pred_norm_x = track.norm_x
+                                track.pred_norm_y = track.norm_y
+                        else:
+                            track.pred_x = track.x
+                            track.pred_y = track.y
+                            track.pred_norm_x = track.norm_x
+                            track.pred_norm_y = track.norm_y
+
+                    track.raw_x = c.x
+                    track.raw_y = c.y
+                    track.raw_norm_x = c.norm_x
+                    track.raw_norm_y = c.norm_y
                     track.mm_x = c.mm_x
                     track.mm_y = c.mm_y
                     track.point_count = c.point_count
@@ -832,13 +1239,14 @@ class StageTracker:
                     if len(track.trail) > self.max_trail_points:
                         track.trail.pop(0)
 
-                    # State machine: NEW/CONFIRMING -> ACTIVE
+                    # State machine: NEW/CONFIRMING -> ACTIVE, or recovery from PREDICTED/LOST
                     if track.state in ("NEW", "CONFIRMING"):
                         if track.confirm_count >= confirmation_frames:
                             track.state = "ACTIVE"
                             events.append({
                                 "type": "touch_down",
                                 "track_id": track.id,
+                                "logical_id": track.logical_id,
                                 "x": track.x, "y": track.y,
                                 "norm_x": track.norm_x, "norm_y": track.norm_y,
                                 "mm_x": track.mm_x, "mm_y": track.mm_y,
@@ -848,10 +1256,26 @@ class StageTracker:
                         else:
                             track.state = "CONFIRMING"
 
+                    elif track.state in ("PREDICTED", "LOST"):
+                        # Smooth recovery from dropped frame without ID change or button release
+                        track.state = "ACTIVE"
+                        track.missed_frames = 0
+                        events.append({
+                            "type": "touch_move",
+                            "track_id": track.id,
+                            "logical_id": track.logical_id,
+                            "x": track.x, "y": track.y,
+                            "norm_x": track.norm_x, "norm_y": track.norm_y,
+                            "mm_x": track.mm_x, "mm_y": track.mm_y,
+                            "confidence": track.confidence,
+                            "timestamp": now
+                        })
+
                     elif track.state == "ACTIVE":
                         events.append({
                             "type": "touch_move",
                             "track_id": track.id,
+                            "logical_id": track.logical_id,
                             "x": track.x, "y": track.y,
                             "norm_x": track.norm_x, "norm_y": track.norm_y,
                             "mm_x": track.mm_x, "mm_y": track.mm_y,
@@ -865,6 +1289,7 @@ class StageTracker:
                         events.append({
                             "type": "trigger",
                             "track_id": track.id,
+                            "logical_id": track.logical_id,
                             "x": track.x, "y": track.y,
                             "norm_x": track.norm_x, "norm_y": track.norm_y,
                             "dwell_time": track.dwell_time_sec
@@ -875,11 +1300,26 @@ class StageTracker:
             if tid not in matched_tracks:
                 track = self.tracks[tid]
                 track.missed_frames += 1
-                # Apply LOST state only after 2+ missed frames to prevent single-frame flicker
-                if track.missed_frames >= 2:
+                if track.missed_frames == 1:
+                    # 1 missed frame: extrapolate position with full velocity, state PREDICTED
+                    track.state = "PREDICTED"
+                    track.x += track.vx * dt
+                    track.y += track.vy * dt
+                    disp_w_m = getattr(self.config, "display_width_mm", 2000.0) / 1000.0
+                    disp_h_m = getattr(self.config, "display_height_mm", 1125.0) / 1000.0
+                    track.norm_x = max(0.0, min(1.0, track.norm_x + (track.vx * dt) / max(0.1, disp_w_m)))
+                    track.norm_y = max(0.0, min(1.0, track.norm_y + (track.vy * dt) / max(0.1, disp_h_m)))
+                else:
+                    # 2+ missed frames: decelerate, state LOST
                     track.state = "LOST"
-                track.x += track.vx * dt * 0.5
-                track.y += track.vy * dt * 0.5
+                    track.x += track.vx * dt * 0.25
+                    track.y += track.vy * dt * 0.25
+
+                if track.shadow_kalman_stage is not None:
+                    track.shadow_kalman_stage.predict(dt)
+                    track.shadow_x, track.shadow_y = track.shadow_kalman_stage.position
+                    track.shadow_vx, track.shadow_vy = track.shadow_kalman_stage.velocity
+                    track.shadow_uncertainty_mm = track.shadow_kalman_stage.position_uncertainty_mm
 
                 time_since_seen = now - track.last_seen_time
                 if track.missed_frames > self.config.max_missed_frames or time_since_seen > lost_timeout_sec:
@@ -888,6 +1328,7 @@ class StageTracker:
                         events.append({
                             "type": "touch_up",
                             "track_id": track.id,
+                            "logical_id": track.logical_id,
                             "x": track.x, "y": track.y,
                             "norm_x": track.norm_x, "norm_y": track.norm_y,
                             "mm_x": track.mm_x, "mm_y": track.mm_y,
@@ -897,12 +1338,14 @@ class StageTracker:
                         events.append({
                             "type": "exit",
                             "track_id": track.id,
+                            "logical_id": track.logical_id,
                             "x": track.x, "y": track.y,
                             "dwell_time": track.dwell_time_sec
                         })
                         events.append({
                             "type": "leave",
                             "track_id": track.id,
+                            "logical_id": track.logical_id,
                             "x": track.x, "y": track.y,
                             "dwell_time": track.dwell_time_sec
                         })
@@ -915,9 +1358,20 @@ class StageTracker:
                 new_id = self._next_id
                 self._next_id += 1
 
+                # Determine logical ID (lowest available positive int)
+                used_logical_ids = {t.logical_id for t in self.tracks.values()}
+                logical_id = 1
+                while logical_id in used_logical_ids:
+                    logical_id += 1
+
                 init_state = "ACTIVE" if confirmation_frames <= 1 else "NEW"
                 new_track = Track(
                     id=new_id,
+                    logical_id=logical_id,
+                    raw_x=c.x,
+                    raw_y=c.y,
+                    raw_norm_x=c.norm_x,
+                    raw_norm_y=c.norm_y,
                     x=c.x,
                     y=c.y,
                     norm_x=c.norm_x,
@@ -928,6 +1382,7 @@ class StageTracker:
                     mm_y=c.mm_y,
                     point_count=c.point_count,
                     radius=c.radius,
+                    confidence=getattr(c, "confidence", 0.5),
                     state=init_state,
                     confirm_count=1,
                     trail=[(c.x, c.y)]
@@ -1058,40 +1513,7 @@ class HandTracker:
 
         # 2. Fine-grained clustering (finger / component level)
         cell_size = max(0.02, getattr(self.config, "finger_cluster_distance_m", 0.05))
-        grid: Dict[Tuple[int, int], List[StagePoint]] = {}
-        for p in cand_pts:
-            gx = int(math.floor(p.x / cell_size))
-            gy = int(math.floor(p.y / cell_size))
-            grid.setdefault((gx, gy), []).append(p)
-
-        visited = set()
-        sub_clusters: List[List[StagePoint]] = []
-
-        for p in cand_pts:
-            p_key = (p.x, p.y)
-            if p_key in visited:
-                continue
-            curr_cl: List[StagePoint] = []
-            queue = [p]
-            visited.add(p_key)
-
-            while queue:
-                curr = queue.pop()
-                curr_cl.append(curr)
-                cgx = int(math.floor(curr.x / cell_size))
-                cgy = int(math.floor(curr.y / cell_size))
-                for nx in (cgx - 1, cgx, cgx + 1):
-                    for ny in (cgy - 1, cgy, cgy + 1):
-                        if (nx, ny) in grid:
-                            for neighbor in grid[(nx, ny)]:
-                                n_key = (neighbor.x, neighbor.y)
-                                if n_key not in visited:
-                                    dist_sq = (curr.x - neighbor.x)**2 + (curr.y - neighbor.y)**2
-                                    if dist_sq <= (cell_size * cell_size):
-                                        visited.add(n_key)
-                                        queue.append(neighbor)
-            if curr_cl:
-                sub_clusters.append(curr_cl)
+        sub_clusters = SpatialGridClustering(cell_size_m=cell_size).cluster(cand_pts)
 
         if not sub_clusters:
             self._prune_history(now)
@@ -1240,15 +1662,18 @@ class HandTracker:
 
         # 5. Extract Touch Point (Fingertip)
         tip_x, tip_y, tip_nx, tip_ny, tip_mmx, tip_mmy = extract_fingertip_coordinate(
-            chosen_pts, target_hint=target_hint
+            chosen_pts,
+            target_hint=target_hint,
+            display_width_mm=getattr(self.config, "display_width_mm", 2000.0),
+            display_height_mm=getattr(self.config, "display_height_mm", 1125.0)
         )
         touch_pt = (tip_x, tip_y, getattr(chosen_pts[0], "z", 0.05))
 
-        touch_mode = getattr(self.config, "hand_touch_mode", "FINGERTIP")
-        selected_pos = touch_pt if touch_mode == "FINGERTIP" else centroid
+        touch_mode = getattr(self.config, "hand_touch_mode", "WRIST_CENTROID")
+        selected_pos = centroid if touch_mode == "WRIST_CENTROID" else touch_pt
 
-        norm_x = tip_nx if touch_mode == "FINGERTIP" else float(np.median([p.norm_x for p in chosen_pts]))
-        norm_y = tip_ny if touch_mode == "FINGERTIP" else float(np.median([p.norm_y for p in chosen_pts]))
+        norm_x = float(np.median([p.norm_x for p in chosen_pts])) if touch_mode == "WRIST_CENTROID" else tip_nx
+        norm_y = float(np.median([p.norm_y for p in chosen_pts])) if touch_mode == "WRIST_CENTROID" else tip_ny
 
         # 6. Temporal Stabilization
         self.history.append((selected_pos[0], selected_pos[1], selected_pos[2], now))

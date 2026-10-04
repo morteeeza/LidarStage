@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { LidarState } from '../types';
-import { ShieldCheck, AlertCircle, CircleDot, HardDrive, Download, Copy, Play } from 'lucide-react';
+import { ShieldCheck, AlertCircle, CircleDot, HardDrive, Download, Copy, Play, RotateCcw, DownloadCloud, Gauge } from 'lucide-react';
 
 interface DiagnosticsPanelProps {
   state: LidarState | null;
@@ -95,6 +95,127 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ state, onSen
         </div>
       </div>
 
+      {/* High-Precision Hardware Telemetry & Latency Profiler */}
+      {state.telemetry && state.telemetry.buffer_frames_analyzed > 0 && (
+        <div style={{ backgroundColor: 'var(--bg-surface)', borderRadius: 10, border: '1px solid var(--border-subtle)', padding: 18 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+            <div>
+              <h3 style={{ fontSize: 14, fontWeight: 700, color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Gauge size={16} color="var(--accent-cyan)" />
+                Hardware Telemetry & Latency Profiler
+              </h3>
+              <p style={{ fontSize: 11, color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
+                Zero-allocation circular ring buffer latency benchmarks across {state.telemetry.buffer_frames_analyzed} frames ({state.telemetry.total_frames_recorded} lifetime).
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                onClick={() => onSendCommand({ action: 'reset_telemetry' })}
+                style={{
+                  padding: '6px 12px',
+                  backgroundColor: 'rgba(255, 255, 255, 0.06)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 6,
+                  color: 'var(--text-secondary)',
+                  fontSize: 11,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  cursor: 'pointer',
+                }}
+                title="Reset zero-allocation telemetry buffer"
+              >
+                <RotateCcw size={12} /> Reset Buffer
+              </button>
+              <button
+                onClick={() => onSendCommand({ action: 'export_telemetry' })}
+                style={{
+                  padding: '6px 12px',
+                  backgroundColor: 'rgba(0, 229, 255, 0.1)',
+                  border: '1px solid var(--accent-cyan)',
+                  borderRadius: 6,
+                  color: 'var(--accent-cyan)',
+                  fontSize: 11,
+                  fontWeight: 600,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  cursor: 'pointer',
+                }}
+                title="Export detailed telemetry metrics to JSON"
+              >
+                <DownloadCloud size={12} /> Export JSON
+              </button>
+            </div>
+          </div>
+
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }} className="mono">
+            <thead>
+              <tr style={{ borderBottom: '1px solid var(--border-strong)', color: 'var(--text-tertiary)', textAlign: 'right' }}>
+                <th style={{ textAlign: 'left', padding: '6px 0', fontWeight: 600 }}>Metric Stage</th>
+                <th style={{ padding: '6px 8px', fontWeight: 600 }}>p50 (Median)</th>
+                <th style={{ padding: '6px 8px', fontWeight: 600 }}>p95</th>
+                <th style={{ padding: '6px 8px', fontWeight: 600 }}>p99</th>
+                <th style={{ padding: '6px 8px', fontWeight: 600 }}>Mean</th>
+                <th style={{ padding: '6px 0', fontWeight: 600 }}>Std (Jitter)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {state.telemetry.host_total_ms && (
+                <tr style={{ borderBottom: '1px solid var(--border-subtle)', color: '#00ffaa' }}>
+                  <td style={{ padding: '8px 0', textAlign: 'left', fontWeight: 700 }}>Host Total Latency</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px' }}>{state.telemetry.host_total_ms.p50.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px' }}>{state.telemetry.host_total_ms.p95.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px' }}>{state.telemetry.host_total_ms.p99.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px' }}>{state.telemetry.host_total_ms.mean.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 0' }}>{state.telemetry.host_total_ms.std.toFixed(2)} ms</td>
+                </tr>
+              )}
+              {state.telemetry.pipeline_latency_ms && (
+                <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                  <td style={{ padding: '8px 0', textAlign: 'left', color: 'var(--text-secondary)' }}>Pipeline Stage (Parsing, Calibration, Warping)</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.pipeline_latency_ms.p50.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.pipeline_latency_ms.p95.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.pipeline_latency_ms.p99.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.pipeline_latency_ms.mean.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 0', color: '#fff' }}>{state.telemetry.pipeline_latency_ms.std.toFixed(2)} ms</td>
+                </tr>
+              )}
+              {state.telemetry.tracker_latency_ms && (
+                <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                  <td style={{ padding: '8px 0', textAlign: 'left', color: 'var(--text-secondary)' }}>Tracker Stage (Clustering, DEMA, Prediction)</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.tracker_latency_ms.p50.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.tracker_latency_ms.p95.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.tracker_latency_ms.p99.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.tracker_latency_ms.mean.toFixed(2)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 0', color: '#fff' }}>{state.telemetry.tracker_latency_ms.std.toFixed(2)} ms</td>
+                </tr>
+              )}
+              {state.telemetry.frame_interval_ms && (
+                <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                  <td style={{ padding: '8px 0', textAlign: 'left', color: 'var(--text-secondary)' }}>Scan Interval & Interval Jitter</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#38bdf8' }}>{state.telemetry.frame_interval_ms.p50.toFixed(1)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#38bdf8' }}>{state.telemetry.frame_interval_ms.p95.toFixed(1)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#38bdf8' }}>{state.telemetry.frame_interval_ms.p99.toFixed(1)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#38bdf8' }}>{state.telemetry.frame_interval_ms.mean.toFixed(1)} ms</td>
+                  <td style={{ textAlign: 'right', padding: '8px 0', color: '#f59e0b' }}>±{state.telemetry.frame_interval_ms.std.toFixed(2)} ms</td>
+                </tr>
+              )}
+              {state.telemetry.sensor_speed_hz && (
+                <tr>
+                  <td style={{ padding: '8px 0', textAlign: 'left', color: 'var(--text-secondary)' }}>Sensor Rotation Frequency</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.sensor_speed_hz.p50.toFixed(2)} Hz</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.sensor_speed_hz.p95.toFixed(2)} Hz</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.sensor_speed_hz.p99.toFixed(2)} Hz</td>
+                  <td style={{ textAlign: 'right', padding: '8px 8px', color: '#fff' }}>{state.telemetry.sensor_speed_hz.mean.toFixed(2)} Hz</td>
+                  <td style={{ textAlign: 'right', padding: '8px 0', color: '#fff' }}>±{state.telemetry.sensor_speed_hz.std.toFixed(2)} Hz</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {/* Detailed Diagnostics Table */}
       <div style={{ backgroundColor: 'var(--bg-surface)', borderRadius: 10, border: '1px solid var(--border-subtle)', padding: 18 }}>
         <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 14 }}>Framing & Transport Counters</h3>
@@ -127,6 +248,45 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ state, onSen
           </tbody>
         </table>
       </div>
+
+      {/* Real-time Filter Statistics */}
+      {state.filter_stats && (
+        <div style={{ backgroundColor: 'var(--bg-surface)', borderRadius: 10, border: '1px solid var(--border-subtle)', padding: 18 }}>
+          <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 14 }}>Real-Time Point Filter & Rejection Statistics</h3>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }} className="mono">
+            <tbody>
+              <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                <td style={{ padding: '8px 0', color: 'var(--text-secondary)' }}>Raw Points Received</td>
+                <td style={{ textAlign: 'right', color: '#fff' }}>{state.filter_stats.raw_count}</td>
+              </tr>
+              <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                <td style={{ padding: '8px 0', color: 'var(--text-secondary)' }}>Points Passing All Filters (Valid)</td>
+                <td style={{ textAlign: 'right', color: '#00ffaa' }}>{state.filter_stats.valid_count}</td>
+              </tr>
+              <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                <td style={{ padding: '8px 0', color: 'var(--text-secondary)' }}>Static Background Rejected</td>
+                <td style={{ textAlign: 'right', color: '#38bdf8' }}>{state.filter_stats.rejected_background}</td>
+              </tr>
+              <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                <td style={{ padding: '8px 0', color: 'var(--text-secondary)' }}>Outside Interaction Zone Rejected</td>
+                <td style={{ textAlign: 'right', color: '#f59e0b' }}>{state.filter_stats.rejected_outside_zone}</td>
+              </tr>
+              <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                <td style={{ padding: '8px 0', color: 'var(--text-secondary)' }}>Near-Sensor Noise Rejected</td>
+                <td style={{ textAlign: 'right', color: '#f43f5e' }}>{state.filter_stats.rejected_near_noise}</td>
+              </tr>
+              <tr style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                <td style={{ padding: '8px 0', color: 'var(--text-secondary)' }}>Distance Min/Max Out of Range</td>
+                <td style={{ textAlign: 'right', color: '#94a3b8' }}>{state.filter_stats.rejected_distance}</td>
+              </tr>
+              <tr>
+                <td style={{ padding: '8px 0', color: 'var(--text-secondary)' }}>Low Return Intensity Rejected</td>
+                <td style={{ textAlign: 'right', color: '#94a3b8' }}>{state.filter_stats.rejected_intensity}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {/* Raw Capture / Session Recorder */}
       <div style={{ backgroundColor: 'var(--bg-surface)', borderRadius: 10, border: '1px solid var(--border-subtle)', padding: 18 }}>

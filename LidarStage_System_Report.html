@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<title>گزارش تحلیل معماری و عارضه‌یابی جامع سیستم LidarStage</title>
+<style>
+  @page {
+    size: A4;
+    margin: 15mm 15mm 18mm 15mm;
+    @bottom-center {
+      content: "صفحه " counter(page) " از " counter(pages);
+      font-family: 'Segoe UI', Tahoma, sans-serif;
+      font-size: 8.5pt;
+      color: #718096;
+    }
+  }
+
+  body {
+    font-family: 'Segoe UI', Tahoma, 'B Yekan', Arial, sans-serif;
+    font-size: 9.5pt;
+    line-height: 1.65;
+    color: #1a202c;
+    background-color: #ffffff;
+    margin: 0;
+    padding: 0;
+  }
+
+  .header-box {
+    border-bottom: 2px solid #2b6cb0;
+    padding-bottom: 10px;
+    margin-bottom: 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .header-title {
+    font-size: 16pt;
+    font-weight: bold;
+    color: #1a365d;
+    margin: 0 0 4px 0;
+  }
+  .header-subtitle {
+    font-size: 10pt;
+    color: #4a5568;
+    margin: 0;
+  }
+  .meta-tag {
+    display: inline-block;
+    background-color: #ebf8ff;
+    color: #2b6cb0;
+    padding: 3px 10px;
+    border-radius: 4px;
+    font-size: 8pt;
+    font-weight: bold;
+    border: 1px solid #bee3f8;
+  }
+
+  h2 {
+    font-size: 12pt;
+    color: #2b6cb0;
+    border-right: 4px solid #3182ce;
+    padding-right: 8px;
+    margin-top: 18px;
+    margin-bottom: 8px;
+    break-after: avoid;
+  }
+
+  h3 {
+    font-size: 10.5pt;
+    color: #2d3748;
+    margin-top: 12px;
+    margin-bottom: 6px;
+    break-after: avoid;
+  }
+
+  p {
+    margin: 5px 0;
+    text-align: justify;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0;
+    font-size: 8.5pt;
+    break-inside: avoid;
+  }
+  th {
+    background-color: #2b6cb0;
+    color: #ffffff;
+    font-weight: bold;
+    text-align: right;
+    padding: 7px 9px;
+    border: 1px solid #2b6cb0;
+  }
+  td {
+    padding: 6px 9px;
+    border: 1px solid #e2e8f0;
+    vertical-align: middle;
+  }
+  tr:nth-child(even) {
+    background-color: #f7fafc;
+  }
+
+  code {
+    font-family: 'Consolas', 'Courier New', monospace;
+    background-color: #edf2f7;
+    color: #c53030;
+    padding: 1px 4px;
+    border-radius: 3px;
+    font-size: 8.5pt;
+    direction: ltr;
+    display: inline-block;
+  }
+
+  .callout {
+    border-radius: 6px;
+    padding: 9px 12px;
+    margin: 9px 0;
+    font-size: 9pt;
+    break-inside: avoid;
+  }
+  .callout-warning {
+    background-color: #fffaf0;
+    border-right: 4px solid #dd6b20;
+    color: #7b341e;
+  }
+  .callout-danger {
+    background-color: #fff5f5;
+    border-right: 4px solid #e53e3e;
+    color: #9b2c2c;
+  }
+  .callout-info {
+    background-color: #ebf8ff;
+    border-right: 4px solid #3182ce;
+    color: #2b6cb0;
+  }
+
+  .diagram-box {
+    background-color: #1a202c;
+    color: #e2e8f0;
+    border-radius: 6px;
+    padding: 10px;
+    font-family: 'Consolas', monospace;
+    font-size: 8pt;
+    direction: ltr;
+    text-align: left;
+    white-space: pre;
+    line-height: 1.35;
+    margin: 10px 0;
+    overflow-x: hidden;
+    break-inside: avoid;
+  }
+
+  .badge {
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 7.5pt;
+    font-weight: bold;
+  }
+  .badge-red { background-color: #fed7d7; color: #9b2c2c; }
+  .badge-green { background-color: #c6f6d5; color: #22543d; }
+  .badge-yellow { background-color: #feebc8; color: #7b341e; }
+
+  ul, ol {
+    margin: 5px 0;
+    padding-right: 18px;
+  }
+  li {
+    margin-bottom: 3px;
+  }
+</style>
+</head>
+<body>
+
+<div class="header-box">
+  <div>
+    <h1 class="header-title">گزارش جامع معماری، عارضه‌یابی و تحلیل عملکرد پروژه LidarStage</h1>
+    <div class="header-subtitle">بررسی خط‌به‌خط فرانت‌اند و بک‌اند، تحلیل فیزیک سنسور، ریشه‌یابی لگ و راهنمای مهندسی سیستم</div>
+  </div>
+  <div>
+    <span class="meta-tag">سند فنی سطح ۱ (محرمانه / مهندسی)</span>
+  </div>
+</div>
+
+<p><strong>تاریخ گزارش:</strong> سپتامبر ۲۰۲۶ &nbsp;|&nbsp; <strong>موضوع:</strong> تحلیل پایداری ردیابی دست، کالیبراسیون و مقیاس‌پذیری در ابعاد بزرگ &nbsp;|&nbsp; <strong>پلتفرم سخت‌افزاری:</strong> LDLiDAR D500 / LD19</p>
+
+<h2>۱. ساختار کلان سیستم و جریان داده (System Architecture & Pipeline)</h2>
+<p>
+سیستم LidarStage یک پلتفرم چندمنظوره برای تبدیل یک اسکنر لایدار دوبعدی لیزری به یک سطح لمسی و تعاملی بزرگ است. این نرم‌افزار بدون اتکا به درایورهای واسط، ارتباط مستقیم سریال را با سنسور برقرار کرده و طی ۴ مرحله هندسی، نقاط خام را به مختصات صفحه و رخدادهای استاندارد تعاملی تبدیل می‌کند.
+</p>
+
+<div class="diagram-box">
++----------------------------------------------------------------------------------------------------+
+|                                    LIDARSTAGE ARCHITECTURE                                         |
++----------------------------------------------------------------------------------------------------+
+ [ Hardware Sensor ] -> USB/UART Serial (230,400 baud, 10-12Hz sweeps)
+         |
+         v
+ [ protocol.py ] ----> LdLidarPacketFramer (Header: 0x54, CRC8 verification, 12 pts/pkt)
+         |            FrameAssembler (Completes 360-degree sweep ~450 raw points)
+         v
+ [ pipeline.py ] ----> Tier 1: Polar Filter (Range clipping, min intensity, near-noise reject)
+         |            Tier 2: SensorMaster Calibration (CW/CCW, scale, angle offset, flips)
+         |            Tier 3: Mount Transform (Rigid body yaw & translation) + Static BG Subtraction
+         |            Tier 4: Projective Homography (DLT 3x3) + Manual Grid (Continuous IDW Warp)
+         v
+ [ tracker.py ] -----> Spatial Clustering (DBSCAN / BFS) -> Sub-cluster Aggregation
+         |            Feature Extraction: WRIST_CENTROID / FINGERTIP (2D PCA) / LEADING_EDGE
+         |            Temporal Association: Kuhn-Munkres (Hungarian algorithm) + DEMA Filter
+         |            Lifecycle Management: NEW -> CONFIRMING -> ACTIVE -> LOST -> ENDED
+         v
+ [ Output Engine ] --> pointer.py: Windows OS Mouse Injection (DirectInput / Dwell / Clicks)
+                       outputs.py: UDP JSON / OSC Touch / TUIO Protocols
+                       server.py : Async WebSocket (60 FPS Interpolated Stream) -> React Web UI
+</div>
+
+<h3>اجزای اصلی خط لوله پردازش:</h3>
+<ul>
+  <li><strong>دیکودر سخت‌افزاری (<code>protocol.py</code>):</strong> تفکیک جریان بایت‌های سریال بر اساس هدر <code>0x54</code>، استخراج ۱۲ نقطه در هر بسته و اعتبارسنجی با جدول ۲۵۶ بایتی CRC8 مطابق با استاندارد رسمی LDROBOT.</li>
+  <li><strong>پایپ‌لاین هندسی ۴ لایه (<code>pipeline.py</code>):</strong> نگاشت نقاط از فضای سنسور به فضای صحنه (متر) و سپس از طریق ماتریس هوموگرافی پروژکتیو ۳×۳ به بازه نرمال صفحه $[0..1]$، میلی‌متر و پیکسل. این پایپ‌لاین خطای اعوجاج شیشه را با گرید دستی جبران می‌کند.</li>
+  <li><strong>موتور ردگیری و ایونت (<code>tracker.py</code>):</strong> نقاط داخل زون را خوشه‌بندی کرده، ترک‌های قبلی را به خوشه‌های جدید جفت می‌کند و رخدادهای چندلمسی (Touch Down, Move, Up) می‌سازد.</li>
+  <li><strong>موتور مکان‌نما (<code>pointer.py</code>):</strong> شبیه‌سازی موس ویندوز، فیلتر لرزش‌های زیر ۴ میلی‌متر و مکانیزم ایمنی بازدارنده پرش‌های بزرگ (> 300px).</li>
+  <li><strong>فرانت‌اند (React + Vite + Canvas):</strong> رابط کاربری نظارتی و کالیبراسیون با استفاده از WebSockets بلادرنگ و رسم ۶۰ فریم بر ثانیه روی بوم HTML5.</li>
+</ul>
+
+<h2>۲. ریشه‌یابی تخصصی مشکلات ردیابی دست (چرا دست لگ دارد و یهو قطع می‌شود؟)</h2>
+<p>
+در بررسی دقیق منطق اجرایی کدها در <code>tracker.py</code> و مقادیر ذخیره‌شده در فایل <code>lidarstage_config.json</code>، چهار علت ریشه‌ای مشخص شد که باعث رفتار ناپایدار و پرش‌های ناگهانی دست می‌شود:
+</p>
+
+<div class="callout callout-danger">
+  <strong>علت ریشه‌ای ۱: زمان مرگ زودهنگام ترک (<code>lost_timeout_sec = 0.15s</code>)</strong><br>
+  سنسور لایدار ۱۰ هرتز است؛ یعنی فاصله زمانی بین دو اسکن متوالی برابر با <strong>۱۰۰ میلی‌ثانیه</strong> است. اگر به دلیل نوسان زمان‌بندی پورت سریال یا عدم بازتاب پرتو از زاویه انگشت، دست فقط در <strong>یک تک فریم</strong> دیده نشود، فاصله زمانی به ۲۰۰ میلی‌ثانیه می‌رسد. در خط ۱۰۲۶ از <code>tracker.py</code> شرط <code>time_since_seen > lost_timeout_sec</code> بلافاصله اجرا شده و ترک را <strong>می‌کشد و حذف می‌کند</strong>!
+</div>
+
+<div class="callout callout-warning">
+  <strong>علت ریشه‌ای ۲: هزینه راه‌اندازی مجدد در <code>confirmation_frames = 2</code></strong><br>
+  پس از حذف ترک در فریم قبل، با مشاهده مجدد دست در فریم بعدی، ترک جدید با یک شناسه (ID) تازه متولد می‌شود اما به مدت ۲ فریم در وضعیت <code>CONFIRMING</code> قفل می‌ماند تا تأیید شود. در فرکانس ۱۰ هرتز، این یعنی <strong>۲۰۰ الی ۳۰۰ میلی‌ثانیه تأخیر محض</strong> که کاربر آن را به صورت لگ شدید و کندی در پاسخ‌دهی لمس حس می‌کند.
+</div>
+
+<div class="callout callout-warning">
+  <strong>علت ریشه‌ای ۳: قطع ناگهانی کلیک در <code>pointer.py</code> بر اثر تعویض ترک</strong><br>
+  در فایل <code>pointer.py</code> خط ۲۷۸، وقتی ترک قبلی کشته می‌شود و ترک جدید با ID جدید ظاهر می‌گردد، پرچم <code>track_switched = True</code> فعال می‌شود. این پرچم بلافاصله کلیک موس را رها می‌کند (<code>_dispatch_os_mouse_button(False)</code>) و فیلتر هموارساز مکان‌نما را ریست می‌کند که در واقعیت به صورت قطع و وصل مداوم کلیک در هنگام حرکت مشاهده می‌شود.
+</div>
+
+<div class="callout callout-info">
+  <strong>علت ریشه‌ای ۴: شرط سخت‌گیرانه حداقل نقاط خوشه (<code>min_cluster_points = 3</code>)</strong><br>
+  ضخامت یک انگشت یا مچ دست در زوایای مختلف به گونه‌ای است که گاهی فقط ۲ پرتو از سنسور به آن برخورد می‌کند. به محض اینکه تعداد نقاط از ۳ به ۲ تقلیل یابد، نقطه به طور کامل نادیده گرفته شده و ترک به فاز Missed وارد می‌شود.
+</div>
+
+<h2>۳. بررسی تخصصی مشاهدات و سوالات شما</h2>
+
+<h3>۱) چرا وقتی DBSCAN خاموش می‌شود، عملکرد سیستم افتضاح است؟</h3>
+<p>
+در کد <code>tracker.py</code>، اگر DBSCAN خاموش شود، سیستم به متد <code>_cluster_bfs</code> شیفت می‌کند:
+</p>
+<ul>
+  <li><strong>مشکل پیوند منفرد (Single-Linkage Chaining):</strong> در BFS، مقدار پیش‌فرض پیوند نقاط (<code>cluster_distance_m</code>) در کانفیگ برابر <strong>۱۵ الی ۲۵ سانتی‌متر</strong> است. این مقدار بسیار بزرگ است! اگر دست شما به لبه مانیتور نزدیک باشد یا یک پرتو نویز بین دست و شانه بیفتد، کل دست، بازو و حاشیه نمایشگر زنجیروار به یک خوشه غول‌پیکر تبدیل می‌شوند.</li>
+  <li><strong>فقدان فیلتر نویز:</strong> الگوریتم BFS هر تک نقطه‌ای را که پیدا کند در یک خوشه قرار می‌دهد. اما الگوریتم DBSCAN ذاتاً مبتنی بر چگالی است؛ یعنی نقاط پرت و تکی که همسایه کافی در شعاع ۸۰ میلی‌متری ندارند را به عنوان نویز (<code>Label = -1</code>) دور می‌ریزد. خاموش کردن DBSCAN یعنی برداشتن فیلتر نویز و ایجاد خوشه‌های نامنظم.</li>
+</ul>
+
+<h3>۲) Forward Motion Predictor چه کاری انجام می‌دهد و چرا هیچ اثری ندارد؟</h3>
+<div class="callout callout-danger">
+  <strong>کشف مهم در کدهای سیستم:</strong> الگوریتم پیش‌بین سرعت‌محور در خطوط ۹۱۶ تا ۹۵۰ فایل <code>tracker.py</code> مختصات پیش‌بینی‌شده را در متغیرهای <code>pred_x</code> و <code>pred_norm_x</code> محاسبه می‌کند. <strong>اما این مختصات هرگز به موتور مکان‌نما یا خروجی لمسی فرستاده نمی‌شوند!</strong><br>
+  در <code>pointer.py</code> خط ۲۷۵، مکان‌نما مستقیماً از روی <code>target_track.norm_x</code> (مختصات عادی فیلترشده) حرکت داده می‌شود. مقدار <code>pred_norm_x</code> تنها به عنوان یک رتیکل سبز رنگ در پیش‌نمایش گرافیکی بوم فرانت‌اند ترسیم می‌شود و عملاً در هدایت فیزیکی موس ویندوز یا تاچ خروجی بی‌اثر است.
+</div>
+
+<h3>۳) چرا مود <code>WRIST_CENTROID</code> پایدارتر کار می‌کند؟</h3>
+<ul>
+  <li>در مود <code>FINGERTIP</code>: سیستم با الگوریتم تحلیل مؤلفه‌های اصلی (2D PCA) سعی می‌کند جهت کشیدگی دست را تخمین بزند. با تعداد کم نقاط (۳ الی ۶ نقطه)، مقادیر ویژه ماتریس کوواریانس به شدت ناپایدارند و نوک انگشت در هر فریم ۱۸۰ درجه جابه‌جا شده و بین نوک انگشت و مچ پرش می‌کند.</li>
+  <li>در مود <code>LEADING_EDGE</code>: نزدیک‌ترین نقطه به لبه فیزیکی انتخاب می‌شود که با حرکت دست به سمت مرکز، ناگهان به ساق دست تغییر مکان می‌دهد.</li>
+  <li>اما در مود <code>WRIST_CENTROID</code>: میانه ریاضی مختصات (<code>np.median</code>) محاسبه می‌شود. میانه پایدارترین شاخص آماری در برابر نویز است و بدون در نظر گرفتن چرخش دست، نقطه‌ای نرم و بدون پرش ارائه می‌دهد.</li>
+</ul>
+
+<h2>۴. تحلیل کالیبراسیون و عوامل عدم دقت میلی‌متری</h2>
+<p>
+کالیبراسیون با استفاده از ماتریس هوموگرافی و گرید تصحیح دستی بسیار خوب طراحی شده، اما ۳ خطای فیزیکی مانع رسیدن به دقت ایده‌آل هستند:
+</p>
+<ol>
+  <li><strong>انحراف زاویه پرتو با شیشه (Planar Tilt / Pitch & Roll):</strong> لایدار یک تیغه دو بعدی است. اگر سنسور حتی ۰.۵ درجه نسبت به صفحه مانیتور شیب داشته باشد، پرتو در یک گوشه در فاصله ۵ میلی‌متری از سطح شیشه حرکت می‌کند و در گوشه مخالف در فاصله ۳۵ میلی‌متری. در نتیجه در بخش‌هایی از مانیتور به جای نوک انگشت، بند دوم یا پشت دست دیده می‌شود که آفست هندسی ایجاد می‌کند.</li>
+  <li><strong>آفست نقطه لمس در حین کالیبراسیون:</strong> وقتی در کالیبراسیون ۴ نقطه یا ۹ نقطه تارگت‌ها را لمس می‌کنید، سیستم مرکز توده دست را ثبت می‌کند. اختلاف فاصله بین نوک انگشت واقعی چسبیده به شیشه تا مرکز ثقل خوشه لایدار (حدود ۱۵ الی ۳۰ میلی‌متر) مستقیماً به عنوان خطای دائم در هوموگرافی ذخیره می‌شود.</li>
+  <li><strong>شکست نور و بازتاب سطحی شیشه (Multipath Reflection):</strong> پرتو لیزر در برخورد مایل با شیشه و قاب مانیتور بازتاب پیدا کرده و نقاط غیرواقعی پشت مرز شیشه تولید می‌کند.</li>
+</ol>
+
+<h2>۵. تحلیل ابعاد بسیار بزرگ (نمایشگرهای ۱۰۰ اینچ، پروژکتور و استیج)</h2>
+<p>
+تست فعلی شما روی مانیتور ۳۲ اینچ است. با بزرگ شدن ابعاد و دور شدن سنسور از نقاط لمس، فیزیک نوری لایدار با پدیده <strong>واگرایی زاویه‌ای پرتوها (Beam Divergence)</strong> روبه‌رو می‌شود:
+</p>
+
+<table dir="rtl">
+  <thead>
+    <tr>
+      <th>پارامتر مقایسه‌ای</th>
+      <th>مانیتور ۳۲ اینچ (فاصله ۰.۷ متر)</th>
+      <th>دیوار تعاملی (فاصله ۲.۵ متر)</th>
+      <th>استیج بزرگ (فاصله ۴.۵ متر)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>فاصله فیزیکی بین دو پرتو مجاور</strong></td>
+      <td><strong>~ ۱۰ میلی‌متر (۱ سانتی‌متر)</strong></td>
+      <td><strong>~ ۳۵ میلی‌متر (۳.۵ سانتی‌متر)</strong></td>
+      <td><strong>~ ۶۳ میلی‌متر (۶.۳ سانتی‌متر)</strong></td>
+    </tr>
+    <tr>
+      <td><strong>پرتوهای برخوردی به یک انگشت (۱.۵cm)</strong></td>
+      <td>۱ الی ۲ پرتو</td>
+      <td><span class="badge badge-red">۰ پرتو (انگشت گم می‌شود!)</span></td>
+      <td><span class="badge badge-red">۰ پرتو</span></td>
+    </tr>
+    <tr>
+      <td><strong>پرتوهای برخوردی به کل دست (۸cm)</strong></td>
+      <td>۷ الی ۱۰ پرتو</td>
+      <td>۲ الی ۳ پرتو</td>
+      <td>۱ الی ۲ پرتو</td>
+    </tr>
+    <tr>
+      <td><strong>وضعیت کارکرد DBSCAN (Eps=80mm, Min=3)</strong></td>
+      <td><span class="badge badge-green">عالی و متراکم</span></td>
+      <td><span class="badge badge-yellow">بحرانی (مرز رد شدن خوشه)</span></td>
+      <td><span class="badge badge-red">غیرفعال (همه به عنوان نویز حذف می‌شوند)</span></td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout-warning">
+  <strong>نتیجه‌گیری قطعی برای ابعاد بزرگ:</strong> در فاصله‌های بیش از ۲.۵ متر، ردیابی نوک انگشت با لایدار تک‌خطی ۱۰ هرتز از نظر قوانین فیزیک غیرممکن است؛ زیرا فاصله پرتوها از عرض انگشت بیشتر می‌شود. در ابعاد بزرگ، تعامل باید مبتنی بر کل دست، مشت یا کف دست تنظیم گردد و پارامترهای خوشه‌بندی باید به تناسب فاصله گسترش یابند.
+</div>
+
+<h2>۶. جدول پیشنهادات بهینه‌سازی و نقشه راه اصلاحی</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>بخش</th>
+      <th>تنظیم فعلی</th>
+      <th>مقدار پیشنهادی</th>
+      <th>نتیجه عملیاتی و اثر مستقیم</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>تایم‌اوت حذف ترک</strong></td>
+      <td><code>lost_timeout_sec: 0.15</code></td>
+      <td><strong><code>0.35 - 0.45</code> ثانیه</strong></td>
+      <td>جلوگیری از مرگ ترک با افت ۱ یا ۲ فریم؛ حذف قطعی و وصل مکرر موس</td>
+    </tr>
+    <tr>
+      <td><strong>فریم‌های تاییدیه</strong></td>
+      <td><code>confirmation_frames: 2</code></td>
+      <td><strong><code>1</code> فریم</strong></td>
+      <td>کاهش ۲۰۰ میلی‌ثانیه لگ اولیه؛ پاسخ‌دهی آنی به محض لمس صفحه</td>
+    </tr>
+    <tr>
+      <td><strong>حداقل نقاط خوشه</strong></td>
+      <td><code>min_cluster_points: 3</code></td>
+      <td><strong><code>2</code> نقطه</strong></td>
+      <td>شناسایی پایدار دست‌های لاغر و موقعیت‌های دورتر در حاشیه‌های مانیتور</td>
+    </tr>
+    <tr>
+      <td><strong>شعاع خوشه‌بندی BFS</strong></td>
+      <td><code>cluster_distance_m: 0.25</code></td>
+      <td><strong><code>0.08 - 0.10</code> متر</strong></td>
+      <td>جلوگیری از اتصال فاجعه‌بار دست به چارچوب مانیتور در زمان خاموشی DBSCAN</td>
+    </tr>
+    <tr>
+      <td><strong>سیم‌کشی Predictor</strong></td>
+      <td>بدون اتصال به Pointer</td>
+      <td><strong>اتصال <code>pred_norm_x</code> به <code>pointer.py</code></strong></td>
+      <td>جبران حدود ۳۰ الی ۵۰ میلی‌ثانیه تأخیر بصری حرکت مکان‌نما</td>
+    </tr>
+  </tbody>
+</table>
+
+<br>
+<p style="text-align: center; color: #718096; font-size: 8.5pt;">پایان گزارش فنی معماری سیستم LidarStage &mdash; نگارش اختصاصی تیم هوش مصنوعی مهندسی</p>
+
+</body>
+</html>

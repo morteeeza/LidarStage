@@ -1,9 +1,28 @@
 """
 LidarStage - Pure 4-Tier Geometric Pipeline & Coordinate Transforms
-Transforms raw polar LiDAR points into physical exhibition Stage XY coordinates (meters),
-applies intrinsic SensorMaster hardware calibration, single physical mount transform (sensor_yaw_deg),
-background subtraction, and projective DLT Homography (+ local grid warp) to normalized [0..1]
-and physical millimeter exhibition coordinates.
+
+COORDINATE FRAMES & CONVENTIONS:
+1. Polar Frame (r, theta):
+   - r: Distance in meters (converted from raw mm).
+   - theta: Angle in degrees [0.0, 360.0). Standard scan direction is CCW or CW,
+     normalized by SensorMaster. 0 deg is typically front-facing optical axis.
+2. Sensor Cartesian Frame (raw_x, raw_y):
+   - Origin: LiDAR optical spinning center (0, 0, 0).
+   - Units: meters.
+   - raw_x = r * cos(theta), raw_y = r * sin(theta), adjusted for intrinsic flips and offsets.
+3. Stage Physical Frame (stage_x, stage_y):
+   - Origin: Center of the physical display surface (0, 0).
+   - Units: physical meters.
+   - Orientation: +X points rightwards across display, +Y points upwards (+Z away from display surface).
+   - Transform: Rigid body 2D rotation by sensor_yaw_deg + translation (mount_x, mount_y).
+4. Normalized Display Frame (norm_x, norm_y):
+   - Origin: Top-Left corner of screen/projection surface (0.0, 0.0).
+   - Range: [0.0, 1.0] across display width (u) and display height (v).
+   - Bottom-Right corner: (1.0, 1.0).
+   - Transform: 3x3 Direct Linear Transformation (DLT) Projective Homography + optional IDW grid warp.
+5. Screen Pixel Frame (px, py):
+   - Origin: (0, 0) top-left screen pixel.
+   - Range: [0..resolution_width - 1] x [0..resolution_height - 1].
 """
 
 from dataclasses import dataclass
@@ -36,8 +55,8 @@ class StagePoint:
     intensity: int
     inside_zone: bool
     # Derived & Physical coordinates
-    stage_x: float = 0.0
-    stage_y: float = 0.0
+    stage_x: Optional[float] = None
+    stage_y: Optional[float] = None
     mm_x: float = 0.0
     mm_y: float = 0.0
     pixel_x: int = 0
@@ -49,9 +68,9 @@ class StagePoint:
     pre_manual_norm_y: float = 0.0
 
     def __post_init__(self):
-        if self.stage_x == 0.0 and self.x != 0.0:
+        if self.stage_x is None:
             self.stage_x = self.x
-        if self.stage_y == 0.0 and self.y != 0.0:
+        if self.stage_y is None:
             self.stage_y = self.y
 
 
@@ -82,6 +101,18 @@ class StagePipeline:
         self.background_model = background_model
         self.local_warp = local_warp
         self.manual_grid = manual_grid
+        self.last_filter_stats: Dict[str, int] = {
+            "raw_count": 0,
+            "rejected_invalid": 0,
+            "rejected_distance": 0,
+            "rejected_intensity": 0,
+            "rejected_near_noise": 0,
+            "rejected_angular_roi": 0,
+            "rejected_continuity": 0,
+            "rejected_background": 0,
+            "rejected_outside_zone": 0,
+            "valid_count": 0,
+        }
         self._precompute_transforms()
 
     def update_configs(
@@ -193,7 +224,8 @@ class StagePipeline:
         self,
         raw_points: List[RawPoint],
         is_calibrating: bool = False,
-        arrival_mono: Optional[float] = None
+        arrival_mono: Optional[float] = None,
+        drop_background: bool = True
     ) -> List[StagePoint]:
         """
         Processes a raw LiDAR point frame through the strict 4-tier pipeline.
@@ -227,16 +259,50 @@ class StagePipeline:
 
         use_homography = self.has_homography and not is_calibrating
 
+        stats = {
+            "raw_count": len(raw_points),
+            "rejected_invalid": 0,
+            "rejected_distance": 0,
+            "rejected_intensity": 0,
+            "rejected_near_noise": 0,
+            "rejected_angular_roi": 0,
+            "rejected_continuity": 0,
+            "rejected_background": 0,
+            "rejected_outside_zone": 0,
+            "valid_count": 0,
+        }
+
+        cal_off_x_norm = getattr(self.cal, "calibration_offset_x_mm", 0.0) / self.disp_w_mm
+        cal_off_y_norm = getattr(self.cal, "calibration_offset_y_mm", 0.0) / self.disp_h_mm
+
+        last_valid_dist_m: Optional[float] = None
+
         for pt in raw_points:
             # ----------------------------------------------------------------
             # Tier 1: Raw Polar Filter
             # ----------------------------------------------------------------
-            if pt.distance <= 0 or pt.distance < min_dist_mm or pt.distance > max_dist_mm:
+            if pt.distance <= 0:
+                stats["rejected_invalid"] += 1
+                continue
+            if pt.distance < min_dist_mm or pt.distance > max_dist_mm:
+                stats["rejected_distance"] += 1
                 continue
             if pt.intensity < min_int:
+                stats["rejected_intensity"] += 1
                 continue
             if getattr(self.flt, "near_noise_filter", True) and pt.distance < 30:
+                stats["rejected_near_noise"] += 1
                 continue
+
+            # Optional Angular ROI filtering
+            if getattr(self.flt, "enable_angular_roi", False):
+                amin = getattr(self.flt, "angle_min_deg", 0.0) % 360.0
+                amax = getattr(self.flt, "angle_max_deg", 360.0) % 360.0
+                ang = pt.angle % 360.0
+                in_roi = (amin <= ang <= amax) if amin <= amax else (ang >= amin or ang <= amax)
+                if not in_roi:
+                    stats["rejected_angular_roi"] += 1
+                    continue
 
             # ----------------------------------------------------------------
             # Tier 2: Intrinsic Sensor Master Calibration
@@ -244,10 +310,17 @@ class StagePipeline:
             dist_m, cal_angle = self.sensor_master.apply_polar(pt.distance, pt.angle)
             raw_x, raw_y = self.sensor_master.to_cartesian(dist_m, cal_angle)
 
+            # Optional Distance Continuity Filter
+            if getattr(self.flt, "enable_distance_continuity_filter", False) and last_valid_dist_m is not None:
+                max_jump = getattr(self.flt, "max_distance_jump_m", 0.5)
+                if abs(dist_m - last_valid_dist_m) > max_jump:
+                    stats["rejected_continuity"] += 1
+                    continue
+            last_valid_dist_m = dist_m
+
             # ----------------------------------------------------------------
             # Tier 3: Mount Transform -> Physical Stage XY (meters)
             # ----------------------------------------------------------------
-            # Unified rigid body transform: ALWAYS identical in calibration and live tracking
             stage_x = raw_x * self.cos_yaw - raw_y * self.sin_yaw + self.sensor_mount_x
             stage_y = raw_x * self.sin_yaw + raw_y * self.cos_yaw + self.sensor_mount_y
 
@@ -255,6 +328,10 @@ class StagePipeline:
             is_bg = False
             if self.background_model and self.background_model.is_calibrated:
                 is_bg = self.background_model.is_static(dist_m, cal_angle)
+            if is_bg:
+                stats["rejected_background"] += 1
+                if drop_background and not is_calibrating:
+                    continue
 
             # ----------------------------------------------------------------
             # Precision Interaction Zone Geometric Evaluation (Zero-Feather)
@@ -265,6 +342,9 @@ class StagePipeline:
                 dx = stage_x - circle_cx
                 dy = stage_y - circle_cy
                 in_physical_zone = ((dx * dx + dy * dy) <= circle_r_sq)
+
+            if not in_physical_zone:
+                stats["rejected_outside_zone"] += 1
 
             # ----------------------------------------------------------------
             # Tier 4: Homography & Projection -> Normalized [0..1], mm, Pixels
@@ -289,12 +369,10 @@ class StagePipeline:
                     # Apply continuous manual precision grid correction
                     if self.manual_grid is not None and getattr(self.manual_grid, "is_active_for_pipeline", lambda: False)():
                         u, v = self.manual_grid.apply(u, v, self.disp_w_mm, self.disp_h_mm)
-                        if abs(u - pre_u) > 0.001 or abs(v - pre_v) > 0.001:
-                            logger.debug(
-                                "[Pipeline ManualGrid] pre=(%.4f,%.4f) post=(%.4f,%.4f) delta_mm=(%.1f,%.1f)",
-                                pre_u, pre_v, u, v,
-                                (u - pre_u) * self.disp_w_mm, (v - pre_v) * self.disp_h_mm
-                            )
+
+                    # Apply explicit physical calibration offsets if present
+                    u += cal_off_x_norm
+                    v += cal_off_y_norm
 
                     norm_x = max(0.0, min(1.0, u))
                     norm_y = max(0.0, min(1.0, v))
@@ -310,9 +388,6 @@ class StagePipeline:
                 inside = in_physical_zone
                 if self.cal.zone_shape == "RECTANGLE":
                     u = (stage_x - min_zx) / self.zone_w
-                    # In stage coords, +Y is UP (top) and -Y is DOWN (bottom).
-                    # In screen coords, v=0 is TOP and v=1 is BOTTOM.
-                    # As stage_y increases (moves up), v must decrease towards 0.
                     v = (max_zy - stage_y) / self.zone_h
                 else:
                     u = (stage_x - (circle_cx - self.cal.circle_radius)) / self.zone_w
@@ -323,10 +398,16 @@ class StagePipeline:
                 if not is_calibrating and self.manual_grid is not None and getattr(self.manual_grid, "is_active_for_pipeline", lambda: False)():
                     u, v = self.manual_grid.apply(u, v, self.disp_w_mm, self.disp_h_mm)
 
+                u += cal_off_x_norm
+                v += cal_off_y_norm
+
                 norm_x = max(0.0, min(1.0, u))
                 norm_y = max(0.0, min(1.0, v))
                 pre_manual_norm_x = max(0.0, min(1.0, pre_u))
                 pre_manual_norm_y = max(0.0, min(1.0, pre_v))
+
+            if inside and not is_bg:
+                stats["valid_count"] += 1
 
             # Wall physical mm & screen pixel coordinates
             mm_x = round(norm_x * self.disp_w_mm, 2)
@@ -358,4 +439,5 @@ class StagePipeline:
                 pre_manual_norm_y=round(pre_manual_norm_y, 4)
             ))
 
+        self.last_filter_stats = stats
         return stage_points

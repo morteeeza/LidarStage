@@ -147,6 +147,36 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
             ctx.fill();
           }
 
+          // Forward Motion Predictor Vector & Reticle
+          if (track.pred_norm_x !== undefined && track.pred_norm_y !== undefined) {
+            const px = track.pred_norm_x * w;
+            const py = track.pred_norm_y * h;
+            const distPx = Math.hypot(px - tx, py - ty);
+
+            if (distPx > 1.5) {
+              ctx.setLineDash([4, 3]);
+              ctx.strokeStyle = 'rgba(0, 229, 255, 0.7)';
+              ctx.lineWidth = 1.8;
+              ctx.beginPath();
+              ctx.moveTo(tx, ty);
+              ctx.lineTo(px, py);
+              ctx.stroke();
+              ctx.setLineDash([]);
+
+              // Forward predicted reticle
+              ctx.beginPath();
+              ctx.arc(px, py, 5, 0, Math.PI * 2);
+              ctx.strokeStyle = '#00e5ff';
+              ctx.lineWidth = 1.5;
+              ctx.stroke();
+
+              ctx.beginPath();
+              ctx.arc(px, py, 2, 0, Math.PI * 2);
+              ctx.fillStyle = '#00e5ff';
+              ctx.fill();
+            }
+          }
+
           // Debug Tag if enabled
           if (showDebug) {
             ctx.fillStyle = 'rgba(10, 15, 25, 0.85)';
@@ -243,26 +273,48 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
       const manualGrid = state?.manual_grid;
       if (manualGrid && manualGrid.points && manualGrid.points.length === 20 && (manualGrid.live_test || showGrid)) {
         const activePt = manualGrid.active_point;
+        const stabProgress = manualGrid.stability?.progress || 0;
         manualGrid.points.forEach((pt) => {
           const isAct = activePt?.id === pt.id;
+          const isCaptured = pt.captured;
           const px = pt.target_norm_x * w;
           const py = pt.target_norm_y * h;
 
-          ctx.strokeStyle = isAct ? '#00e5ff' : 'rgba(255, 255, 255, 0.25)';
-          ctx.lineWidth = isAct ? 2.5 : 1;
+          // Target circle color: Active=Cyan, Captured=Emerald, Default=Dim Slate
+          ctx.strokeStyle = isAct ? '#00e5ff' : isCaptured ? '#10b981' : 'rgba(255, 255, 255, 0.25)';
+          ctx.lineWidth = isAct ? 2.5 : isCaptured ? 2 : 1;
           ctx.beginPath();
-          ctx.arc(px, py, isAct ? 22 : 12, 0, Math.PI * 2);
+          ctx.arc(px, py, isAct ? 22 : 14, 0, Math.PI * 2);
           ctx.stroke();
 
+          // Crosshair lines
           ctx.beginPath();
-          ctx.moveTo(px - 14, py); ctx.lineTo(px + 14, py);
-          ctx.moveTo(px, py - 14); ctx.lineTo(px, py + 14);
+          ctx.moveTo(px - (isAct ? 16 : 10), py); ctx.lineTo(px + (isAct ? 16 : 10), py);
+          ctx.moveTo(px, py - (isAct ? 16 : 10)); ctx.lineTo(px, py + (isAct ? 16 : 10));
           ctx.stroke();
 
-          ctx.font = isAct ? 'bold 11px sans-serif' : '9px sans-serif';
-          ctx.fillStyle = isAct ? '#00e5ff' : 'rgba(255, 255, 255, 0.5)';
+          // Stability progress ring around active target
+          if (isAct && stabProgress > 0) {
+            ctx.beginPath();
+            ctx.arc(px, py, 28, -Math.PI / 2, -Math.PI / 2 + stabProgress * Math.PI * 2);
+            ctx.strokeStyle = '#10b981';
+            ctx.lineWidth = 3.5;
+            ctx.stroke();
+          }
+
+          // Active target inner glowing dot
+          if (isAct) {
+            ctx.beginPath();
+            ctx.arc(px, py, 4, 0, Math.PI * 2);
+            ctx.fillStyle = '#00e5ff';
+            ctx.fill();
+          }
+
+          // Number & captured badge
+          ctx.font = isAct ? 'bold 12px sans-serif' : '10px sans-serif';
+          ctx.fillStyle = isAct ? '#00e5ff' : isCaptured ? '#10b981' : 'rgba(255, 255, 255, 0.5)';
           ctx.textAlign = 'center';
-          ctx.fillText(`${pt.id}`, px, py - (isAct ? 26 : 16));
+          ctx.fillText(isCaptured ? `${pt.id} ✓` : `${pt.id}`, px, py - (isAct ? 30 : 18));
         });
       }
 
@@ -274,8 +326,39 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
     return () => cancelAnimationFrame(animationFrameId);
   }, [state, showGrid, showZone, showTrails, showDebug, backgroundColor, isCalibrating, calSession]);
 
+  // Fullscreen toggle on 'f' or double click in standalone display mode
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'f' || e.key === 'F') {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen().catch(() => {});
+        } else {
+          document.exitFullscreen().catch(() => {});
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', backgroundColor }}>
+    <div
+      onDoubleClick={() => {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen().catch(() => {});
+        } else {
+          document.exitFullscreen().catch(() => {});
+        }
+      }}
+      style={{
+        position: 'relative',
+        width: '100%',
+        height: '100%',
+        overflow: 'hidden',
+        backgroundColor,
+        cursor: isCalibrating ? 'none' : 'default',
+      }}
+    >
       <canvas
         ref={canvasRef}
         style={{

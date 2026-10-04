@@ -2545,6 +2545,73 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {/* Bounded Forward Latency Predictor */}
+                  <div style={{ padding: '10px 12px', backgroundColor: 'rgba(0, 229, 255, 0.07)', border: '1px solid rgba(0, 229, 255, 0.25)', borderRadius: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12, color: '#fff' }}>
+                      <input
+                        type="checkbox"
+                        checked={!!tracker.prediction_enabled}
+                        onChange={(e) => updateTracker('prediction_enabled', e.target.checked)}
+                        style={{ width: 16, height: 16, accentColor: 'var(--accent-cyan)', cursor: 'pointer' }}
+                      />
+                      <span>Forward Motion Predictor
+                        <span style={{ fontSize: 10, color: 'var(--accent-cyan)', marginLeft: 6 }}>(Latency Compensation)</span>
+                      </span>
+                    </label>
+                    <span style={{ fontSize: 10, color: 'var(--text-secondary)' }}>
+                      Bounded velocity-based forward extrapolation to compensate for sensor-to-display visual lag.
+                    </span>
+                    {!!tracker.prediction_enabled && (
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+                        <div>
+                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Horizon (ms)</label>
+                          <input
+                            type="number"
+                            min="5"
+                            max="150"
+                            step="5"
+                            value={Math.round(tracker.prediction_horizon_ms ?? 30)}
+                            onChange={(e) => updateTracker('prediction_horizon_ms', parseFloat(e.target.value) || 30)}
+                            style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
+                          />
+                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                            Lookahead time
+                          </span>
+                        </div>
+                        <div>
+                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Max Clamp (mm)</label>
+                          <input
+                            type="number"
+                            min="10"
+                            max="150"
+                            step="5"
+                            value={Math.round(tracker.max_predict_displacement_mm ?? 35)}
+                            onChange={(e) => updateTracker('max_predict_displacement_mm', parseFloat(e.target.value) || 35)}
+                            style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
+                          />
+                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                            Overshoot guard
+                          </span>
+                        </div>
+                        <div>
+                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Deadband (cm/s)</label>
+                          <input
+                            type="number"
+                            min="1"
+                            max="50"
+                            step="1"
+                            value={Math.round((tracker.prediction_velocity_deadband_mps ?? 0.06) * 100)}
+                            onChange={(e) => updateTracker('prediction_velocity_deadband_mps', (parseFloat(e.target.value) || 6) / 100)}
+                            style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
+                          />
+                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
+                            Rest deadband
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 

@@ -669,6 +669,181 @@ class TestCalibrationEngine(unittest.TestCase):
         self.assertGreater(cal.zone_revision, rev_before)
         self.assertGreater(len(warnings), 0)
 
+    def test_leave_one_out_cross_validation(self):
+        """Verify evaluate_loocv computes honest holdout error across fitting points."""
+        from backend.calibration import evaluate_loocv, compute_homography_dlt
+
+        # Generate 6 clean projective points
+        src = np.array([
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+            [0.0, -1.0],
+            [0.0, 1.0]
+        ], dtype=np.float64)
+
+        # True mapping: scale by 0.4 and shift by (0.5, 0.5)
+        dst = src * 0.4 + 0.5
+
+        mean_err, p95_err, max_err = evaluate_loocv(src, dst, display_width_mm=2000.0, display_height_mm=1125.0)
+
+        # On exact noise-free projective mapping, LOOCV holdout error should be sub-millimeter (< 0.1 mm)
+        self.assertLess(mean_err, 0.5)
+        self.assertLess(max_err, 1.0)
+
+        # Under 6 points (< 6), LOOCV safely returns 0.0 (minimal/underdetermined for cross-validation)
+        mean_5pt, _, _ = evaluate_loocv(src[:5], dst[:5], 2000.0, 1125.0)
+        self.assertEqual(mean_5pt, 0.0)
+
+    def test_accumulator_velocity_rejection(self):
+        """Verify that hand velocity > 0.05 m/s rejects lock, while steady hand (< 0.05 m/s) locks in 500ms."""
+        from backend.calibration import MultiFrameSampleAccumulator
+        acc = MultiFrameSampleAccumulator(
+            required_duration_sec=0.5,
+            min_samples=6,
+            max_velocity_mps=0.05
+        )
+
+        t0 = 100.0
+        # 1. Feed fast-moving hand: moving at 0.15 m/s (150 mm/s)
+        for i in range(10):
+            # 15mm per 100ms = 0.15 m/s
+            acc.feed(0.10 + i * 0.015, 0.20, now=t0 + i * 0.10)
+
+        self.assertFalse(acc.is_stable)
+        self.assertFalse(acc.is_velocity_stable)
+        self.assertGreater(acc.velocity_mps, 0.05)
+        self.assertIn(acc.phase, ("MOVING_TOO_FAST", "SPREAD_TOO_LARGE"))
+
+        # 2. Reset and feed steady hand: speed ~0.01 m/s (10 mm/s), dispersion < 5mm
+        acc.reset()
+        t1 = 200.0
+        for i in range(15):
+            acc.feed(0.50 + ((i % 2) * 0.001), 0.30 - ((i % 2) * 0.001), now=t1 + i * 0.08)
+
+        self.assertTrue(acc.is_velocity_stable)
+        self.assertLess(acc.velocity_mps, 0.05)
+        self.assertTrue(acc.is_stable)
+        self.assertEqual(acc.phase, "STABLE_LOCKED")
+
+    def test_9_point_with_validation_targets(self):
+        """Verify 9_POINT_VAL produces 9 fitting points + 4 independent quadrant validation points."""
+        session = CalibrationSession()
+        session.start(mode="9_POINT_VAL")
+
+        self.assertEqual(len(session.points), 13)
+        fit_pts = [p for p in session.points if not p.is_validation]
+        val_pts = [p for p in session.points if p.is_validation]
+        self.assertEqual(len(fit_pts), 9)
+        self.assertEqual(len(val_pts), 4)
+
+        # First 9 are fitting points
+        for p in fit_pts:
+            self.assertFalse(p.is_validation)
+
+        # Last 4 are validation points
+        for p in val_pts:
+            self.assertTrue(p.is_validation)
+            self.assertIn("Validation", p.name)
+
+    def test_profile_sensor_transform_and_monitor_metadata(self):
+        """Verify flip_x, flip_y, and monitor_id/name are preserved and checked in ProfileManager."""
+        from backend.calibration import compute_setup_fingerprint
+
+        # Test fingerprint uniqueness when flip_x toggles
+        fp_normal = compute_setup_fingerprint(flip_x=False, flip_y=False)
+        fp_flipped = compute_setup_fingerprint(flip_x=True, flip_y=False)
+        self.assertNotEqual(fp_normal, fp_flipped)
+
+        session = CalibrationSession()
+        session.start(mode="4_POINT")
+        for p in session.points:
+            session.capture_current_point(manual_x=p.norm_x * 2.0, manual_y=p.norm_y * 1.0)
+
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            pm = ProfileManager(profiles_dir=tmp_dir)
+            sensor_placement = {"sensor_x_m": 0.0, "sensor_y_m": 0.0, "flip_x": True, "flip_y": False}
+            extra_meta = {"monitor_id": 1, "monitor_name": "\\\\.\\DISPLAY2"}
+
+            pm.save_profile("TestFlipProfile", session, sensor_placement=sensor_placement, extra_metadata=extra_meta)
+            loaded = pm.load_profile("TestFlipProfile")
+
+            self.assertIsNotNone(loaded)
+            self.assertIn("sensor_transform", loaded)
+            self.assertTrue(loaded["sensor_transform"]["flip_x"])
+            self.assertFalse(loaded["sensor_transform"]["flip_y"])
+            self.assertEqual(loaded["display"]["monitor_id"], 1)
+            self.assertEqual(loaded["display"]["monitor_name"], "\\\\.\\DISPLAY2")
+
+            # compare_setup should warn if hardware flip_x differs
+            warnings = pm.compare_setup(
+                profile_data=loaded,
+                current_display={"monitor_name": "\\\\.\\DISPLAY2"},
+                current_sensor={"flip_x": False, "flip_y": False}
+            )
+            self.assertTrue(any("Hardware inversion mismatch" in w for w in warnings))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_ransac_outlier_rejection_in_compute_transformation(self):
+        """Verify RANSAC is properly invoked when an outlier exists in N >= 5 points."""
+        session = CalibrationSession()
+        session.start(
+            mode="9_POINT",
+            res_width=1920,
+            res_height=1080,
+            display_width_mm=2000.0,
+            display_height_mm=1125.0
+        )
+
+        disp_w = 2.0
+        disp_h = 1.125
+        # Feed 9 points: 8 points perfectly accurate, point 4 (Center) injected with 150mm outlier
+        for i, pt in enumerate(session.points):
+            stage_x = (pt.norm_x - 0.5) * disp_w
+            stage_y = (0.5 - pt.norm_y) * disp_h
+            if i == 4:  # Center point outlier
+                stage_x += 0.150  # 150mm offset
+                stage_y += 0.150
+            session.capture_current_point(manual_x=stage_x, manual_y=stage_y)
+
+        self.assertTrue(session.is_completed)
+        metrics = session.metrics
+        # Verify inlier detection in error map: point 4 must be flagged as non-inlier
+        center_entry = [em for em in metrics.error_map if em["id"] == session.points[4].id][0]
+        self.assertFalse(center_entry["is_inlier"])
+        # And other points should be inliers
+        corner_entry = [em for em in metrics.error_map if em["id"] == session.points[0].id][0]
+        self.assertTrue(corner_entry["is_inlier"])
+
+    def test_4_point_affine_loocv_outlier_warning(self):
+        """Verify 4-point setup runs affine LOOCV and flags suspicious corner outlier."""
+        session = CalibrationSession()
+        session.start(mode="4_POINT", res_width=1920, res_height=1080, display_width_mm=2000.0, display_height_mm=1125.0)
+
+        # 3 clean corners, 1 severely distorted corner (Bottom-Left shifted by 25cm)
+        session.capture_current_point(manual_x=-0.85, manual_y=0.45)   # TL
+        session.capture_current_point(manual_x=0.85, manual_y=0.45)    # TR
+        session.capture_current_point(manual_x=0.85, manual_y=-0.45)   # BR
+        session.capture_current_point(manual_x=-0.60, manual_y=-0.25)  # BL (25cm off)
+
+        metrics = session.metrics
+        self.assertTrue(len(metrics.warning) > 0)
+        self.assertIn("4-point setup", metrics.warning)
+
+    def test_pixel_to_mm_scale_alignment(self):
+        """Verify scale alignment between res_width - 1 pixel domain and display_width_mm."""
+        session = CalibrationSession()
+        session.start(mode="4_POINT", res_width=1920, res_height=1080, display_width_mm=2000.0, display_height_mm=1125.0)
+
+        mm_per_px_x = session.display_width_mm / max(1, session.res_width - 1)
+        # 1 pixel step in screen coordinates must exactly equal mm_per_px_x
+        full_span_px = session.res_width - 1
+        full_span_mm = full_span_px * mm_per_px_x
+        self.assertAlmostEqual(full_span_mm, session.display_width_mm, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,9 @@ class TestOutputs(unittest.TestCase):
         )
         self.dispatcher = OutputDispatcher(self.cfg)
 
+    def tearDown(self):
+        self.dispatcher.close()
+
     def test_udp_dispatch(self):
         # Setup local UDP listener
         received_packets = []

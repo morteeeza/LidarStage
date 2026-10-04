@@ -94,6 +94,10 @@ export interface TrackerConfig {
   adaptive_deadzone_enabled?: boolean;
   deadzone_base_m?: number;
   deadzone_velocity_scale?: number;
+  prediction_enabled?: boolean;
+  prediction_horizon_ms?: number;
+  max_predict_displacement_mm?: number;
+  prediction_velocity_deadband_mps?: number;
 }
 
 export interface OutputConfig {
@@ -105,6 +109,7 @@ export interface OutputConfig {
   udp_host: string;
   udp_port: number;
   mouse_enabled: boolean;
+  mouse_dry_run?: boolean;
   mouse_track_id: number | null;
   mouse_screen_width: number;
   mouse_screen_height: number;
@@ -123,8 +128,26 @@ export interface AppConfig {
   outputs: OutputConfig;
 }
 
+export interface FilterStats {
+  raw_count: number;
+  rejected_invalid: number;
+  rejected_distance: number;
+  rejected_intensity: number;
+  rejected_near_noise: number;
+  rejected_angular_roi: number;
+  rejected_continuity: number;
+  rejected_background: number;
+  rejected_outside_zone: number;
+  valid_count: number;
+}
+
 export interface TrackData {
   id: number;
+  logical_id?: number;
+  raw_x?: number;
+  raw_y?: number;
+  raw_norm_x?: number;
+  raw_norm_y?: number;
   x: number;
   y: number;
   norm_x: number;
@@ -132,13 +155,18 @@ export interface TrackData {
   vx: number;
   vy: number;
   speed: number;
+  confidence?: number;
   point_count: number;
   radius: number;
-  state: 'NEW' | 'ACTIVE' | 'LOST';
+  state: 'NEW' | 'CONFIRMING' | 'ACTIVE' | 'PREDICTED' | 'LOST' | 'ENDED';
   age_frames: number;
   dwell_time_sec: number;
   triggered: boolean;
   trail: [number, number][];
+  pred_x?: number;
+  pred_y?: number;
+  pred_norm_x?: number;
+  pred_norm_y?: number;
 }
 
 export interface ZoneData {
@@ -164,6 +192,8 @@ export interface CalibrationPointData {
   captured: boolean;
   captured_sensor_x: number;
   captured_sensor_y: number;
+  captured_stage_x?: number;
+  captured_stage_y?: number;
   pixel_error: number;
   physical_error_mm: number;
   is_validation: boolean;
@@ -180,6 +210,9 @@ export interface CalibrationMetricsData {
   max_physical_error_mm: number;
   rms_physical_error_mm?: number;
   validation_pixel_error: number;
+  loocv_mean_mm?: number;
+  loocv_p95_mm?: number;
+  loocv_max_mm?: number;
   quality: 'EXCELLENT' | 'GOOD' | 'NEEDS_REVIEW' | 'FAILED' | 'PENDING';
   passed: boolean;
   failure_reason: string;
@@ -227,9 +260,14 @@ export interface CalibrationSessionState {
   dispersion_mm?: number;
   dispersion_threshold_mm?: number;
   dispersion_quality?: 'EXCELLENT' | 'GOOD' | 'UNSTABLE';
-  phase?: 'WAITING_FOR_HAND' | 'ACCUMULATING' | 'STABLE_LOCKED';
+  velocity_mps?: number;
+  max_velocity_mps?: number;
+  is_velocity_stable?: boolean;
+  phase?: 'WAITING_FOR_HAND' | 'ACCUMULATING' | 'STABLE_LOCKED' | 'MOVING_TOO_FAST' | 'SPREAD_TOO_LARGE';
   recent_samples?: [number, number][];
   display: {
+    monitor_id?: number;
+    monitor_name?: string;
     width_mm: number;
     height_mm: number;
     res_width: number;
@@ -265,6 +303,10 @@ export interface ManualGridPointData {
   sample_mm_y: number;
   dx_mm: number;
   dy_mm: number;
+  auto_dx_mm?: number;
+  auto_dy_mm?: number;
+  residual_error_mm?: number;
+  raw_offset_mm?: number;
   sample_quality: 'PENDING' | 'EXCELLENT' | 'GOOD' | 'UNSTABLE' | string;
   dispersion_mm: number;
   samples_count: number;
@@ -287,6 +329,10 @@ export interface ManualGridState {
   rows: number;
   step_fine_mm: number;
   step_coarse_mm: number;
+  auto_record_on_stable?: boolean;
+  auto_advance?: boolean;
+  auto_select_nearest?: boolean;
+  last_auto_recorded_id?: number | null;
   display: {
     width_mm: number;
     height_mm: number;
@@ -301,6 +347,9 @@ export interface ManualGridState {
     dispersion_mm: number;
     quality: string;
     phase: string;
+    live_offset_dx_mm?: number;
+    live_offset_dy_mm?: number;
+    live_error_mm?: number;
   };
   points: ManualGridPointData[];
 }
@@ -372,6 +421,9 @@ export interface DiagnosticsData {
   osc_sent: number;
   udp_sent: number;
   mouse_moves: number;
+  mouse_dry_run?: boolean;
+  dry_run?: boolean;
+  reconnects?: number;
   osc_error: string;
   udp_error: string;
 }
@@ -391,6 +443,43 @@ export interface RecordingState {
   is_recording: boolean;
   filename: string;
   frames: number;
+}
+
+export interface LatencyMetricStats {
+  p50: number;
+  p95: number;
+  p99: number;
+  mean: number;
+  min: number;
+  max: number;
+  std: number;
+}
+
+export interface TelemetrySummaryData {
+  total_frames_recorded: number;
+  buffer_frames_analyzed: number;
+  status?: string;
+  pipeline_latency_ms?: LatencyMetricStats;
+  tracker_latency_ms?: LatencyMetricStats;
+  host_total_ms?: LatencyMetricStats;
+  arrival_to_dispatch_ms?: LatencyMetricStats;
+  frame_interval_ms?: LatencyMetricStats;
+  sensor_speed_hz?: LatencyMetricStats;
+  avg_points?: number;
+  avg_clusters?: number;
+  avg_active_tracks?: number;
+}
+
+export interface TouchItemData {
+  id: number;
+  norm_x: number;
+  norm_y: number;
+  pred_norm_x?: number;
+  pred_norm_y?: number;
+  mm_x: number;
+  mm_y: number;
+  state: string;
+  confidence: number;
 }
 
 export interface LidarState {
@@ -419,6 +508,9 @@ export interface LidarState {
   points: [number, number, number, number][]; // [x, y, intensity, inside_zone]
   point_count: number;
   tracks: TrackData[];
+  touches?: TouchItemData[];
+  filter_stats?: FilterStats;
+  telemetry?: TelemetrySummaryData;
   events: EventData[];
   diagnostics: DiagnosticsData;
   recording: RecordingState;

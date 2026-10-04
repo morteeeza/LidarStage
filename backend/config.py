@@ -36,6 +36,7 @@ class DisplayConfig:
     resolution_height: int = 1080
     aspect_ratio: str = "16:9"
     output_monitor_id: int = 0
+    output_monitor_name: str = ""
     window_mode: str = "BORDERLESS"    # "WINDOWED", "BORDERLESS", "FULLSCREEN"
     orientation_deg: int = 0           # 0, 90, 180, 270
     touch_plane_offset_mm: float = 120.0 # Fixed distance of 2D LiDAR scan plane from LED surface
@@ -50,6 +51,7 @@ class DisplayConfig:
         resolution_height: int = 1080,
         aspect_ratio: str = "16:9",
         output_monitor_id: int = 0,
+        output_monitor_name: str = "",
         window_mode: str = "BORDERLESS",
         orientation_deg: int = 0,
         touch_plane_offset_mm: float = 120.0,
@@ -78,6 +80,7 @@ class DisplayConfig:
         self.resolution_height = int(resolution_height)
         self.aspect_ratio = aspect_ratio
         self.output_monitor_id = output_monitor_id
+        self.output_monitor_name = output_monitor_name
         self.window_mode = window_mode
         self.orientation_deg = orientation_deg
         self.touch_plane_offset_mm = touch_plane_offset_mm
@@ -198,6 +201,8 @@ class CalibrationConfig:
     profile_fingerprint: str = ""
     profile_status: str = "VALID"
     zone_revision: int = 1
+    calibration_offset_x_mm: float = 0.0
+    calibration_offset_y_mm: float = 0.0
 
     def normalize_and_validate_zone(self, stage_w: float = 2.0, stage_h: float = 1.125) -> Tuple[bool, List[str]]:
         """
@@ -308,39 +313,70 @@ class FilterConfig:
     max_distance_m: float = 8.0      # Maximum reliable range for DTOF
     min_intensity: int = 15          # Filter low-reflectivity optical noise
     near_noise_filter: bool = True   # Enable near-range spike filter
+    # Extended configurable filters
+    enable_angular_roi: bool = False
+    angle_min_deg: float = 0.0
+    angle_max_deg: float = 360.0
+    enable_distance_continuity_filter: bool = False
+    max_distance_jump_m: float = 0.5
+    max_scan_age_sec: float = 0.40
 
 
 @dataclass
 class TrackerConfig:
-    cluster_distance_m: float = 0.35 # Max distance to join points into a person blob
-    min_cluster_points: int = 4      # Minimum points to form a valid entity
-    max_cluster_radius_m: float = 0.8# Max spatial spread of a single person
+    cluster_distance_m: float = 0.09 # Safe BFS fallback distance (90mm, prevents runaway chaining)
+    min_cluster_points: int = 2      # Minimum points to form a valid entity (2 allows distant hands)
+    
+    # Phase 1: Kalman Filter Control
+    use_kalman_filter: bool = False  # Set True to activate
+    kalman_process_noise: float = 0.8  # sigma_a (m/s²) - process noise for acceleration
+    kalman_measurement_noise: float = 0.006  # sigma_m (meters, 6mm) - sensor measurement noise
+    kalman_adaptive_r: bool = True  # Use cluster spread for dynamic measurement noise
+    
+    # Phase 2: Latency Compensation
+    enable_latency_compensation: bool = False
+    measured_latency_ms: float = 0.0
+    max_extrapolation_ms: float = 150.0
+    min_speed_for_prediction: float = 0.1
+    
+    max_cluster_radius_m: float = 0.35# Max spatial spread of a single hand/wrist entity
     smoothing_factor: float = 0.45   # Exponential filter (0: infinite history, 1: instantaneous)
-    max_missed_frames: int = 5       # Frames to persist track before declaring lost
+    max_missed_frames: int = 4       # Frames to persist track before declaring lost
     association_max_distance_m: float = 0.6  # Max gating distance for track association
     dwell_time_trigger_sec: float = 1.2      # Dwell time to fire trigger event
     jump_threshold_m: float = 0.15           # Max allowed single-frame jump before treating as a new track
     # Hand tracking & touch aggregation
     hand_cluster_merge_distance_m: float = 0.16  # Distance to merge finger clusters into a hand
     finger_cluster_distance_m: float = 0.05      # Fine-grained clustering distance for fingers/features
-    min_hand_points: int = 3                     # Minimum points to form a valid hand cluster
+    min_hand_points: int = 2                     # Minimum points to form a valid hand cluster
     max_hand_spread_m: float = 0.22              # Maximum allowable hand spread/radius
-    hand_touch_mode: str = "FINGERTIP"           # "FINGERTIP" (closest to interaction plane) or "CENTROID"
+    hand_touch_mode: str = "WRIST_CENTROID"      # Primary default: WRIST_CENTROID
     # Multi-touch and Touch Anchors
-    touch_anchor_mode: str = "FINGERTIP"         # "FINGERTIP", "WRIST_CENTROID", "LEADING_EDGE", "FINGERTIP_PROXY"
+    touch_anchor_mode: str = "WRIST_CENTROID"    # Primary default: WRIST_CENTROID
     confirmation_frames: int = 2                 # Number of frames to confirm touch before touch_down
-    lost_timeout_sec: float = 0.25               # Max timeout in seconds before firing touch_up (reduced flicker)
+    lost_timeout_sec: float = 0.35               # 0.35s prevents single-frame sensor drop flickers
+    display_width_mm: float = 2000.0             # Physical display width in mm (synced from DisplayConfig)
+    display_height_mm: float = 1125.0            # Physical display height in mm (synced from DisplayConfig)
     # DBSCAN clustering parameters (Phase 2)
     dbscan_epsilon_m: float = 0.08              # DBSCAN epsilon — neighbourhood radius in meters (80mm)
-    dbscan_min_samples: int = 3                 # DBSCAN minimum cluster size
-    use_dbscan: bool = False                    # Use DBSCAN instead of BFS clustering (enable for better noise rejection)
+    dbscan_min_samples: int = 2                 # DBSCAN minimum cluster size (2 for far-distance hands)
+    use_dbscan: bool = True                     # DBSCAN is the primary and default clustering method
     adaptive_clustering_enabled: bool = False    # Range-dependent adaptive clustering distance
+    # Advanced Centroid Options
+    use_trimmed_mean: bool = False               # Trim extreme outliers before centroid calculation
+    intensity_weighting: bool = False            # Weight points by return intensity
+    min_tracking_confidence: float = 0.25        # Minimum confidence threshold
     # Filtration & Micro-jitter suppression
     filter_type: str = "DEMA"                    # "DEMA", "EMA", "MEDIAN"
     filter_window: int = 5                       # Rolling window for median filter
     adaptive_deadzone_enabled: bool = True       # Velocity-adaptive micro-jitter deadzone
     deadzone_base_m: float = 0.004               # Base deadzone at stationary rest (~4mm)
     deadzone_velocity_scale: float = 0.5         # Deadzone decay factor with velocity
+    # Phase 3 Bounded Latency Predictor
+    prediction_enabled: bool = False             # Bounded forward latency extrapolation
+    prediction_horizon_ms: float = 30.0          # Extrapolation horizon in milliseconds
+    max_predict_displacement_mm: float = 35.0    # Hard displacement cap to prevent visual jumping (35mm)
+    prediction_velocity_deadband_mps: float = 0.06 # Velocity deadband below which prediction is suppressed (6 cm/s)
 
 
 @dataclass
@@ -357,6 +393,7 @@ class OutputConfig:
     udp_format: str = "JSON"
     # Mouse Control (Windows) - Delegated to PointerEngine
     mouse_enabled: bool = False       # Strictly false by default for safety!
+    mouse_dry_run: bool = False       # Safe test / dry-run mode: logs moves without injecting into OS
     mouse_track_id: Optional[int] = None # None = nearest track to center
     mouse_screen_width: int = 1920
     mouse_screen_height: int = 1080
@@ -365,6 +402,9 @@ class OutputConfig:
     mouse_smoothing_factor: float = 0.35
     mouse_dwell_duration_sec: float = 1.0
     mouse_edge_dead_zone_px: int = 20
+    mouse_max_jump_px: float = 600.0  # Configurable jump limit preventing hitching on fast waves
+    mouse_min_confidence: float = 0.25# Suppress pointer injection below this confidence
+    stale_timeout_sec: float = 0.40   # Bounded stale frame timeout aligned with lost_timeout_sec
 
     def __init__(
         self,
@@ -376,6 +416,7 @@ class OutputConfig:
         udp_host: str = "127.0.0.1",
         udp_port: int = 9000,
         mouse_enabled: bool = False,
+        mouse_dry_run: bool = False,
         mouse_track_id: Optional[int] = None,
         mouse_screen_width: int = 1920,
         mouse_screen_height: int = 1080,
@@ -384,14 +425,20 @@ class OutputConfig:
         mouse_smoothing_factor: float = 0.35,
         mouse_dwell_duration_sec: float = 1.0,
         mouse_edge_dead_zone_px: int = 20,
+        mouse_max_jump_px: float = 600.0,
+        mouse_min_confidence: float = 0.25,
+        stale_timeout_sec: float = 0.40,
         osc_ip: Optional[str] = None,
         udp_ip: Optional[str] = None,
-        udp_format: str = "JSON"
+        udp_format: str = "JSON",
+        dry_run: Optional[bool] = None
     ):
         if osc_ip is not None:
             osc_host = osc_ip
         if udp_ip is not None:
             udp_host = udp_ip
+        if dry_run is not None:
+            mouse_dry_run = dry_run
         self.osc_enabled = osc_enabled
         self.osc_host = osc_host
         self.osc_port = osc_port
@@ -401,6 +448,7 @@ class OutputConfig:
         self.udp_port = udp_port
         self.udp_format = udp_format
         self.mouse_enabled = mouse_enabled
+        self.mouse_dry_run = mouse_dry_run
         self.mouse_track_id = mouse_track_id
         self.mouse_screen_width = mouse_screen_width
         self.mouse_screen_height = mouse_screen_height
@@ -409,6 +457,9 @@ class OutputConfig:
         self.mouse_smoothing_factor = mouse_smoothing_factor
         self.mouse_dwell_duration_sec = mouse_dwell_duration_sec
         self.mouse_edge_dead_zone_px = mouse_edge_dead_zone_px
+        self.mouse_max_jump_px = mouse_max_jump_px
+        self.mouse_min_confidence = mouse_min_confidence
+        self.stale_timeout_sec = stale_timeout_sec
 
 
 @dataclass
@@ -421,6 +472,14 @@ class AppConfig:
     filtering: FilterConfig = field(default_factory=FilterConfig)
     tracker: TrackerConfig = field(default_factory=TrackerConfig)
     outputs: OutputConfig = field(default_factory=OutputConfig)
+
+    def __post_init__(self):
+        self.sync_display_to_tracker()
+
+    def sync_display_to_tracker(self):
+        if hasattr(self, "display") and hasattr(self, "tracker"):
+            self.tracker.display_width_mm = self.display.get_width_in_mm()
+            self.tracker.display_height_mm = self.display.get_height_in_mm()
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -487,7 +546,52 @@ class AppConfig:
             cfg.tracker = _safe_instantiate(TrackerConfig, data["tracker"])
         if "outputs" in data:
             cfg.outputs = _safe_instantiate(OutputConfig, data["outputs"])
+        cfg.sync_display_to_tracker()
         return cfg
+
+    def validate(self) -> Tuple[bool, List[str]]:
+        """
+        Validates all configuration values at startup with clear warnings and errors.
+        Returns (is_valid, list_of_warning_or_error_messages).
+        """
+        warnings: List[str] = []
+        # Serial validation
+        if getattr(self.serial, "baudrate", 230400) <= 0:
+            warnings.append(f"Invalid baudrate: {self.serial.baudrate}")
+
+        # Display validation
+        w_m = self.display.get_width_in_meters()
+        h_m = self.display.get_height_in_meters()
+        if w_m <= 0.0 or h_m <= 0.0:
+            warnings.append(f"Invalid display dimensions: width={w_m}m, height={h_m}m")
+        if self.display.resolution_width <= 0 or self.display.resolution_height <= 0:
+            warnings.append(f"Invalid display resolution: {self.display.resolution_width}x{self.display.resolution_height}")
+
+        # Filter validation
+        if self.filtering.min_distance_m < 0:
+            warnings.append(f"min_distance_m ({self.filtering.min_distance_m}) cannot be negative")
+        if self.filtering.max_distance_m <= self.filtering.min_distance_m:
+            warnings.append(f"max_distance_m ({self.filtering.max_distance_m}) must be greater than min_distance_m ({self.filtering.min_distance_m})")
+
+        # Tracker validation
+        if self.tracker.lost_timeout_sec < 0.10:
+            warnings.append(f"lost_timeout_sec ({self.tracker.lost_timeout_sec}s) is dangerously short (< 0.10s), risk of tracking flicker")
+        if self.tracker.cluster_distance_m > 0.20 and not self.tracker.use_dbscan:
+            warnings.append(f"cluster_distance_m ({self.tracker.cluster_distance_m}m) is excessively large for BFS clustering, risking hand-chaining")
+        if self.tracker.min_cluster_points < 1:
+            warnings.append("min_cluster_points must be at least 1")
+
+        # Calibration validation
+        zone_valid, zone_warns = self.calibration.normalize_and_validate_zone(w_m, h_m)
+        warnings.extend(zone_warns)
+
+        # Outputs validation
+        if self.outputs.osc_enabled and not (1024 <= self.outputs.osc_port <= 65535):
+            warnings.append(f"OSC port {self.outputs.osc_port} out of range [1024, 65535]")
+        if self.outputs.udp_enabled and not (1024 <= self.outputs.udp_port <= 65535):
+            warnings.append(f"UDP port {self.outputs.udp_port} out of range [1024, 65535]")
+
+        return len(warnings) == 0, warnings
 
 
 PRESETS: Dict[str, Dict[str, Any]] = {
