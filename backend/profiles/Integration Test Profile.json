@@ -1,6 +1,6 @@
 {
   "profile_name": "Integration Test Profile",
-  "timestamp": "2026-10-03T20:20:35.966210",
+  "timestamp": "2026-10-10T23:26:14.829504",
   "software_version": "2.0.0",
   "sensor_model": "LD19 / STL-19P / D500",
   "fingerprint": "968a296d86be4208",
@@ -55,8 +55,8 @@
         "physical_error_mm": 0.11,
         "is_validation": false,
         "samples_count": 1,
-        "session_id": "a8bda359",
-        "captured_at": 1791073235.9502072,
+        "session_id": "7dbff368",
+        "captured_at": 1791689174.8069508,
         "adaptive_min_pts": 4,
         "expected_dispersion_m": 0.02,
         "captured_stage_x": -1.0,
@@ -76,8 +76,8 @@
         "physical_error_mm": 0.11,
         "is_validation": false,
         "samples_count": 1,
-        "session_id": "a8bda359",
-        "captured_at": 1791073235.9502587,
+        "session_id": "7dbff368",
+        "captured_at": 1791689174.8069508,
         "adaptive_min_pts": 4,
         "expected_dispersion_m": 0.02,
         "captured_stage_x": 1.0,
@@ -97,8 +97,8 @@
         "physical_error_mm": 0.11,
         "is_validation": false,
         "samples_count": 1,
-        "session_id": "a8bda359",
-        "captured_at": 1791073235.950307,
+        "session_id": "7dbff368",
+        "captured_at": 1791689174.8069508,
         "adaptive_min_pts": 4,
         "expected_dispersion_m": 0.02,
         "captured_stage_x": 1.0,
@@ -118,8 +118,8 @@
         "physical_error_mm": 0.11,
         "is_validation": false,
         "samples_count": 1,
-        "session_id": "a8bda359",
-        "captured_at": 1791073235.9503517,
+        "session_id": "7dbff368",
+        "captured_at": 1791689174.8069508,
         "adaptive_min_pts": 4,
         "expected_dispersion_m": 0.02,
         "captured_stage_x": -1.0,
@@ -127,40 +127,40 @@
       }
     ],
     "homography_matrix": [
-      0.44,
-      -1.0480146640790421e-16,
-      0.4999999999999999,
-      1.4987921181415651e-16,
-      -0.43999999999999995,
+      0.4399999999999997,
+      -2.9229032833030164e-16,
+      0.5,
+      -5.821821550922627e-17,
+      -0.4400000000000001,
       0.5000000000000001,
-      1.4422220147876725e-16,
-      -3.365184701171236e-16,
+      -9.614813431917817e-17,
+      -2.884444029575345e-16,
       1.0
     ],
     "local_warp": [
       {
         "u": 0.06,
         "v": 0.06,
-        "du": 1.942890293094024e-16,
-        "dv": -2.7755575615628914e-17
+        "du": -1.3877787807814457e-17,
+        "dv": -6.938893903907228e-17
       },
       {
         "u": 0.94,
         "v": 0.06,
-        "du": 0.0,
-        "dv": -3.469446951953614e-16
+        "du": 1.1102230246251565e-16,
+        "dv": 3.469446951953614e-17
       },
       {
         "u": 0.94,
         "v": 0.94,
-        "du": 4.440892098500626e-16,
-        "dv": 2.220446049250313e-16
+        "du": 2.220446049250313e-16,
+        "dv": 0.0
       },
       {
         "u": 0.06,
         "v": 0.94,
-        "du": 1.3877787807814457e-17,
-        "dv": 2.220446049250313e-16
+        "du": -5.273559366969494e-16,
+        "dv": 1.1102230246251565e-16
       }
     ],
     "metrics": {
@@ -185,6 +185,9 @@
       "loocv_mean_mm": 0.0,
       "loocv_p95_mm": 0.0,
       "loocv_max_mm": 0.0,
+      "estimated_pitch_deg": -0.0,
+      "estimated_roll_deg": -0.0,
+      "parallelism_status": "OPTIMAL",
       "error_map": [
         {
           "id": 1,

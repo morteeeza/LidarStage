@@ -25,14 +25,14 @@
   },
   "sensor": {
     "mount_position": "TOP",
-    "sensor_x_m": 0,
-    "sensor_y_m": 0.25,
+    "sensor_x_m": -0.1,
+    "sensor_y_m": 0.3,
     "sensor_z_m": 0.05,
     "sensor_yaw_deg": 0,
     "sensor_pitch_deg": 0,
     "sensor_roll_deg": 0,
-    "offset_x_m": 0,
-    "offset_y_m": 0.25,
+    "offset_x_m": -0.1,
+    "offset_y_m": 0.3,
     "distance_from_plane_m": 0.05,
     "rotation_deg": 0,
     "orientation": "PARALLEL",
@@ -45,10 +45,10 @@
   },
   "calibration": {
     "zone_shape": "RECTANGLE",
-    "rect_min_x": -0.36,
-    "rect_max_x": 0.36,
+    "rect_min_x": -0.41,
+    "rect_max_x": 0.41,
     "rect_min_y": -0.22,
-    "rect_max_y": 0.2,
+    "rect_max_y": 0.25,
     "circle_center_x": 0,
     "circle_center_y": 0,
     "circle_radius": 0.41,
@@ -61,40 +61,70 @@
     "flip_y": false,
     "sensor_height_m": 1,
     "homography_matrix": [
-      0.44,
-      -1.0480146640790421e-16,
-      0.4999999999999999,
-      1.4987921181415651e-16,
-      -0.43999999999999995,
-      0.5000000000000001,
-      1.4422220147876725e-16,
-      -3.365184701171236e-16,
+      1.3853296858643855,
+      0.14748654867680216,
+      0.5173910506187307,
+      0.16126265813631585,
+      -2.428939344861508,
+      0.5404922239332514,
+      -0.018366635624755986,
+      0.06965150370147775,
       1.0
     ],
     "local_warp": [
       {
         "u": 0.06,
         "v": 0.06,
-        "du": 1.942890293094024e-16,
-        "dv": -2.7755575615628914e-17
+        "du": -0.00226805006379191,
+        "dv": 0.0031904595859155588
+      },
+      {
+        "u": 0.5,
+        "v": 0.06,
+        "du": 0.009135920583160761,
+        "dv": 0.012411666380173464
       },
       {
         "u": 0.94,
         "v": 0.06,
-        "du": 0.0,
-        "dv": -3.469446951953614e-16
+        "du": -0.0016550402845515455,
+        "dv": -0.011663027320999747
+      },
+      {
+        "u": 0.06,
+        "v": 0.5,
+        "du": -0.008043335904062102,
+        "dv": -0.018166540616775917
+      },
+      {
+        "u": 0.5,
+        "v": 0.5,
+        "du": -0.0036443818979224885,
+        "dv": 0.0055271726318829595
       },
       {
         "u": 0.94,
-        "v": 0.94,
-        "du": 4.440892098500626e-16,
-        "dv": 2.220446049250313e-16
+        "v": 0.5,
+        "du": 0.0003407701109018335,
+        "dv": 0.003937222142924357
       },
       {
         "u": 0.06,
         "v": 0.94,
-        "du": 1.3877787807814457e-17,
-        "dv": 2.220446049250313e-16
+        "du": 0.005887728930651419,
+        "dv": 0.001575913225744796
+      },
+      {
+        "u": 0.5,
+        "v": 0.94,
+        "du": 0.0035540799711099025,
+        "dv": 0.008134972880558089
+      },
+      {
+        "u": 0.94,
+        "v": 0.94,
+        "du": -0.003305500794222649,
+        "dv": -0.004952382148446066
       }
     ],
     "background_model": {
@@ -3707,9 +3737,9 @@
         }
       }
     },
-    "calibration_mode": "4_POINT",
+    "calibration_mode": "9_POINT",
     "calibration_quality": "EXCELLENT",
-    "calibration_profile_name": "Integration Test Profile",
+    "calibration_profile_name": "Main LED Wall",
     "profile_fingerprint": "",
     "profile_status": "VALID",
     "zone_revision": 1,
@@ -3736,7 +3766,7 @@
     "kalman_measurement_noise": 0.006,
     "kalman_adaptive_r": true,
     "enable_latency_compensation": false,
-    "measured_latency_ms": 43.88544599758461,
+    "measured_latency_ms": 2.4663259999852016,
     "max_extrapolation_ms": 150,
     "min_speed_for_prediction": 0.01,
     "max_cluster_radius_m": 0.3,
@@ -3787,9 +3817,9 @@
     "mouse_screen_width": 1920,
     "mouse_screen_height": 1080,
     "mouse_click_on_dwell": false,
-    "mouse_pointer_speed": 1.0,
+    "mouse_pointer_speed": 1,
     "mouse_smoothing_factor": 0.35,
-    "mouse_dwell_duration_sec": 1.0,
+    "mouse_dwell_duration_sec": 1,
     "mouse_edge_dead_zone_px": 20,
     "mouse_max_jump_px": 600,
     "mouse_min_confidence": 0.25,

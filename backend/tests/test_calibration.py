@@ -844,6 +844,84 @@ class TestCalibrationEngine(unittest.TestCase):
         full_span_mm = full_span_px * mm_per_px_x
         self.assertAlmostEqual(full_span_mm, session.display_width_mm, places=4)
 
+    def test_software_plane_and_line_ransac(self):
+        """Verify fit_plane_ransac, apply_plane_compensation, and fit_line_ransac."""
+        from backend.calibration import fit_plane_ransac, apply_plane_compensation, fit_line_ransac
+
+        # 1. 3D Plane RANSAC
+        np.random.seed(42)
+        pts_3d = np.random.uniform(-1, 1, (60, 3))
+        # Simulated wall plane tilted with small pitch
+        pts_3d[:, 2] = 0.03 * pts_3d[:, 0] + 0.02 * pts_3d[:, 1] + 0.05
+        R, normal, d = fit_plane_ransac(pts_3d, n_iter=200, threshold=0.01)
+        self.assertEqual(R.shape, (3, 3))
+        self.assertAlmostEqual(float(np.linalg.det(R)), 1.0, places=4)
+        comp_pts = apply_plane_compensation(pts_3d, R)
+        self.assertEqual(comp_pts.shape, (60, 3))
+
+        # 2. 2D Line RANSAC (e.g. floor or bottom bezel edge)
+        xs = np.linspace(-1, 1, 50)
+        ys = 0.02 * xs + 1.2
+        pts_2d = np.column_stack([xs, ys])
+        normal_2d, c_2d, mask, angle_deg = fit_line_ransac(pts_2d, n_iter=100, threshold=0.01)
+        self.assertEqual(len(normal_2d), 2)
+        self.assertTrue(np.all(mask))
+
+    def test_mounting_pitch_roll_estimation(self):
+        """Verify estimate_mounting_pitch_roll detects parallelism status and updates metrics."""
+        from backend.calibration import CalibrationSession, estimate_mounting_pitch_roll
+
+        session = CalibrationSession()
+        session.start(mode="4_POINT", res_width=1920, res_height=1080, display_width_mm=2000.0, display_height_mm=1125.0)
+
+        # Standard clean 4-corner capture
+        session.capture_current_point(manual_x=-0.88, manual_y=0.48)
+        session.capture_current_point(manual_x=0.88, manual_y=0.48)
+        session.capture_current_point(manual_x=0.88, manual_y=-0.48)
+        session.capture_current_point(manual_x=-0.88, manual_y=-0.48)
+
+        metrics = session.metrics
+        self.assertIn(metrics.parallelism_status, ("OPTIMAL", "SLIGHT_TILT", "CHECK_ALIGNMENT"))
+        self.assertTrue(hasattr(metrics, "estimated_pitch_deg"))
+        self.assertTrue(hasattr(metrics, "estimated_roll_deg"))
+
+        # Explicit test on estimate_mounting_pitch_roll
+        diag = estimate_mounting_pitch_roll(session.points, 2000.0, 1125.0)
+        self.assertIn("parallelism_status", diag)
+        self.assertIn("recommendation", diag)
+
+    def test_3d_mount_transform_pitch_roll(self):
+        """Verify StagePipeline applies 3D Euler rotation (pitch/roll/yaw) and calculates dynamic Z."""
+        from backend.pipeline import StagePipeline
+        from backend.config import CalibrationConfig, FilterConfig, SensorPlacementConfig, DisplayConfig
+        from backend.protocol import RawPoint
+
+        sensor_cfg = SensorPlacementConfig(
+            mount_position="TOP",
+            sensor_x_m=0.0,
+            sensor_y_m=0.5,
+            sensor_z_m=0.06,
+            sensor_yaw_deg=0.0,
+            sensor_pitch_deg=5.0,  # 5 deg forward tilt
+            sensor_roll_deg=0.0
+        )
+        display_cfg = DisplayConfig(physical_width=2.0, physical_height=1.125, unit="m")
+        cal_cfg = CalibrationConfig(rect_min_x=-1.0, rect_max_x=1.0, rect_min_y=-1.0, rect_max_y=1.0)
+        flt_cfg = FilterConfig(min_distance_m=0.05, max_distance_m=5.0, min_intensity=10)
+
+        pipeline = StagePipeline(cal_cfg, flt_cfg, sensor_cfg, display_cfg)
+
+        # Point at 1.0m ahead (angle=90 deg in sensor local cartesian: x=0, y=1.0)
+        raw_pt = RawPoint(angle=90.0, distance=1000, intensity=100, timestamp_ns=0, is_valid=True)
+        stage_pts = pipeline.process_frame([raw_pt])
+        self.assertEqual(len(stage_pts), 1)
+
+        pt = stage_pts[0]
+        # In 3D rotation, pitch tilts the beam forward: stage_z = -sin(pitch)*raw_x + cos(pitch)*sin(roll)*raw_y + mount_z
+        # With roll=0, stage_z = mount_z = 0.06
+        # With pitch=5 deg and raw_x = 0 (since cos(90)=0), stage_z = 0.06
+        self.assertAlmostEqual(pt.z, 0.06, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

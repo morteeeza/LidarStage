@@ -189,15 +189,43 @@ class StagePipeline:
         yaw_deg = self.sensor.sensor_yaw_deg if self.sensor.sensor_yaw_deg != 0.0 else (
             self.sensor.rotation_deg if self.sensor.rotation_deg != 0.0 else getattr(self.cal, "rotation_deg", 0.0)
         )
+        pitch_deg = getattr(self.sensor, "sensor_pitch_deg", 0.0)
+        roll_deg = getattr(self.sensor, "sensor_roll_deg", 0.0)
+
         self.sensor_mount_x = self.sensor.sensor_x_m + getattr(self.cal, "translation_x", 0.0)
         self.sensor_mount_y = self.sensor.sensor_y_m + getattr(self.cal, "translation_y", 0.0)
+        self.sensor_mount_z = getattr(self.sensor, "sensor_z_m", getattr(self.sensor, "distance_from_plane_m", 0.05))
         self.scale_x = 1.0
         self.scale_y = 1.0
 
         rad_yaw = math.radians(yaw_deg)
-        self.cos_yaw = math.cos(rad_yaw)
-        self.sin_yaw = math.sin(rad_yaw)
-        self.interaction_offset_m = getattr(self.sensor, "distance_from_plane_m", 0.05)
+        rad_pitch = math.radians(pitch_deg)
+        rad_roll = math.radians(roll_deg)
+
+        cos_y = math.cos(rad_yaw)
+        sin_y = math.sin(rad_yaw)
+        cos_p = math.cos(rad_pitch)
+        sin_p = math.sin(rad_pitch)
+        cos_r = math.cos(rad_roll)
+        sin_r = math.sin(rad_roll)
+
+        # 3D Tait-Bryan Rotation matrix: R = R_z(yaw) @ R_y(pitch) @ R_x(roll)
+        # Transforms sensor plane points [raw_x, raw_y, 0]^T into physical stage space:
+        # [stage_x, stage_y, stage_z]^T = R @ [raw_x, raw_y, 0]^T + [mount_x, mount_y, mount_z]^T
+        self.r00 = cos_y * cos_p
+        self.r01 = cos_y * sin_p * sin_r - sin_y * cos_r
+        self.r10 = sin_y * cos_p
+        self.r11 = sin_y * sin_p * sin_r + cos_y * cos_r
+        self.r20 = -sin_p
+        self.r21 = cos_p * sin_r
+
+        # Legacy backward-compatibility aliases
+        self.cos_yaw = cos_y
+        self.sin_yaw = sin_y
+        self.yaw_deg = yaw_deg
+        self.pitch_deg = pitch_deg
+        self.roll_deg = roll_deg
+        self.interaction_offset_m = self.sensor_mount_z
 
         # 3. Display Surface Dimensions (in mm and pixels)
         self.disp_w_m = max(0.01, self.display.get_width_in_meters())
@@ -319,10 +347,11 @@ class StagePipeline:
             last_valid_dist_m = dist_m
 
             # ----------------------------------------------------------------
-            # Tier 3: Mount Transform -> Physical Stage XY (meters)
+            # Tier 3: Mount Transform -> Physical Stage XYZ (meters)
             # ----------------------------------------------------------------
-            stage_x = raw_x * self.cos_yaw - raw_y * self.sin_yaw + self.sensor_mount_x
-            stage_y = raw_x * self.sin_yaw + raw_y * self.cos_yaw + self.sensor_mount_y
+            stage_x = raw_x * self.r00 + raw_y * self.r01 + self.sensor_mount_x
+            stage_y = raw_x * self.r10 + raw_y * self.r11 + self.sensor_mount_y
+            stage_z = raw_x * self.r20 + raw_y * self.r21 + self.sensor_mount_z
 
             # Check static background model
             is_bg = False
@@ -433,7 +462,7 @@ class StagePipeline:
                 intensity=pt.intensity,
                 inside_zone=inside,
                 is_background=is_bg,
-                z=round(self.interaction_offset_m, 4),
+                z=round(stage_z, 4),
                 timestamp=now_t,
                 pre_manual_norm_x=round(pre_manual_norm_x, 4),
                 pre_manual_norm_y=round(pre_manual_norm_y, 4)

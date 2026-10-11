@@ -95,6 +95,9 @@ class CalibrationMetrics:
     loocv_mean_mm: float = 0.0      # Leave-One-Out Cross-Validation mean error (mm)
     loocv_p95_mm: float = 0.0       # Leave-One-Out Cross-Validation p95 error (mm)
     loocv_max_mm: float = 0.0       # Leave-One-Out Cross-Validation max error (mm)
+    estimated_pitch_deg: float = 0.0 # Estimated sensor pitch tilt relative to display plane
+    estimated_roll_deg: float = 0.0  # Estimated sensor roll tilt relative to display plane
+    parallelism_status: str = "OPTIMAL" # "OPTIMAL", "SLIGHT_TILT", "CHECK_ALIGNMENT"
     error_map: List[Dict[str, Any]] = field(default_factory=list)
     quality: str = "PENDING"        # "EXCELLENT", "GOOD", "NEEDS_REVIEW", "FAILED"
     passed: bool = False
@@ -164,6 +167,196 @@ class LocalGridWarp:
             return cls(data)
         return cls([])
 
+
+
+# ============================================================================
+# Software Plane & Line Compensation (RANSAC & Wall Parallelism Diagnostics)
+# ============================================================================
+
+def fit_plane_ransac(
+    points_xyz: np.ndarray,
+    n_iter: int = 1000,
+    threshold: float = 0.005
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """
+    Fits a 3D plane using RANSAC on point cloud data (N, 3).
+    Returns: (rotation_matrix_R, plane_normal, plane_offset_d)
+    where R is the Rodrigues rotation matrix aligning the wall plane normal to the Z axis [0, 0, 1].
+    """
+    points = np.asarray(points_xyz, dtype=np.float64)
+    if len(points) < 3:
+        return np.eye(3), np.array([0.0, 0.0, 1.0]), 0.0
+
+    best_inliers_count = 0
+    best_normal = np.array([0.0, 0.0, 1.0])
+    best_d = 0.0
+    n = len(points)
+
+    for _ in range(n_iter):
+        idx = np.random.choice(n, 3, replace=False)
+        sample = points[idx]
+        v1 = sample[1] - sample[0]
+        v2 = sample[2] - sample[0]
+        normal = np.cross(v1, v2)
+        norm_val = np.linalg.norm(normal)
+        if norm_val < 1e-8:
+            continue
+        normal = normal / norm_val
+        d = -float(np.dot(normal, sample[0]))
+
+        dists = np.abs(np.dot(points, normal) + d)
+        inliers = int(np.sum(dists < threshold))
+
+        if inliers > best_inliers_count:
+            best_inliers_count = inliers
+            best_normal = normal
+            best_d = d
+
+    # Orient normal towards positive Z
+    if best_normal[2] < 0:
+        best_normal = -best_normal
+        best_d = -best_d
+
+    # Build rotation aligning wall normal to Z axis [0, 0, 1]
+    z_axis = np.array([0.0, 0.0, 1.0])
+    axis = np.cross(best_normal, z_axis)
+    axis_norm = np.linalg.norm(axis)
+    if axis_norm < 1e-8:
+        R = np.eye(3)
+    else:
+        axis = axis / axis_norm
+        angle = np.arccos(np.clip(float(np.dot(best_normal, z_axis)), -1.0, 1.0))
+        K = np.array([
+            [0.0, -axis[2], axis[1]],
+            [axis[2], 0.0, -axis[0]],
+            [-axis[1], axis[0], 0.0]
+        ])
+        R = np.eye(3) + math.sin(angle) * K + (1.0 - math.cos(angle)) * (K @ K)
+
+    return R, best_normal, best_d
+
+
+def apply_plane_compensation(points_xyz: np.ndarray, R: np.ndarray) -> np.ndarray:
+    """Applies 3D rotation compensation matrix to align points with reference plane."""
+    pts = np.asarray(points_xyz, dtype=np.float64)
+    return (R @ pts.T).T
+
+
+def fit_line_ransac(
+    points_xy: np.ndarray,
+    n_iter: int = 500,
+    threshold: float = 0.010
+) -> Tuple[np.ndarray, float, np.ndarray, float]:
+    """
+    Fits a 2D line using RANSAC on planar LiDAR scans of wall/floor reference edges.
+    Returns: (normal_vector, c_offset, inlier_mask, tilt_angle_deg)
+    """
+    pts = np.asarray(points_xy, dtype=np.float64)
+    if len(pts) < 2:
+        return np.array([0.0, 1.0]), 0.0, np.ones(len(pts), dtype=bool), 0.0
+
+    best_inliers = 0
+    best_normal = np.array([0.0, 1.0])
+    best_c = 0.0
+    best_mask = np.zeros(len(pts), dtype=bool)
+    n = len(pts)
+
+    for _ in range(n_iter):
+        idx = np.random.choice(n, 2, replace=False)
+        p1, p2 = pts[idx[0]], pts[idx[1]]
+        v = p2 - p1
+        v_norm = np.linalg.norm(v)
+        if v_norm < 1e-6:
+            continue
+        normal = np.array([-v[1], v[0]]) / v_norm
+        c = -float(np.dot(normal, p1))
+
+        dists = np.abs(np.dot(pts, normal) + c)
+        mask = dists < threshold
+        inliers = int(np.sum(mask))
+
+        if inliers > best_inliers:
+            best_inliers = inliers
+            best_normal = normal
+            best_c = c
+            best_mask = mask
+
+    angle_deg = math.degrees(math.atan2(best_normal[1], best_normal[0]))
+    return best_normal, best_c, best_mask, angle_deg
+
+
+def estimate_mounting_pitch_roll(
+    captured_points: List[Any],
+    display_width_mm: float,
+    display_height_mm: float,
+    homography_matrix: Optional[List[float]] = None
+) -> Dict[str, Any]:
+    """
+    Analyzes calibration target distribution and residuals to estimate physical mounting
+    pitch and roll parallelism of the sensor relative to the display plane.
+    """
+    pts = [p for p in captured_points if getattr(p, "captured", False)]
+    if len(pts) < 4:
+        return {
+            "estimated_pitch_deg": 0.0,
+            "estimated_roll_deg": 0.0,
+            "parallelism_status": "OPTIMAL",
+            "top_bottom_gradient_mm": 0.0,
+            "left_right_gradient_mm": 0.0,
+            "recommendation": "Parallelism within optimal operating tolerance."
+        }
+
+    top_pts = [p for p in pts if p.norm_y < 0.35]
+    bot_pts = [p for p in pts if p.norm_y > 0.65]
+    left_pts = [p for p in pts if p.norm_x < 0.35]
+    right_pts = [p for p in pts if p.norm_x > 0.65]
+
+    top_err = float(np.mean([p.physical_error_mm for p in top_pts])) if top_pts else 0.0
+    bot_err = float(np.mean([p.physical_error_mm for p in bot_pts])) if bot_pts else 0.0
+    left_err = float(np.mean([p.physical_error_mm for p in left_pts])) if left_pts else 0.0
+    right_err = float(np.mean([p.physical_error_mm for p in right_pts])) if right_pts else 0.0
+
+    tb_grad_mm = bot_err - top_err
+    lr_grad_mm = right_err - left_err
+
+    # Decompose homography projective perspective parameters if available
+    h20 = 0.0
+    h21 = 0.0
+    if homography_matrix and len(homography_matrix) == 9:
+        h22 = homography_matrix[8]
+        if abs(h22) > 1e-6:
+            h20 = homography_matrix[6] / h22
+            h21 = homography_matrix[7] / h22
+
+    # Estimated angular tilt:
+    # Scale based on projective gradient across display dimensions
+    h_m = max(0.1, display_height_mm * 0.001)
+    w_m = max(0.1, display_width_mm * 0.001)
+    pitch_deg = round(math.degrees(math.atan2(h21 * h_m + (tb_grad_mm * 0.001), h_m)), 2)
+    roll_deg = round(math.degrees(math.atan2(h20 * w_m + (lr_grad_mm * 0.001), w_m)), 2)
+
+    # Parallelism status
+    max_grad = max(abs(tb_grad_mm), abs(lr_grad_mm))
+    if max_grad <= 12.0 and abs(pitch_deg) <= 1.0 and abs(roll_deg) <= 1.0:
+        status = "OPTIMAL"
+        rec = "Parallelism is optimal (within +/-1.0 deg tolerance)."
+    elif max_grad <= 25.0 and abs(pitch_deg) <= 2.5 and abs(roll_deg) <= 2.5:
+        status = "SLIGHT_TILT"
+        direction = "forward (closer at bottom)" if tb_grad_mm > 0 else "backward (farther at bottom)"
+        rec = f"Slight pitch tilt detected ({pitch_deg:+.1f} deg, {direction}). Local grid warp successfully compensates in software."
+    else:
+        status = "CHECK_ALIGNMENT"
+        direction = "forward" if tb_grad_mm > 0 else "backward"
+        rec = f"Noticeable tilt detected ({pitch_deg:+.1f} deg pitch, {roll_deg:+.1f} deg roll). Recommend fine-tuning top mount bracket."
+
+    return {
+        "estimated_pitch_deg": pitch_deg,
+        "estimated_roll_deg": roll_deg,
+        "parallelism_status": status,
+        "top_bottom_gradient_mm": round(tb_grad_mm, 2),
+        "left_right_gradient_mm": round(lr_grad_mm, 2),
+        "recommendation": rec
+    }
 
 
 # ============================================================================
@@ -1033,16 +1226,20 @@ class CalibrationSession:
                 "sensor_y": 0.0,
             }
 
-        if hasattr(hand_obs, "centroid") and hand_obs.centroid is not None:
-            # Primary default: use wrist centroid for stable, jitter-free calibration targets
-            x = float(hand_obs.centroid[0])
-            y = float(hand_obs.centroid[1])
-        elif hasattr(hand_obs, "raw_position_m") and hand_obs.raw_position_m is not None:
+        # Primary default: feed unsmoothed candidate (raw_position_m) so CalibrationStabilityDetector
+        # can perform clean multi-frame outlier rejection and median filtering.
+        if hasattr(hand_obs, "raw_position_m") and hand_obs.raw_position_m is not None and (hand_obs.raw_position_m[0] != 0.0 or hand_obs.raw_position_m[1] != 0.0):
             x = float(hand_obs.raw_position_m[0])
             y = float(hand_obs.raw_position_m[1])
-        elif hasattr(hand_obs, "position_m"):
+        elif hasattr(hand_obs, "touch_point") and hand_obs.touch_point is not None and len(hand_obs.touch_point) >= 2 and (hand_obs.touch_point[0] != 0.0 or hand_obs.touch_point[1] != 0.0):
+            x = float(hand_obs.touch_point[0])
+            y = float(hand_obs.touch_point[1])
+        elif hasattr(hand_obs, "position_m") and hand_obs.position_m is not None and (hand_obs.position_m[0] != 0.0 or hand_obs.position_m[1] != 0.0):
             x = float(hand_obs.position_m[0])
             y = float(hand_obs.position_m[1])
+        elif hasattr(hand_obs, "centroid") and hand_obs.centroid is not None:
+            x = float(hand_obs.centroid[0])
+            y = float(hand_obs.centroid[1])
         elif isinstance(hand_obs, (tuple, list)):
             x, y = float(hand_obs[0]), float(hand_obs[1])
         else:
@@ -1495,6 +1692,10 @@ class CalibrationSession:
             src_arr, dst_arr, self.display_width_mm, self.display_height_mm
         )
 
+        tilt_diag = estimate_mounting_pitch_roll(
+            captured_pts, self.display_width_mm, self.display_height_mm, self.homography_matrix
+        )
+
         self.metrics = CalibrationMetrics(
             mean_pixel_error=round(mean_px, 2),
             max_pixel_error=round(max_px, 2),
@@ -1517,6 +1718,9 @@ class CalibrationSession:
             loocv_mean_mm=loocv_mean_mm,
             loocv_p95_mm=loocv_p95_mm,
             loocv_max_mm=loocv_max_mm,
+            estimated_pitch_deg=tilt_diag.get("estimated_pitch_deg", 0.0),
+            estimated_roll_deg=tilt_diag.get("estimated_roll_deg", 0.0),
+            parallelism_status=tilt_diag.get("parallelism_status", "OPTIMAL"),
             error_map=error_map,
             quality=quality,
             passed=passed,
