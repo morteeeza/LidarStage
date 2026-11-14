@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { LidarState, CalibrationSessionState, ProfileSummary, AppConfig } from '../types';
+import { LidarState, CalibrationSessionState, ProfileSummary, AppConfig, MonitorInfo } from '../types';
+import { TargetDisplayRouter } from './TargetDisplayRouter';
 import {
   Crosshair,
   CheckCircle2,
@@ -25,8 +26,10 @@ interface CalibrationViewProps {
   state: LidarState | null;
   config: AppConfig | null;
   profiles: ProfileSummary[];
+  monitors?: MonitorInfo[];
   onSendCommand: (cmd: Record<string, any>) => void;
-  onOpenOutputWindow?: () => void;
+  onUpdateConfig?: (cfg: any) => void;
+  onOpenOutputWindow?: (monitorId?: number) => void;
   onProceedToManualTuning?: () => void;
 }
 
@@ -34,7 +37,9 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   state,
   config,
   profiles,
+  monitors = [],
   onSendCommand,
+  onUpdateConfig,
   onOpenOutputWindow,
   onProceedToManualTuning,
 }) => {
@@ -923,6 +928,18 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
             </button>
           )}
         </div>
+      </div>
+
+      {/* Target Display Router & Sub-Region Routing Section */}
+      <div style={{ marginBottom: 24 }}>
+        <TargetDisplayRouter
+          monitors={monitors}
+          config={config}
+          onRefreshMonitors={() => onSendCommand({ action: 'list_monitors' })}
+          onUpdateConfig={onUpdateConfig || ((cfg) => onSendCommand({ action: 'update_config', config: cfg }))}
+          onLaunchWindow={onOpenOutputWindow || (() => {})}
+          onSendCommand={onSendCommand}
+        />
       </div>
 
       {/* Main Grid: Active Calibration Flow or Profile Inspector */}

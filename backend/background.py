@@ -143,7 +143,6 @@ class BackgroundModel:
         if b.median_dist <= 0.05 or b.hit_count < 3:
             return False
 
-        # Tolerance check: dynamic threshold combining fixed tolerance and observed noise std
         eff_tol = max(tol, b.std_dist * 2.5)
         return abs(dist_m - b.median_dist) <= eff_tol
 

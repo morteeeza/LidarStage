@@ -30,7 +30,7 @@ from backend.outputs import OutputDispatcher
 from backend.recording import SessionRecorder, ReplayEngine
 from backend.calibration import CalibrationSession, ProfileManager, LocalGridWarp
 from backend.pointer import PointerEngine, PointerConfig
-from backend.display import enumerate_monitors
+from backend.display import enumerate_monitors, launch_target_window_on_monitor, move_target_window_to_monitor
 from backend.sensor_master import SensorMasterCalibration
 from backend.background import BackgroundModel
 from backend.manual_grid import ManualGridSession, compute_base_calibration_fingerprint, compute_max_tolerable_error_mm
@@ -44,6 +44,7 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 class LidarStageCore:
     def __init__(self, config_path: str = CONFIG_FILE_PATH):
         self.config_path = config_path
+        self.port = 8080
         self.server_instance_id = uuid.uuid4().hex[:8]
         self.state_seq = 0
         self.config = load_config(self.config_path)
@@ -135,6 +136,7 @@ class LidarStageCore:
             click_enabled=self.config.outputs.mouse_click_on_dwell,
         ))
         self.outputs = OutputDispatcher(self.config.outputs, pointer_engine=self.pointer_engine, display_config=self.config.display)
+        self._sync_pointer_to_display()
         self.recorder = SessionRecorder()
         self.replay = ReplayEngine(on_frame=self.on_lidar_frame)
 
@@ -171,6 +173,32 @@ class LidarStageCore:
 
         # Callbacks
         self.broadcast_callback = None
+
+    def _sync_pointer_to_display(self):
+        """Synchronizes pointer engine screen bounds and virtual desktop offsets to the selected monitor and active touch region."""
+        try:
+            disp = self.config.display
+            tw, th = disp.get_effective_touch_res()
+            self.pointer_engine.config.screen_width = tw
+            self.pointer_engine.config.screen_height = th
+
+            # Enumerate monitors to locate target monitor desktop coordinates
+            monitors = enumerate_monitors()
+            target_id = getattr(disp, "output_monitor_id", 0)
+            target_mon = next((m for m in monitors if m.monitor_id == target_id), None)
+            if not target_mon and monitors:
+                target_mon = monitors[0]
+
+            if target_mon:
+                sub_off_x = getattr(disp, "touch_offset_x", 0) if getattr(disp, "sub_region_enabled", False) else 0
+                sub_off_y = getattr(disp, "touch_offset_y", 0) if getattr(disp, "sub_region_enabled", False) else 0
+                self.pointer_engine.config.desktop_offset_x = target_mon.left + sub_off_x
+                self.pointer_engine.config.desktop_offset_y = target_mon.top + sub_off_y
+            else:
+                self.pointer_engine.config.desktop_offset_x = 0
+                self.pointer_engine.config.desktop_offset_y = 0
+        except Exception as e:
+            logger.warning(f"Error syncing pointer to display: {e}")
 
 
     def start(self, source: Optional[str] = None):
@@ -832,9 +860,8 @@ class LidarStageCore:
             self.hand_tracker.update_config(self.config.tracker)
             self.outputs.update_config(self.config.outputs, display_config=self.config.display)
             self.transport.config = self.config.serial
-            # Sync pointer engine screen dimensions
-            self.pointer_engine.config.screen_width = self.config.display.resolution_width
-            self.pointer_engine.config.screen_height = self.config.display.resolution_height
+            # Sync pointer engine screen dimensions and desktop offsets
+            self._sync_pointer_to_display()
 
             # Update live cached state snapshot immediately
             with self.state_lock:
@@ -885,6 +912,43 @@ class LidarStageCore:
         elif action == "list_monitors":
             monitors = [m.to_dict() for m in enumerate_monitors()]
             return {"status": "ok", "monitors": monitors}
+
+        elif action == "launch_target_window":
+            mon_id = cmd.get("monitor_id")
+            custom_url = cmd.get("url")
+            if mon_id is None:
+                mon_id = getattr(self.config.display, "output_monitor_id", 0)
+            monitors = enumerate_monitors()
+            target_mon = next((m for m in monitors if m.monitor_id == mon_id), None) or (monitors[0] if monitors else None)
+            if target_mon:
+                ok = launch_target_window_on_monitor(
+                    target_mon, 
+                    port=getattr(self, "port", 8080),
+                    custom_url=custom_url
+                )
+                return {
+                    "status": "ok" if ok else "error",
+                    "launched": ok,
+                    "monitor": target_mon.to_dict(),
+                    "message": f"Target window deployed to {target_mon.name} ({target_mon.width}x{target_mon.height})"
+                }
+            return {"status": "error", "message": "No monitor found to launch target window"}
+
+        elif action == "move_target_window":
+            mon_id = cmd.get("monitor_id")
+            if mon_id is None:
+                mon_id = getattr(self.config.display, "output_monitor_id", 0)
+            monitors = enumerate_monitors()
+            target_mon = next((m for m in monitors if m.monitor_id == mon_id), None) or (monitors[0] if monitors else None)
+            if target_mon:
+                moved = move_target_window_to_monitor(target_mon)
+                return {
+                    "status": "ok" if moved else "not_found",
+                    "moved": moved,
+                    "monitor": target_mon.to_dict(),
+                    "message": f"Window moved to {target_mon.name}" if moved else "No existing output window found to reposition"
+                }
+            return {"status": "error", "message": "No monitor found to move target window"}
 
         elif action == "set_source":
             src = cmd.get("source", "mock")
@@ -1610,6 +1674,7 @@ class WebSocketClientHandler:
 class LidarStageServer:
     def __init__(self, core: LidarStageCore, host: str = "0.0.0.0", port: int = 8080, static_dir: str = "frontend/dist"):
         self.core = core
+        self.core.port = port
         self.host = host
         self.port = port
         self.static_dir = static_dir

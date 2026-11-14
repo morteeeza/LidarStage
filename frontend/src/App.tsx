@@ -29,7 +29,7 @@ import {
 } from 'lucide-react';
 
 export const App: React.FC = () => {
-  const { state, config, presets, profiles, isConnected, ports, recordings, sendCommand } = useLidarStream();
+  const { state, config, presets, profiles, isConnected, ports, monitors, recordings, sendCommand } = useLidarStream();
 
   // Detect standalone output window mode (e.g. /?mode=output or /?mode=stage)
   const [isStandaloneOutput] = useState<boolean>(() => {
@@ -44,7 +44,6 @@ export const App: React.FC = () => {
 
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [presentationMode, setPresentationMode] = useState<boolean>(false);
-  const [monitors, setMonitors] = useState<any[]>([]);
 
   // Toggle fullscreen
   const toggleFullscreen = () => {
@@ -102,11 +101,15 @@ export const App: React.FC = () => {
     sendCommand({ action: 'update_config', config: newConfig });
   };
 
-  const handleOpenOutputWindow = () => {
-    const popup = window.open('/?mode=output', 'lidarstage_output', 'width=1920,height=1080,menubar=no,toolbar=no');
-    if (!popup) {
-      alert('Popup window was blocked by browser. Please allow popups.');
-    }
+  const handleOpenOutputWindow = (customMonitorId?: number) => {
+    const targetMonId = customMonitorId !== undefined ? customMonitorId : (config?.display?.output_monitor_id || 0);
+
+    // Direct single native window launch/snap via Python backend on target monitor coordinates
+    sendCommand({
+      action: 'launch_target_window',
+      monitor_id: targetMonId,
+      url: window.location.origin + '/?mode=output',
+    });
   };
 
   // If running as standalone output window on secondary display:
@@ -362,7 +365,9 @@ export const App: React.FC = () => {
               state={state}
               config={config}
               profiles={profiles}
+              monitors={monitors}
               onSendCommand={sendCommand}
+              onUpdateConfig={handleUpdateConfig}
               onOpenOutputWindow={handleOpenOutputWindow}
               onProceedToManualTuning={() => setActiveTab('manual_tuning')}
             />
@@ -376,6 +381,7 @@ export const App: React.FC = () => {
               state={state}
               config={config}
               onSendCommand={sendCommand}
+              onOpenOutputWindow={handleOpenOutputWindow}
               onProceedToStage={() => setActiveTab('stage')}
             />
           </div>
@@ -398,6 +404,8 @@ export const App: React.FC = () => {
               onUpdateDisplayConfig={(dCfg) => {
                 if (config) handleUpdateConfig({ ...config, display: { ...config.display, ...dCfg } });
               }}
+              onLaunchWindow={handleOpenOutputWindow}
+              onSendCommand={sendCommand}
             />
             <OutputManager
               config={config}

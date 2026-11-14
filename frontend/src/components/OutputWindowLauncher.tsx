@@ -7,6 +7,8 @@ interface OutputWindowLauncherProps {
   displayConfig: DisplayConfig | undefined;
   onRefreshMonitors: () => void;
   onUpdateDisplayConfig: (cfg: any) => void;
+  onLaunchWindow?: (monitorId?: number) => void;
+  onSendCommand?: (cmd: any) => void;
 }
 
 export const OutputWindowLauncher: React.FC<OutputWindowLauncherProps> = ({
@@ -14,13 +16,28 @@ export const OutputWindowLauncher: React.FC<OutputWindowLauncherProps> = ({
   displayConfig,
   onRefreshMonitors,
   onUpdateDisplayConfig,
+  onLaunchWindow,
+  onSendCommand,
 }) => {
   const [selectedMonitorId, setSelectedMonitorId] = useState<number>(displayConfig?.output_monitor_id || 0);
   const [windowMode, setWindowMode] = useState<string>(displayConfig?.window_mode || 'BORDERLESS');
 
   const handleLaunchWindow = () => {
-    const targetMonitor = monitors.find((m) => m.id === selectedMonitorId) || monitors[0];
+    if (onLaunchWindow) {
+      onLaunchWindow(selectedMonitorId);
+      return;
+    }
 
+    if (onSendCommand) {
+      onSendCommand({
+        action: 'launch_target_window',
+        monitor_id: selectedMonitorId,
+        url: window.location.origin + '/?mode=output',
+      });
+      return;
+    }
+
+    const targetMonitor = monitors.find((m) => m.id === selectedMonitorId) || monitors[0];
     const left = targetMonitor ? targetMonitor.left : 0;
     const top = targetMonitor ? targetMonitor.top : 0;
     const width = targetMonitor ? targetMonitor.width : 1920;
@@ -31,9 +48,10 @@ export const OutputWindowLauncher: React.FC<OutputWindowLauncherProps> = ({
         ? `left=${left},top=${top},width=${width},height=${height},fullscreen=yes,menubar=no,toolbar=no,location=no,status=no`
         : `left=${left},top=${top},width=${width},height=${height},menubar=no,toolbar=no,location=no,status=no`;
 
-    const popup = window.open('/?mode=output', 'lidarstage_output', windowFeatures);
-    if (!popup) {
-      alert('Popup window was blocked by the browser. Please allow popups for this site.');
+    try {
+      window.open('/?mode=output', 'lidarstage_output', windowFeatures);
+    } catch {
+      // Ignored if blocked
     }
   };
 
@@ -85,7 +103,10 @@ export const OutputWindowLauncher: React.FC<OutputWindowLauncherProps> = ({
             return (
               <div
                 key={m.id}
-                onClick={() => setSelectedMonitorId(m.id)}
+                onClick={() => {
+                  setSelectedMonitorId(m.id);
+                  onUpdateDisplayConfig({ output_monitor_id: m.id, output_monitor_name: m.name });
+                }}
                 style={{
                   padding: 14,
                   borderRadius: 8,

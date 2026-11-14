@@ -17,9 +17,17 @@ export interface DisplayConfig {
   resolution_height: number;
   aspect_ratio: string;
   output_monitor_id: number;
+  output_monitor_name?: string;
   window_mode: 'WINDOWED' | 'BORDERLESS' | 'FULLSCREEN';
   orientation_deg: number;
   touch_plane_offset_mm?: number;
+  sub_region_enabled?: boolean;
+  canvas_width?: number;
+  canvas_height?: number;
+  touch_width?: number;
+  touch_height?: number;
+  touch_offset_x?: number;
+  touch_offset_y?: number;
 }
 
 export interface SensorPlacementConfig {

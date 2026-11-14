@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { LidarState, AppConfig, PortInfo, ProfileSummary } from '../types';
+import { LidarState, AppConfig, PortInfo, ProfileSummary, MonitorInfo } from '../types';
 
 export function isMessageStale(
   lastInstance: string | null,
@@ -21,6 +21,7 @@ export function useLidarStream() {
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [isConnected, setIsConnected] = useState(false);
   const [ports, setPorts] = useState<PortInfo[]>([]);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [recordings, setRecordings] = useState<{ filename: string; size: number; path: string }[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -48,6 +49,7 @@ export function useLidarStream() {
       // Request initial config and port list
       ws.send(JSON.stringify({ action: 'get_config' }));
       ws.send(JSON.stringify({ action: 'list_ports' }));
+      ws.send(JSON.stringify({ action: 'list_monitors' }));
       ws.send(JSON.stringify({ action: 'list_recordings' }));
       ws.send(JSON.stringify({ action: 'profile_list' }));
     };
@@ -73,6 +75,9 @@ export function useLidarStream() {
           if (data.config) setConfig(data.config);
           if (data.presets) setPresets(data.presets);
           if (data.profiles) setProfiles(data.profiles);
+          if (data.monitors) setMonitors(data.monitors);
+        } else if (data.action === 'list_monitors') {
+          if (data.monitors) setMonitors(data.monitors);
         } else if (data.action === 'list_ports') {
           if (data.ports) setPorts(data.ports);
         } else if (data.action === 'list_recordings') {
@@ -129,6 +134,7 @@ export function useLidarStream() {
     profiles,
     isConnected,
     ports,
+    monitors,
     recordings,
     sendCommand,
   };

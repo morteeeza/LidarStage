@@ -22,6 +22,12 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
   const calSession = state?.calibration_session;
 
   useEffect(() => {
+    if (standalone) {
+      document.title = 'LidarStage Target Output Window';
+    }
+  }, [standalone]);
+
+  useEffect(() => {
     let animationFrameId: number;
 
     const render = () => {
@@ -43,38 +49,120 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
       const w = rect.width;
       const h = rect.height;
 
-      // 1. Fill Background
+      // Determine Sub-Region / ROI mapping for Ultrawide LED walls (e.g. NovaStar 3360x672, Touch Left 2184x672)
+      const dCfg = state?.display;
+      const isSubRegion = Boolean(
+        dCfg?.sub_region_enabled ||
+        (dCfg?.touch_width && dCfg?.canvas_width && dCfg.touch_width < dCfg.canvas_width)
+      );
+
+      const canvasW = (isSubRegion && dCfg?.canvas_width && dCfg.canvas_width > 0) ? dCfg.canvas_width : w;
+      const canvasH = (isSubRegion && dCfg?.canvas_height && dCfg.canvas_height > 0) ? dCfg.canvas_height : h;
+      const touchW = (isSubRegion && dCfg?.touch_width && dCfg.touch_width > 0) ? dCfg.touch_width : canvasW;
+      const touchH = (isSubRegion && dCfg?.touch_height && dCfg.touch_height > 0) ? dCfg.touch_height : canvasH;
+      const touchOffX = (isSubRegion && dCfg?.touch_offset_x !== undefined) ? dCfg.touch_offset_x : 0;
+      const touchOffY = (isSubRegion && dCfg?.touch_offset_y !== undefined) ? dCfg.touch_offset_y : 0;
+
+      const scaleX = w / canvasW;
+      const scaleY = h / canvasH;
+
+      const activeLeft = touchOffX * scaleX;
+      const activeTop = touchOffY * scaleY;
+      const activeW = touchW * scaleX;
+      const activeH = touchH * scaleY;
+
+      // 1. Fill Background (Pure black ensures inactive LED wall pixels remain completely unlit)
       ctx.fillStyle = backgroundColor;
       ctx.fillRect(0, 0, w, h);
 
-      // 2. Subtle Calibration Grid (if enabled)
+      // 2. Subtle Calibration Grid (if enabled, bound to interactive area)
       if (showGrid) {
         ctx.lineWidth = 1;
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
         const step = 60;
-        for (let x = 0; x < w; x += step) {
-          ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+        for (let x = activeLeft; x <= activeLeft + activeW; x += step) {
+          ctx.beginPath(); ctx.moveTo(x, activeTop); ctx.lineTo(x, activeTop + activeH); ctx.stroke();
         }
-        for (let y = 0; y < h; y += step) {
-          ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+        for (let y = activeTop; y <= activeTop + activeH; y += step) {
+          ctx.beginPath(); ctx.moveTo(activeLeft, y); ctx.lineTo(activeLeft + activeW, y); ctx.stroke();
         }
       }
 
-      // 3. Interaction Zone Outline (if enabled)
-      if (showZone) {
+      // 3. Interaction Zone Outline & Sub-Region Boundary Divider
+      if (showZone || isSubRegion) {
         ctx.lineWidth = 2;
-        ctx.strokeStyle = 'rgba(0, 255, 170, 0.3)';
+        ctx.strokeStyle = 'rgba(0, 229, 255, 0.35)';
         ctx.setLineDash([8, 6]);
-        ctx.strokeRect(20, 20, w - 40, h - 40);
+        ctx.strokeRect(activeLeft + 8, activeTop + 8, activeW - 16, activeH - 16);
         ctx.setLineDash([]);
+
+        // If this is a sub-region wall, draw visual boundaries for any non-touch areas (Left, Right, or Center)
+        if (isSubRegion) {
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = '#38bdf8';
+
+          // 1. If inactive zone exists to the LEFT of the touch area (e.g. Touch on Right side)
+          if (activeLeft > 10) {
+            ctx.beginPath();
+            ctx.moveTo(activeLeft, 0);
+            ctx.lineTo(activeLeft, h);
+            ctx.stroke();
+
+            // Left inactive zone label
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+            ctx.font = '10px "JetBrains Mono", monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText(`NON-TOUCH LED WALL (${touchOffX}px)`, activeLeft - 16, 30);
+
+            // Touch zone label on the inner right
+            ctx.fillStyle = 'rgba(8, 12, 22, 0.85)';
+            ctx.fillRect(activeLeft + 15, 14, 155, 24);
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(activeLeft + 15, 14, 155, 24);
+            ctx.fillStyle = '#38bdf8';
+            ctx.font = 'bold 11px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.fillText(`TOUCH ZONE (${touchW}px)`, activeLeft + 92, 30);
+          }
+
+          // 2. If inactive zone exists to the RIGHT of the touch area (e.g. Touch on Left side)
+          if (activeLeft + activeW < w - 10) {
+            const divXRight = activeLeft + activeW;
+            ctx.beginPath();
+            ctx.moveTo(divXRight, 0);
+            ctx.lineTo(divXRight, h);
+            ctx.stroke();
+
+            // Touch zone label on the inner left (if not already drawn on the left)
+            if (activeLeft <= 10) {
+              ctx.fillStyle = 'rgba(8, 12, 22, 0.85)';
+              ctx.fillRect(divXRight - 170, 14, 155, 24);
+              ctx.strokeStyle = '#38bdf8';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(divXRight - 170, 14, 155, 24);
+              ctx.fillStyle = '#38bdf8';
+              ctx.font = 'bold 11px "JetBrains Mono", monospace';
+              ctx.textAlign = 'center';
+              ctx.fillText(`TOUCH ZONE (${touchW}px)`, divXRight - 92, 30);
+            }
+
+            // Right inactive zone label
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+            ctx.font = '10px "JetBrains Mono", monospace';
+            ctx.textAlign = 'left';
+            const rightW = canvasW - (touchOffX + touchW);
+            ctx.fillText(`NON-TOUCH LED WALL (${rightW}px)`, divXRight + 16, 30);
+          }
+        }
       }
 
       // 4. Tracked Hand / Person Entities
       if (state?.tracks && state.tracks.length > 0) {
         for (const track of state.tracks) {
-          // Transform normalized [0..1] to screen pixel coordinates
-          const tx = track.norm_x * w;
-          const ty = track.norm_y * h;
+          // Transform normalized [0..1] within active touch surface
+          const tx = activeLeft + track.norm_x * activeW;
+          const ty = activeTop + track.norm_y * activeH;
           const tRadius = Math.max(22, track.radius * 60);
 
           // A. Glowing Motion Trail
@@ -82,8 +170,8 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
             ctx.beginPath();
             for (let i = 0; i < track.trail.length; i++) {
               const [trNormX, trNormY] = track.trail[i];
-              const trX = trNormX * w;
-              const trY = trNormY * h;
+              const trX = activeLeft + trNormX * activeW;
+              const trY = activeTop + trNormY * activeH;
               if (i === 0) ctx.moveTo(trX, trY);
               else ctx.lineTo(trX, trY);
             }
@@ -149,8 +237,8 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
 
           // Forward Motion Predictor Vector & Reticle
           if (track.pred_norm_x !== undefined && track.pred_norm_y !== undefined) {
-            const px = track.pred_norm_x * w;
-            const py = track.pred_norm_y * h;
+            const px = activeLeft + track.pred_norm_x * activeW;
+            const py = activeTop + track.pred_norm_y * activeH;
             const distPx = Math.hypot(px - tx, py - ty);
 
             if (distPx > 1.5) {
@@ -200,8 +288,8 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
         const curPt = curIdx < calSession.points.length ? calSession.points[curIdx] : null;
 
         if (curPt) {
-          const targetX = curPt.norm_x * w;
-          const targetY = curPt.norm_y * h;
+          const targetX = activeLeft + curPt.norm_x * activeW;
+          const targetY = activeTop + curPt.norm_y * activeH;
           const progress = calSession.progress || 0.0;
 
           const timeSec = Date.now() / 1000;
@@ -252,8 +340,8 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
           ctx.lineWidth = 1;
           const badgeW = 240;
           const badgeH = 50;
-          const bx = Math.max(10, Math.min(w - badgeW - 10, targetX - badgeW / 2));
-          const by = targetY > h / 2 ? targetY - 110 : targetY + 60;
+          const bx = Math.max(activeLeft + 10, Math.min(activeLeft + activeW - badgeW - 10, targetX - badgeW / 2));
+          const by = targetY > activeTop + activeH / 2 ? targetY - 110 : targetY + 60;
 
           ctx.fillRect(bx, by, badgeW, badgeH);
           ctx.strokeRect(bx, by, badgeW, badgeH);
@@ -277,8 +365,8 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
         manualGrid.points.forEach((pt) => {
           const isAct = activePt?.id === pt.id;
           const isCaptured = pt.captured;
-          const px = pt.target_norm_x * w;
-          const py = pt.target_norm_y * h;
+          const px = activeLeft + pt.target_norm_x * activeW;
+          const py = activeTop + pt.target_norm_y * activeH;
 
           // Target circle color: Active=Cyan, Captured=Emerald, Default=Dim Slate
           ctx.strokeStyle = isAct ? '#00e5ff' : isCaptured ? '#10b981' : 'rgba(255, 255, 255, 0.25)';

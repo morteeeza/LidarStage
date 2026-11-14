@@ -41,6 +41,15 @@ class DisplayConfig:
     orientation_deg: int = 0           # 0, 90, 180, 270
     touch_plane_offset_mm: float = 120.0 # Fixed distance of 2D LiDAR scan plane from LED surface
 
+    # Sub-Region / ROI Support for Ultrawide LED Walls (e.g. NovaStar 3360x672 with Left 2184x672 Touch)
+    sub_region_enabled: bool = False
+    canvas_width: int = 0              # Total LED wall canvas width in pixels (e.g. 3360)
+    canvas_height: int = 0             # Total LED wall canvas height in pixels (e.g. 672)
+    touch_width: int = 0               # Active interactive touch width in pixels (e.g. 2184)
+    touch_height: int = 0              # Active interactive touch height in pixels (e.g. 672)
+    touch_offset_x: int = 0            # Horizontal offset from left edge in pixels (e.g. 0 for left-aligned)
+    touch_offset_y: int = 0            # Vertical offset from top edge in pixels (e.g. 0)
+
     def __init__(
         self,
         display_type: str = "LED_WALL",
@@ -57,7 +66,14 @@ class DisplayConfig:
         touch_plane_offset_mm: float = 120.0,
         width: Optional[float] = None,
         height: Optional[float] = None,
-        size_unit: Optional[str] = None
+        size_unit: Optional[str] = None,
+        sub_region_enabled: bool = False,
+        canvas_width: int = 0,
+        canvas_height: int = 0,
+        touch_width: int = 0,
+        touch_height: int = 0,
+        touch_offset_x: int = 0,
+        touch_offset_y: int = 0
     ):
         if width is not None:
             physical_width = width
@@ -79,11 +95,19 @@ class DisplayConfig:
         self.resolution_width = int(resolution_width)
         self.resolution_height = int(resolution_height)
         self.aspect_ratio = aspect_ratio
-        self.output_monitor_id = output_monitor_id
-        self.output_monitor_name = output_monitor_name
+        self.output_monitor_id = int(output_monitor_id)
+        self.output_monitor_name = str(output_monitor_name)
         self.window_mode = window_mode
         self.orientation_deg = orientation_deg
-        self.touch_plane_offset_mm = touch_plane_offset_mm
+        self.touch_plane_offset_mm = float(touch_plane_offset_mm)
+
+        self.sub_region_enabled = bool(sub_region_enabled)
+        self.canvas_width = int(canvas_width)
+        self.canvas_height = int(canvas_height)
+        self.touch_width = int(touch_width)
+        self.touch_height = int(touch_height)
+        self.touch_offset_x = int(touch_offset_x)
+        self.touch_offset_y = int(touch_offset_y)
 
     @property
     def width(self) -> float:
@@ -112,6 +136,16 @@ class DisplayConfig:
 
     def get_height_in_mm(self) -> float:
         return self.get_height_in_meters() * 1000.0
+
+    def get_effective_canvas_res(self) -> Tuple[int, int]:
+        cw = self.canvas_width if self.sub_region_enabled and self.canvas_width > 0 else self.resolution_width
+        ch = self.canvas_height if self.sub_region_enabled and self.canvas_height > 0 else self.resolution_height
+        return (cw, ch)
+
+    def get_effective_touch_res(self) -> Tuple[int, int]:
+        tw = self.touch_width if self.sub_region_enabled and self.touch_width > 0 else self.resolution_width
+        th = self.touch_height if self.sub_region_enabled and self.touch_height > 0 else self.resolution_height
+        return (tw, th)
 
 
 @dataclass
@@ -716,6 +750,108 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "tracker": {"cluster_distance_m": 0.40, "min_cluster_points": 2, "max_cluster_radius_m": 1.2,
                     "smoothing_factor": 0.2, "max_missed_frames": 10, "dwell_time_trigger_sec": 2.0,
                     "lost_timeout_sec": 0.35, "jump_threshold_m": 0.20},
+        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+    },
+    "NovaStar 3360x672 (Touch Right 2184x672)": {
+        "display": {
+            "display_type": "LED_WALL", "physical_width": 3.5, "physical_height": 1.077,
+            "unit": "m", "resolution_width": 2184, "resolution_height": 672, "aspect_ratio": "13:4",
+            "sub_region_enabled": True,
+            "canvas_width": 3360, "canvas_height": 672,
+            "touch_width": 2184, "touch_height": 672,
+            "touch_offset_x": 1176, "touch_offset_y": 0,
+            "window_mode": "BORDERLESS"
+        },
+        "sensor": {
+            "mount_position": "TOP", "offset_x_m": 0.0, "offset_y_m": 0.3,
+            "rotation_deg": 180.0, "distance_from_plane_m": 0.05,
+            "scan_direction": "CLOCKWISE"
+        },
+        "calibration": {
+            "zone_shape": "RECTANGLE",
+            "rect_min_x": -1.75, "rect_max_x": 1.75,
+            "rect_min_y": -0.6, "rect_max_y": 0.6,
+            "rotation_deg": 0.0, "scale_x": 1.0, "scale_y": 1.0,
+            "flip_x": True, "flip_y": False, "sensor_height_m": 1.5
+        },
+        "filtering": {"min_distance_m": 0.1, "max_distance_m": 6.0, "min_intensity": 10, "near_noise_filter": True},
+        "tracker": {
+            "cluster_distance_m": 0.25, "min_cluster_points": 2, "max_cluster_radius_m": 0.5,
+            "smoothing_factor": 0.35, "max_missed_frames": 4, "dwell_time_trigger_sec": 0.8,
+            "lost_timeout_sec": 0.25, "jump_threshold_m": 0.15,
+            "dbscan_epsilon_m": 0.08, "dbscan_min_samples": 2, "use_dbscan": True,
+            "adaptive_clustering_enabled": True, "min_hand_points": 2,
+            "finger_cluster_distance_m": 0.08, "hand_cluster_merge_distance_m": 0.20,
+            "max_hand_spread_m": 0.30
+        },
+        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+    },
+    "NovaStar 3360x672 (Touch Left 2184x672)": {
+        "display": {
+            "display_type": "LED_WALL", "physical_width": 3.5, "physical_height": 1.077,
+            "unit": "m", "resolution_width": 2184, "resolution_height": 672, "aspect_ratio": "13:4",
+            "sub_region_enabled": True,
+            "canvas_width": 3360, "canvas_height": 672,
+            "touch_width": 2184, "touch_height": 672,
+            "touch_offset_x": 0, "touch_offset_y": 0,
+            "window_mode": "BORDERLESS"
+        },
+        "sensor": {
+            "mount_position": "TOP", "offset_x_m": 0.0, "offset_y_m": 0.3,
+            "rotation_deg": 180.0, "distance_from_plane_m": 0.05,
+            "scan_direction": "CLOCKWISE"
+        },
+        "calibration": {
+            "zone_shape": "RECTANGLE",
+            "rect_min_x": -1.75, "rect_max_x": 1.75,
+            "rect_min_y": -0.6, "rect_max_y": 0.6,
+            "rotation_deg": 0.0, "scale_x": 1.0, "scale_y": 1.0,
+            "flip_x": True, "flip_y": False, "sensor_height_m": 1.5
+        },
+        "filtering": {"min_distance_m": 0.1, "max_distance_m": 6.0, "min_intensity": 10, "near_noise_filter": True},
+        "tracker": {
+            "cluster_distance_m": 0.25, "min_cluster_points": 2, "max_cluster_radius_m": 0.5,
+            "smoothing_factor": 0.35, "max_missed_frames": 4, "dwell_time_trigger_sec": 0.8,
+            "lost_timeout_sec": 0.25, "jump_threshold_m": 0.15,
+            "dbscan_epsilon_m": 0.08, "dbscan_min_samples": 2, "use_dbscan": True,
+            "adaptive_clustering_enabled": True, "min_hand_points": 2,
+            "finger_cluster_distance_m": 0.08, "hand_cluster_merge_distance_m": 0.20,
+            "max_hand_spread_m": 0.30
+        },
+        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+    },
+    "NovaStar 3360x672 (Touch Center 2184x672)": {
+        "display": {
+            "display_type": "LED_WALL", "physical_width": 3.5, "physical_height": 1.077,
+            "unit": "m", "resolution_width": 2184, "resolution_height": 672, "aspect_ratio": "13:4",
+            "sub_region_enabled": True,
+            "canvas_width": 3360, "canvas_height": 672,
+            "touch_width": 2184, "touch_height": 672,
+            "touch_offset_x": 588, "touch_offset_y": 0,
+            "window_mode": "BORDERLESS"
+        },
+        "sensor": {
+            "mount_position": "TOP", "offset_x_m": 0.0, "offset_y_m": 0.3,
+            "rotation_deg": 180.0, "distance_from_plane_m": 0.05,
+            "scan_direction": "CLOCKWISE"
+        },
+        "calibration": {
+            "zone_shape": "RECTANGLE",
+            "rect_min_x": -1.75, "rect_max_x": 1.75,
+            "rect_min_y": -0.6, "rect_max_y": 0.6,
+            "rotation_deg": 0.0, "scale_x": 1.0, "scale_y": 1.0,
+            "flip_x": True, "flip_y": False, "sensor_height_m": 1.5
+        },
+        "filtering": {"min_distance_m": 0.1, "max_distance_m": 6.0, "min_intensity": 10, "near_noise_filter": True},
+        "tracker": {
+            "cluster_distance_m": 0.25, "min_cluster_points": 2, "max_cluster_radius_m": 0.5,
+            "smoothing_factor": 0.35, "max_missed_frames": 4, "dwell_time_trigger_sec": 0.8,
+            "lost_timeout_sec": 0.25, "jump_threshold_m": 0.15,
+            "dbscan_epsilon_m": 0.08, "dbscan_min_samples": 2, "use_dbscan": True,
+            "adaptive_clustering_enabled": True, "min_hand_points": 2,
+            "finger_cluster_distance_m": 0.08, "hand_cluster_merge_distance_m": 0.20,
+            "max_hand_spread_m": 0.30
+        },
         "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
     }
 }

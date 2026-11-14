@@ -94,6 +94,13 @@ class OutputDispatcher:
         self.disp_w_mm = disp_w_m * 1000.0
         self.disp_h_mm = disp_h_m * 1000.0
 
+        # Sub-region / ROI attributes for ultrawide LED walls (e.g. NovaStar)
+        self.sub_region_enabled = bool(getattr(disp, "sub_region_enabled", False))
+        self.canvas_width = int(getattr(disp, "canvas_width", 0)) if self.sub_region_enabled and getattr(disp, "canvas_width", 0) > 0 else self.screen_width
+        self.canvas_height = int(getattr(disp, "canvas_height", 0)) if self.sub_region_enabled and getattr(disp, "canvas_height", 0) > 0 else self.screen_height
+        self.touch_offset_x = int(getattr(disp, "touch_offset_x", 0)) if self.sub_region_enabled else 0
+        self.touch_offset_y = int(getattr(disp, "touch_offset_y", 0)) if self.sub_region_enabled else 0
+
     def update_config(self, config: OutputConfig, display_config: Optional[Any] = None):
         with self._lock:
             self.config = config
@@ -223,6 +230,10 @@ class OutputDispatcher:
                             mm_y = round(getattr(t, "mm_y", norm_y * self.disp_h_mm), 1)
                             scr_x = int(round(norm_x * (self.screen_width - 1)))
                             scr_y = int(round(norm_y * (self.screen_height - 1)))
+                            canvas_x = self.touch_offset_x + scr_x
+                            canvas_y = self.touch_offset_y + scr_y
+                            canvas_norm_x = round(canvas_x / max(1, self.canvas_width - 1), 4)
+                            canvas_norm_y = round(canvas_y / max(1, self.canvas_height - 1), 4)
                             clean_tracks.append({
                                 "id": t.id,
                                 "norm_x": norm_x,
@@ -235,6 +246,10 @@ class OutputDispatcher:
                                 "mm_y": mm_y,
                                 "screen_x": scr_x,
                                 "screen_y": scr_y,
+                                "canvas_x": canvas_x,
+                                "canvas_y": canvas_y,
+                                "canvas_norm_x": canvas_norm_x,
+                                "canvas_norm_y": canvas_norm_y,
                                 "stage_x": round(t.x, 3),
                                 "stage_y": round(t.y, 3),
                                 "x": round(t.x, 3),
@@ -252,6 +267,13 @@ class OutputDispatcher:
                             "tracks": clean_tracks,
                             "touches": active_touches if active_touches else clean_tracks,
                             "events": events,
+                            "canvas": {
+                                "width": self.canvas_width,
+                                "height": self.canvas_height,
+                                "touch_offset_x": self.touch_offset_x,
+                                "touch_offset_y": self.touch_offset_y,
+                                "sub_region_enabled": self.sub_region_enabled,
+                            },
                         }
                         raw_json = json.dumps(payload, separators=(',', ':')).encode("utf-8")
                         udp_sock.sendto(raw_json, (udp_host, udp_port))
@@ -381,6 +403,10 @@ class OutputDispatcher:
                             mm_y = round(float(t.get("mm_y", norm_y * self.disp_h_mm)), 1)
                             scr_x = int(round(norm_x * (self.screen_width - 1)))
                             scr_y = int(round(norm_y * (self.screen_height - 1)))
+                            canvas_x = self.touch_offset_x + scr_x
+                            canvas_y = self.touch_offset_y + scr_y
+                            canvas_norm_x = round(canvas_x / max(1, self.canvas_width - 1), 4)
+                            canvas_norm_y = round(canvas_y / max(1, self.canvas_height - 1), 4)
                             active_touches.append({
                                 "id": t.get("id"),
                                 "norm_x": norm_x,
@@ -389,6 +415,10 @@ class OutputDispatcher:
                                 "mm_y": mm_y,
                                 "screen_x": scr_x,
                                 "screen_y": scr_y,
+                                "canvas_x": canvas_x,
+                                "canvas_y": canvas_y,
+                                "canvas_norm_x": canvas_norm_x,
+                                "canvas_norm_y": canvas_norm_y,
                                 "stage_x": st_x,
                                 "stage_y": st_y,
                                 "x": st_x,
@@ -408,6 +438,10 @@ class OutputDispatcher:
                             mm_y = round(float(getattr(t, "mm_y", norm_y * self.disp_h_mm)), 1)
                             scr_x = int(round(norm_x * (self.screen_width - 1)))
                             scr_y = int(round(norm_y * (self.screen_height - 1)))
+                            canvas_x = self.touch_offset_x + scr_x
+                            canvas_y = self.touch_offset_y + scr_y
+                            canvas_norm_x = round(canvas_x / max(1, self.canvas_width - 1), 4)
+                            canvas_norm_y = round(canvas_y / max(1, self.canvas_height - 1), 4)
                             active_touches.append({
                                 "id": t.id,
                                 "norm_x": norm_x,
@@ -416,6 +450,10 @@ class OutputDispatcher:
                                 "mm_y": mm_y,
                                 "screen_x": scr_x,
                                 "screen_y": scr_y,
+                                "canvas_x": canvas_x,
+                                "canvas_y": canvas_y,
+                                "canvas_norm_x": canvas_norm_x,
+                                "canvas_norm_y": canvas_norm_y,
                                 "stage_x": st_x,
                                 "stage_y": st_y,
                                 "x": st_x,
@@ -433,6 +471,13 @@ class OutputDispatcher:
                     "track_count": len(active_touches),
                     "touches": active_touches,
                     "tracks": active_touches,
+                    "canvas": {
+                        "width": self.canvas_width,
+                        "height": self.canvas_height,
+                        "touch_offset_x": self.touch_offset_x,
+                        "touch_offset_y": self.touch_offset_y,
+                        "sub_region_enabled": self.sub_region_enabled,
+                    },
                 }
                 raw_json = json.dumps(payload, separators=(',', ':')).encode("utf-8")
                 udp_sock.sendto(raw_json, (udp_host, udp_port))

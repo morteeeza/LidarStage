@@ -1,5 +1,5 @@
 {
-  "preset_name": "Monitor 72x40cm (Top Mount)",
+  "preset_name": "NovaStar 3360x672 (Touch Right 2184x672)",
   "serial": {
     "port": "COM3",
     "baudrate": 230400,
@@ -10,29 +10,36 @@
     "send_start_command": false
   },
   "display": {
-    "display_type": "MONITOR",
-    "physical_width": 72.0,
-    "physical_height": 40.0,
-    "unit": "cm",
-    "resolution_width": 1920,
-    "resolution_height": 1080,
-    "aspect_ratio": "16:9",
-    "output_monitor_id": 0,
-    "output_monitor_name": "",
+    "display_type": "CUSTOM",
+    "physical_width": 7.0,
+    "physical_height": 2.62,
+    "unit": "m",
+    "resolution_width": 2184,
+    "resolution_height": 672,
+    "aspect_ratio": "2.67:1",
+    "output_monitor_id": 1,
+    "output_monitor_name": "\\\\.\\DISPLAY2",
     "window_mode": "BORDERLESS",
     "orientation_deg": 0,
-    "touch_plane_offset_mm": 40
+    "touch_plane_offset_mm": 40.0,
+    "sub_region_enabled": true,
+    "canvas_width": 3360,
+    "canvas_height": 672,
+    "touch_width": 2184,
+    "touch_height": 672,
+    "touch_offset_x": 1176,
+    "touch_offset_y": 0
   },
   "sensor": {
     "mount_position": "TOP",
-    "sensor_x_m": -0.1,
-    "sensor_y_m": 0.3,
+    "sensor_x_m": 0.02,
+    "sensor_y_m": 0.86,
     "sensor_z_m": 0.05,
     "sensor_yaw_deg": 0,
     "sensor_pitch_deg": 0,
     "sensor_roll_deg": 0,
-    "offset_x_m": -0.1,
-    "offset_y_m": 0.3,
+    "offset_x_m": 0.02,
+    "offset_y_m": 0.86,
     "distance_from_plane_m": 0.05,
     "rotation_deg": 0,
     "orientation": "PARALLEL",
@@ -41,17 +48,17 @@
     "flip_y": false,
     "interaction_plane_offset_m": 0.08,
     "min_range_m": 0.1,
-    "max_range_m": 4
+    "max_range_m": 6
   },
   "calibration": {
     "zone_shape": "RECTANGLE",
-    "rect_min_x": -0.41,
-    "rect_max_x": 0.41,
-    "rect_min_y": -0.22,
-    "rect_max_y": 0.25,
+    "rect_min_x": -3.52,
+    "rect_max_x": 3.04,
+    "rect_min_y": -1.37,
+    "rect_max_y": 1.56,
     "circle_center_x": 0,
     "circle_center_y": 0,
-    "circle_radius": 0.41,
+    "circle_radius": 3,
     "translation_x": 0,
     "translation_y": 0,
     "rotation_deg": 0,
@@ -59,72 +66,42 @@
     "scale_y": 1,
     "flip_x": true,
     "flip_y": false,
-    "sensor_height_m": 1,
+    "sensor_height_m": 1.5,
     "homography_matrix": [
-      1.3853296858643855,
-      0.14748654867680216,
-      0.5173910506187307,
-      0.16126265813631585,
-      -2.428939344861508,
-      0.5404922239332514,
-      -0.018366635624755986,
-      0.06965150370147775,
+      0.44,
+      -1.0480146640790421e-16,
+      0.4999999999999999,
+      1.4987921181415651e-16,
+      -0.43999999999999995,
+      0.5000000000000001,
+      1.4422220147876725e-16,
+      -3.365184701171236e-16,
       1.0
     ],
     "local_warp": [
       {
         "u": 0.06,
         "v": 0.06,
-        "du": -0.00226805006379191,
-        "dv": 0.0031904595859155588
-      },
-      {
-        "u": 0.5,
-        "v": 0.06,
-        "du": 0.009135920583160761,
-        "dv": 0.012411666380173464
+        "du": 1.942890293094024e-16,
+        "dv": -2.7755575615628914e-17
       },
       {
         "u": 0.94,
         "v": 0.06,
-        "du": -0.0016550402845515455,
-        "dv": -0.011663027320999747
-      },
-      {
-        "u": 0.06,
-        "v": 0.5,
-        "du": -0.008043335904062102,
-        "dv": -0.018166540616775917
-      },
-      {
-        "u": 0.5,
-        "v": 0.5,
-        "du": -0.0036443818979224885,
-        "dv": 0.0055271726318829595
-      },
-      {
-        "u": 0.94,
-        "v": 0.5,
-        "du": 0.0003407701109018335,
-        "dv": 0.003937222142924357
-      },
-      {
-        "u": 0.06,
-        "v": 0.94,
-        "du": 0.005887728930651419,
-        "dv": 0.001575913225744796
-      },
-      {
-        "u": 0.5,
-        "v": 0.94,
-        "du": 0.0035540799711099025,
-        "dv": 0.008134972880558089
+        "du": 0.0,
+        "dv": -3.469446951953614e-16
       },
       {
         "u": 0.94,
         "v": 0.94,
-        "du": -0.003305500794222649,
-        "dv": -0.004952382148446066
+        "du": 4.440892098500626e-16,
+        "dv": 2.220446049250313e-16
+      },
+      {
+        "u": 0.06,
+        "v": 0.94,
+        "du": 1.3877787807814457e-17,
+        "dv": 2.220446049250313e-16
       }
     ],
     "background_model": {
@@ -3737,9 +3714,9 @@
         }
       }
     },
-    "calibration_mode": "9_POINT",
+    "calibration_mode": "4_POINT",
     "calibration_quality": "EXCELLENT",
-    "calibration_profile_name": "Main LED Wall",
+    "calibration_profile_name": "Integration Test Profile",
     "profile_fingerprint": "",
     "profile_status": "VALID",
     "zone_revision": 1,
@@ -3748,7 +3725,7 @@
   },
   "filtering": {
     "min_distance_m": 0.1,
-    "max_distance_m": 4,
+    "max_distance_m": 6,
     "min_intensity": 10,
     "near_noise_filter": true,
     "enable_angular_roi": false,
@@ -3759,34 +3736,34 @@
     "max_scan_age_sec": 0.4
   },
   "tracker": {
-    "cluster_distance_m": 0.15,
-    "min_cluster_points": 3,
+    "cluster_distance_m": 0.25,
+    "min_cluster_points": 2,
     "use_kalman_filter": false,
     "kalman_process_noise": 0.8,
     "kalman_measurement_noise": 0.006,
     "kalman_adaptive_r": true,
     "enable_latency_compensation": false,
-    "measured_latency_ms": 2.4663259999852016,
+    "measured_latency_ms": 3.5280859998601954,
     "max_extrapolation_ms": 150,
     "min_speed_for_prediction": 0.01,
-    "max_cluster_radius_m": 0.3,
-    "smoothing_factor": 0.95,
+    "max_cluster_radius_m": 0.5,
+    "smoothing_factor": 0.35,
     "max_missed_frames": 4,
     "association_max_distance_m": 0.6,
     "dwell_time_trigger_sec": 0.8,
-    "jump_threshold_m": 0.05,
-    "hand_cluster_merge_distance_m": 0.16,
-    "finger_cluster_distance_m": 0.05,
-    "min_hand_points": 3,
-    "max_hand_spread_m": 0.22,
+    "jump_threshold_m": 0.15,
+    "hand_cluster_merge_distance_m": 0.2,
+    "finger_cluster_distance_m": 0.08,
+    "min_hand_points": 2,
+    "max_hand_spread_m": 0.3,
     "hand_touch_mode": "CENTROID",
     "touch_anchor_mode": "WRIST_CENTROID",
     "confirmation_frames": 2,
-    "lost_timeout_sec": 0.15,
-    "display_width_mm": 720.0,
-    "display_height_mm": 400.0,
-    "dbscan_epsilon_m": 0.03,
-    "dbscan_min_samples": 3,
+    "lost_timeout_sec": 0.25,
+    "display_width_mm": 7000.0,
+    "display_height_mm": 2620.0,
+    "dbscan_epsilon_m": 0.08,
+    "dbscan_min_samples": 2,
     "use_dbscan": true,
     "adaptive_clustering_enabled": true,
     "use_trimmed_mean": false,
@@ -3817,7 +3794,7 @@
     "mouse_screen_width": 1920,
     "mouse_screen_height": 1080,
     "mouse_click_on_dwell": false,
-    "mouse_pointer_speed": 1,
+    "mouse_pointer_speed": 1.0,
     "mouse_smoothing_factor": 0.35,
     "mouse_dwell_duration_sec": 1,
     "mouse_edge_dead_zone_px": 20,

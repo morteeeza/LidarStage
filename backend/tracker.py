@@ -993,10 +993,23 @@ class StageTracker:
         return labels
 
     def _cluster_dbscan(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
-        """DBSCAN clustering strategy (sklearn or fast spatial NumPy fallback)."""
-        epsilon = float(getattr(self.config, "dbscan_epsilon_m", 0.08))
-        min_samples = int(getattr(self.config, "dbscan_min_samples", 3))
-        return DBSCANClustering(epsilon_m=epsilon, min_samples=min_samples).cluster(active_pts)
+        """
+        DBSCAN clustering strategy (sklearn or fast spatial NumPy fallback).
+        Dynamically adapts epsilon at long distances to compensate for LiDAR beam angular divergence,
+        guaranteeing reliable hand/finger clustering even at wide angles and outer wall corners.
+        """
+        base_eps = float(getattr(self.config, "dbscan_epsilon_m", 0.08))
+        min_samples = int(getattr(self.config, "dbscan_min_samples", 2))
+        adaptive = getattr(self.config, "adaptive_clustering_enabled", True)
+
+        if adaptive and active_pts:
+            # Scale epsilon when points are far from sensor to account for beam spread (0.8 deg = 0.014 rad)
+            avg_dist = float(np.mean([getattr(p, "distance_m", 1.5) for p in active_pts]))
+            if avg_dist > 1.8:
+                eps_scaled = avg_dist * 0.014 * 2.2
+                base_eps = max(base_eps, min(0.14, eps_scaled))
+
+        return DBSCANClustering(epsilon_m=base_eps, min_samples=min_samples).cluster(active_pts)
 
     def _cluster_bfs(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
         """Fast BFS spatial connected-component clustering with range-dependent adaptive spacing."""
@@ -1531,8 +1544,8 @@ class HandTracker:
         # - Point-to-point minimum distance <= hand_cluster_merge_distance_m
         # - Sub-cluster centroid distance <= merge_dist * 1.35
         # - Combined bounding span <= max_hand_spread_m (prevents merging separate hands)
-        merge_dist = getattr(self.config, "hand_cluster_merge_distance_m", 0.16)
-        max_spread = getattr(self.config, "max_hand_spread_m", 0.22)
+        merge_dist = getattr(self.config, "hand_cluster_merge_distance_m", 0.20)
+        max_spread = getattr(self.config, "max_hand_spread_m", 0.30)
         num_sc = len(sub_clusters)
 
         sc_centroids = [
@@ -1588,8 +1601,14 @@ class HandTracker:
                 hand_sc_counts.append(sc_count)
 
         # 4. Filter and select best hand candidate
-        min_pts = int(min_points_override) if min_points_override is not None else getattr(self.config, "min_hand_points", 3)
-        max_spread = getattr(self.config, "max_hand_spread_m", 0.22)
+        # Scale minimum points: at far distances (> 2.0m), allow 2 points for sparse hand returns
+        configured_min_pts = int(getattr(self.config, "min_hand_points", 2))
+        if min_points_override is not None:
+            min_pts = int(min_points_override)
+        else:
+            mean_dist = float(np.mean([getattr(p, "distance_m", 1.5) for p in cand_pts])) if cand_pts else 1.0
+            min_pts = 2 if mean_dist > 2.0 else configured_min_pts
+        max_spread = getattr(self.config, "max_hand_spread_m", 0.30)
 
         valid_hands = []
         for h_pts, sc_cnt in zip(hand_candidates, hand_sc_counts):

@@ -28,6 +28,7 @@ import {
   ChevronUp,
   RefreshCw,
   Wand2,
+  ExternalLink,
 } from 'lucide-react';
 
 interface ManualGridFineTuningProps {
@@ -35,6 +36,7 @@ interface ManualGridFineTuningProps {
   config: AppConfig | null;
   onSendCommand: (cmd: Record<string, any>) => void;
   onProceedToStage?: () => void;
+  onOpenOutputWindow?: () => void;
 }
 
 // Gentle Web Audio feedback chime on smart record
@@ -64,6 +66,7 @@ export const ManualGridFineTuning: React.FC<ManualGridFineTuningProps> = ({
   config,
   onSendCommand,
   onProceedToStage,
+  onOpenOutputWindow,
 }) => {
   const manualGrid = state?.manual_grid;
   const activePt = manualGrid?.active_point;
@@ -669,6 +672,30 @@ export const ManualGridFineTuning: React.FC<ManualGridFineTuningProps> = ({
             <Sparkles size={14} />
             {manualGrid?.live_test ? 'Live Test: ON' : 'Live Test'}
           </button>
+
+          {/* Open Wall Target Window Button */}
+          {onOpenOutputWindow && (
+            <button
+              onClick={onOpenOutputWindow}
+              title="Open Target Window on selected display output"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '7px 12px',
+                backgroundColor: 'rgba(56, 189, 248, 0.12)',
+                border: '1px solid #38bdf8',
+                borderRadius: 6,
+                color: '#38bdf8',
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <ExternalLink size={14} />
+              Open Target Window
+            </button>
+          )}
 
           {/* Reset Point Button */}
           <button

@@ -488,41 +488,53 @@ export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
     // 3. Sensor Representation & Puck (Drawn before zone so zone overlays clearly)
     const sensorScreenX = toScreenX(sensor.offset_x_m);
     const sensorScreenY = toScreenY(sensor.offset_y_m);
+    const sensorRad = (((sensor.rotation_deg || 0) - 90) * Math.PI) / 180.0;
 
-    // FOV Cone
-    const sensorRad = ((sensor.rotation_deg - 90) * Math.PI) / 180.0;
-    const fovHalfAngle = (120 * Math.PI) / 180.0;
-    const fovRangePx = Math.min(sensor.max_range_m * canvasScale, Math.max(w, h) * 2);
+    // 3. Sensor Scan Field / Coverage
+    const fovRangePx = Math.min((sensor.max_range_m || 6.0) * canvasScale, Math.max(w, h) * 2);
+    const hasAngularROI = Boolean(filtering.enable_angular_roi);
 
-    const fovGrad = ctx.createRadialGradient(
-      sensorScreenX, sensorScreenY, 5,
-      sensorScreenX, sensorScreenY, fovRangePx
-    );
-    fovGrad.addColorStop(0, 'rgba(0, 255, 170, 0.15)');
-    fovGrad.addColorStop(1, 'rgba(0, 255, 170, 0.0)');
+    if (hasAngularROI) {
+      const aMinRad = ((((filtering.angle_min_deg || 0) - 90) * Math.PI) / 180.0);
+      const aMaxRad = ((((filtering.angle_max_deg || 360) - 90) * Math.PI) / 180.0);
 
-    ctx.beginPath();
-    ctx.moveTo(sensorScreenX, sensorScreenY);
-    ctx.arc(sensorScreenX, sensorScreenY, fovRangePx, sensorRad - fovHalfAngle, sensorRad + fovHalfAngle);
-    ctx.closePath();
-    ctx.fillStyle = fovGrad;
-    ctx.fill();
+      const fovGrad = ctx.createRadialGradient(
+        sensorScreenX, sensorScreenY, 5,
+        sensorScreenX, sensorScreenY, fovRangePx
+      );
+      fovGrad.addColorStop(0, 'rgba(0, 255, 170, 0.12)');
+      fovGrad.addColorStop(1, 'rgba(0, 255, 170, 0.0)');
 
-    // FOV Edges
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(0, 255, 170, 0.35)';
-    ctx.beginPath();
-    ctx.moveTo(sensorScreenX, sensorScreenY);
-    ctx.lineTo(
-      sensorScreenX + Math.cos(sensorRad - fovHalfAngle) * fovRangePx,
-      sensorScreenY + Math.sin(sensorRad - fovHalfAngle) * fovRangePx
-    );
-    ctx.moveTo(sensorScreenX, sensorScreenY);
-    ctx.lineTo(
-      sensorScreenX + Math.cos(sensorRad + fovHalfAngle) * fovRangePx,
-      sensorScreenY + Math.sin(sensorRad + fovHalfAngle) * fovRangePx
-    );
-    ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(sensorScreenX, sensorScreenY);
+      ctx.arc(sensorScreenX, sensorScreenY, fovRangePx, aMinRad, aMaxRad);
+      ctx.closePath();
+      ctx.fillStyle = fovGrad;
+      ctx.fill();
+
+      // Explicit ROI Cutoff Lines
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(0, 255, 170, 0.4)';
+      ctx.beginPath();
+      ctx.moveTo(sensorScreenX, sensorScreenY);
+      ctx.lineTo(sensorScreenX + Math.cos(aMinRad) * fovRangePx, sensorScreenY + Math.sin(aMinRad) * fovRangePx);
+      ctx.moveTo(sensorScreenX, sensorScreenY);
+      ctx.lineTo(sensorScreenX + Math.cos(aMaxRad) * fovRangePx, sensorScreenY + Math.sin(aMaxRad) * fovRangePx);
+      ctx.stroke();
+    } else {
+      // 360-degree full omnidirectional planar scan coverage (No artificial angle clipping)
+      const fovGrad = ctx.createRadialGradient(
+        sensorScreenX, sensorScreenY, 5,
+        sensorScreenX, sensorScreenY, fovRangePx
+      );
+      fovGrad.addColorStop(0, 'rgba(0, 255, 170, 0.10)');
+      fovGrad.addColorStop(1, 'rgba(0, 255, 170, 0.0)');
+
+      ctx.beginPath();
+      ctx.arc(sensorScreenX, sensorScreenY, fovRangePx, 0, Math.PI * 2);
+      ctx.fillStyle = fovGrad;
+      ctx.fill();
+    }
 
     // 4. Live Range Filter Rings (Min Dist & Max Dist from Sensor)
     if (filtering.min_distance_m > 0.02) {
