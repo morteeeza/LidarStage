@@ -139,6 +139,33 @@ def _project_to_segment(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarr
     return a + t * ab
 
 
+def _convex_hull_2d(pts: np.ndarray) -> np.ndarray:
+    """Computes 2D convex hull vertices in CCW order via Andrew's monotone chain (no SciPy needed)."""
+    arr = np.asarray(pts, dtype=np.float64)
+    if len(arr) <= 2:
+        return arr
+    sorted_pts = sorted({(float(x), float(y)) for x, y in arr})
+    if len(sorted_pts) <= 2:
+        return np.array(sorted_pts, dtype=np.float64)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in sorted_pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+
+    upper = []
+    for p in reversed(sorted_pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+
+    return np.array(lower[:-1] + upper[:-1], dtype=np.float64)
+
+
 def _clamp_to_convex_polygon(p: np.ndarray, poly: np.ndarray) -> np.ndarray:
     """
     Clamps point p to convex polygon vertices ordered CCW or CW.
@@ -267,18 +294,14 @@ class ManualGridCorrector:
         self._dx_vals = np.array(dxs, dtype=np.float64)
         self._dy_vals = np.array(dys, dtype=np.float64)
 
-        # Build 2D Convex Hull boundary polygon for perimeter clamping
+        # Build 2D Convex Hull boundary polygon for perimeter clamping (pure-NumPy Andrew's monotone chain)
         try:
-            # Approximate perimeter bounding polygon from outer grid targets
-            # Since grid is 5x4, perimeter order:
-            # Top row left-to-right (0..4), Right col top-to-bottom (9, 14, 19),
-            # Bottom row right-to-left (18..15), Left col bottom-to-top (10, 5)
-            # Or use convex hull
-            from scipy.spatial import ConvexHull
-            hull = ConvexHull(self._pts_coords)
-            self._convex_hull_poly = self._pts_coords[hull.vertices]
+            hull_pts = _convex_hull_2d(self._pts_coords)
+            if len(hull_pts) >= 3:
+                self._convex_hull_poly = hull_pts
+            else:
+                raise ValueError("Degenerate hull")
         except Exception:
-            # Fallback: simple axis-aligned bounding box of control points
             min_u, max_u = float(np.min(pts_x)), float(np.max(pts_x))
             min_v, max_v = float(np.min(pts_y)), float(np.max(pts_y))
             self._convex_hull_poly = np.array([
@@ -287,6 +310,10 @@ class ManualGridCorrector:
                 [max_u, max_v],
                 [min_u, max_v]
             ], dtype=np.float64)
+
+        self._cached_lut_key: Optional[Tuple[float, float]] = None
+        self._cached_lut_du: Optional[np.ndarray] = None
+        self._cached_lut_dv: Optional[np.ndarray] = None
 
         if MTRI_AVAILABLE:
             try:
@@ -298,6 +325,149 @@ class ManualGridCorrector:
                 self._triangulation = None
         else:
             self._triangulation = None
+
+    def _clamp_batch_to_hull(self, u_flat: np.ndarray, v_flat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Vectorized convex hull clamping for batched LUT queries."""
+        poly = self._convex_hull_poly
+        if poly is None or len(poly) < 3:
+            return u_flat, v_flat
+
+        n = len(poly)
+        # Signed cross product against each hull edge (CCW polygon)
+        next_poly = np.roll(poly, -1, axis=0)
+        edges = next_poly - poly  # (n, 2)
+        px = u_flat[:, None]      # (N, 1)
+        py = v_flat[:, None]      # (N, 1)
+        crosses = edges[None, :, 0] * (py - poly[None, :, 1]) - edges[None, :, 1] * (px - poly[None, :, 0])
+        all_pos = np.all(crosses >= -1e-7, axis=1)
+        all_neg = np.all(crosses <= 1e-7, axis=1)
+        outside = ~(all_pos | all_neg)
+
+        if not np.any(outside):
+            return u_flat, v_flat
+
+        out_u = u_flat.copy()
+        out_v = v_flat.copy()
+        ox = u_flat[outside, None]
+        oy = v_flat[outside, None]
+
+        ab_len_sq = np.maximum(1e-12, np.sum(edges * edges, axis=1))[None, :]  # (1, n)
+        t = ((ox - poly[None, :, 0]) * edges[None, :, 0] + (oy - poly[None, :, 1]) * edges[None, :, 1]) / ab_len_sq
+        t = np.clip(t, 0.0, 1.0)
+        proj_x = poly[None, :, 0] + t * edges[None, :, 0]
+        proj_y = poly[None, :, 1] + t * edges[None, :, 1]
+        d_sq = (ox - proj_x) ** 2 + (oy - proj_y) ** 2
+        best_edge = np.argmin(d_sq, axis=1)
+        rows = np.arange(ox.shape[0])
+        out_u[outside] = proj_x[rows, best_edge]
+        out_v[outside] = proj_y[rows, best_edge]
+        return out_u, out_v
+
+    def _idw_batch(self, u_arr: np.ndarray, v_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Vectorized inverse-distance-weighted fallback over control points."""
+        if self._pts_coords is None or len(self._pts_coords) == 0:
+            zeros = np.zeros_like(u_arr, dtype=np.float64)
+            return zeros, zeros
+
+        dx = u_arr[:, None] - self._pts_coords[None, :, 0]
+        dy = v_arr[:, None] - self._pts_coords[None, :, 1]
+        d_sq = dx * dx + dy * dy + 1e-12
+        inv_w = 1.0 / d_sq
+        exact = d_sq < 1e-10
+        if np.any(exact):
+            has_exact = np.any(exact, axis=1)
+            inv_w[has_exact] = np.where(exact[has_exact], 1.0, 0.0)
+        w_sum = np.maximum(1e-12, np.sum(inv_w, axis=1))
+        out_dx = np.sum(inv_w * self._dx_vals[None, :], axis=1) / w_sum
+        out_dy = np.sum(inv_w * self._dy_vals[None, :], axis=1) / w_sum
+        return out_dx, out_dy
+
+    def bake_lut(
+        self,
+        disp_w_mm: float,
+        disp_h_mm: float,
+        grid_w: int = 128,
+        grid_h: int = 128,
+        u_min: float = -0.05,
+        u_max: float = 1.05,
+        v_min: float = -0.05,
+        v_max: float = 1.05,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Pre-bakes ManualGrid normalized (du, dv) offset grid for zero-alloc C++ bilinear evaluation."""
+        du_grid = np.zeros((grid_h, grid_w), dtype=np.float32)
+        dv_grid = np.zeros((grid_h, grid_w), dtype=np.float32)
+        if not self.is_active_for_pipeline():
+            return du_grid.ravel(), dv_grid.ravel()
+
+        w_mm = disp_w_mm or self.display_width_mm
+        h_mm = disp_h_mm or self.display_height_mm
+        inv_w = 1.0 / max(1.0, w_mm)
+        inv_h = 1.0 / max(1.0, h_mm)
+
+        us = np.linspace(u_min, u_max, grid_w, dtype=np.float64)
+        vs = np.linspace(v_min, v_max, grid_h, dtype=np.float64)
+        uu_grid, vv_grid = np.meshgrid(us, vs)
+        u_flat = uu_grid.ravel()
+        v_flat = vv_grid.ravel()
+
+        eval_u, eval_v = self._clamp_batch_to_hull(u_flat, v_flat)
+        corr_dx = np.zeros_like(eval_u, dtype=np.float64)
+        corr_dy = np.zeros_like(eval_v, dtype=np.float64)
+
+        need_idw = np.ones(len(eval_u), dtype=bool)
+        if self._triangulation is not None and self._interp_dx is not None and self._interp_dy is not None:
+            try:
+                rx = self._interp_dx(eval_u, eval_v)
+                ry = self._interp_dy(eval_u, eval_v)
+                mask_x = np.ma.getmaskarray(rx)
+                mask_y = np.ma.getmaskarray(ry)
+                arr_x = np.asarray(rx, dtype=np.float64)
+                arr_y = np.asarray(ry, dtype=np.float64)
+                valid = (~mask_x) & (~mask_y) & np.isfinite(arr_x) & np.isfinite(arr_y)
+                corr_dx[valid] = arr_x[valid]
+                corr_dy[valid] = arr_y[valid]
+                need_idw = ~valid
+            except Exception:
+                need_idw[:] = True
+
+        if np.any(need_idw):
+            idx_dx, idx_dy = self._idw_batch(eval_u[need_idw], eval_v[need_idw])
+            corr_dx[need_idw] = idx_dx
+            corr_dy[need_idw] = idx_dy
+
+        # Offset convention: dx > 0 shifts right (+u), dy > 0 shifts visually UP (-v)
+        du_flat = (corr_dx * inv_w).astype(np.float32)
+        dv_flat = (-corr_dy * inv_h).astype(np.float32)
+        return np.ascontiguousarray(du_flat), np.ascontiguousarray(dv_flat)
+
+    def apply_fast(self, u: float, v: float, disp_w_mm: float, disp_h_mm: float) -> Tuple[float, float]:
+        """Bilinear LUT-accelerated manual correction for Python fallback hot loops."""
+        if not self.is_active_for_pipeline():
+            return u, v
+        w_mm = disp_w_mm or self.display_width_mm
+        h_mm = disp_h_mm or self.display_height_mm
+        key = (round(w_mm, 2), round(h_mm, 2))
+        if self._cached_lut_key != key or self._cached_lut_du is None:
+            du, dv = self.bake_lut(w_mm, h_mm, grid_w=128, grid_h=128)
+            self._cached_lut_du = du.reshape(128, 128)
+            self._cached_lut_dv = dv.reshape(128, 128)
+            self._cached_lut_key = key
+
+        fx = max(0.0, min(127.0, (u - (-0.05)) / 1.10 * 127.0))
+        fy = max(0.0, min(127.0, (v - (-0.05)) / 1.10 * 127.0))
+        x0 = int(fx)
+        y0 = int(fy)
+        x1 = min(x0 + 1, 127)
+        y1 = min(y0 + 1, 127)
+        tx = fx - x0
+        ty = fy - y0
+        gdu = self._cached_lut_du
+        gdv = self._cached_lut_dv
+        du0 = float(gdu[y0, x0]) + (float(gdu[y0, x1]) - float(gdu[y0, x0])) * tx
+        du1 = float(gdu[y1, x0]) + (float(gdu[y1, x1]) - float(gdu[y1, x0])) * tx
+        dv0 = float(gdv[y0, x0]) + (float(gdv[y0, x1]) - float(gdv[y0, x0])) * tx
+        dv1 = float(gdv[y1, x0]) + (float(gdv[y1, x1]) - float(gdv[y1, x0])) * tx
+        return u + du0 + (du1 - du0) * ty, v + dv0 + (dv1 - dv0) * ty
 
     def is_active_for_pipeline(self) -> bool:
         """Returns True if the manual grid corrector should be evaluated in the pipeline."""
@@ -431,6 +601,13 @@ class ManualGridSession:
         self.auto_select_nearest: bool = True      # Automatically select nearest target when touching screen
         self.last_auto_recorded_id: Optional[int] = None
         self.last_auto_record_time: float = 0.0
+        self._manual_select_lock_until: float = 0.0
+        self._just_advanced_from_id: Optional[int] = None
+        self._last_live_touch: Optional[Tuple[float, float]] = None
+        self._last_feed_time: float = 0.0
+        self._last_live_dx_mm: float = 0.0
+        self._last_live_dy_mm: float = 0.0
+        self._last_live_err_mm: float = 0.0
 
         # Multi-frame stable sample accumulator
         self.accumulator = MultiFrameSampleAccumulator(
@@ -540,11 +717,18 @@ class ManualGridSession:
             self.invalidation_reason = ""
             self._sync_corrector()
 
-    def select_point(self, point_id: int):
+    def select_point(self, point_id: int, preserve_advance_guard: bool = False):
         """Selects active target point (1..20) and resets the stability accumulator for new sampling."""
         if 1 <= point_id <= len(self.working_points):
             self.active_point_id = point_id
             self.accumulator.reset()
+            self._last_live_touch = None
+            self._last_feed_time = 0.0
+            self._last_live_dx_mm = 0.0
+            self._last_live_dy_mm = 0.0
+            self._last_live_err_mm = 0.0
+            if not preserve_advance_guard:
+                self._just_advanced_from_id = None
 
     def get_active_point(self) -> Optional[ManualGridPoint]:
         for p in self.working_points:
@@ -580,11 +764,13 @@ class ManualGridSession:
         is_stable = self.accumulator.feed(norm_x, norm_y)
         disp_mm = self.accumulator.dispersion_mm
         quality = self.accumulator.dispersion_quality
+        now = time.time()
+        self._last_live_touch = (norm_x, norm_y)
+        self._last_feed_time = now
 
         # Auto-record on stable touch if feature enabled
         auto_recorded = False
         if self.auto_record_on_stable and is_stable:
-            now = time.time()
             can_record = (self.last_auto_recorded_id != pt.id and (now - self.last_auto_record_time > 0.4)) or (now - self.last_auto_record_time > 1.5)
             if can_record:
                 ok = self.smart_record_point(pt.id)
@@ -593,13 +779,22 @@ class ManualGridSession:
                     self.last_auto_record_time = now
                     auto_recorded = True
                     if self.auto_advance:
+                        self._just_advanced_from_id = pt.id
+                        self._manual_select_lock_until = now + 2.5
                         next_id = 1 if pt.id >= self.TOTAL_TARGETS else pt.id + 1
-                        self.select_point(next_id)
+                        self.select_point(next_id, preserve_advance_guard=True)
 
-        # Compute live preview offset against target
-        live_dx_mm = round((pt.target_norm_x - norm_x) * self.display_width_mm, 1)
-        live_dy_mm = round((norm_y - pt.target_norm_y) * self.display_height_mm, 1)
-        live_err_mm = round(float(math.hypot(live_dx_mm, live_dy_mm)), 1)
+        # Compute live preview offset against currently active target
+        live_dx_mm = 0.0
+        live_dy_mm = 0.0
+        live_err_mm = 0.0
+        if not (auto_recorded and self.auto_advance):
+            live_dx_mm = round((pt.target_norm_x - norm_x) * self.display_width_mm, 1)
+            live_dy_mm = round((norm_y - pt.target_norm_y) * self.display_height_mm, 1)
+            live_err_mm = round(float(math.hypot(live_dx_mm, live_dy_mm)), 1)
+            self._last_live_dx_mm = live_dx_mm
+            self._last_live_dy_mm = live_dy_mm
+            self._last_live_err_mm = live_err_mm
 
         return {
             "status": "ok",
@@ -638,6 +833,8 @@ class ManualGridSession:
                 xs = [s[0] for s in self.accumulator.samples]
                 ys = [s[1] for s in self.accumulator.samples]
                 coord = (float(np.median(xs)), float(np.median(ys)))
+            elif self._last_live_touch is not None and (time.time() - self._last_feed_time) <= 0.45:
+                coord = self._last_live_touch
             elif pt.captured and math.isfinite(pt.sample_norm_x) and math.isfinite(pt.sample_norm_y):
                 coord = (pt.sample_norm_x, pt.sample_norm_y)
             else:
@@ -686,6 +883,8 @@ class ManualGridSession:
         self.is_valid = True
         self.invalidation_reason = ""
         self.accumulator.reset()
+        self._last_live_touch = None
+        self._last_feed_time = 0.0
         self._sync_corrector()
         return True
 
@@ -762,6 +961,8 @@ class ManualGridSession:
                 xs = [s[0] for s in self.accumulator.samples]
                 ys = [s[1] for s in self.accumulator.samples]
                 coord = (float(np.median(xs)), float(np.median(ys)))
+            elif self._last_live_touch is not None and (time.time() - self._last_feed_time) <= 0.45:
+                coord = self._last_live_touch
             else:
                 return False
 
@@ -795,6 +996,8 @@ class ManualGridSession:
         self.is_valid = True
         self.invalidation_reason = ""
         self.accumulator.reset()
+        self._last_live_touch = None
+        self._last_feed_time = 0.0
         self._sync_corrector()
         return True
 
@@ -873,6 +1076,15 @@ class ManualGridSession:
         """Resets all 20 target points to default zero offsets."""
         self.working_points = self._generate_default_grid()
         self.accumulator.reset()
+        self.last_auto_recorded_id = None
+        self.last_auto_record_time = 0.0
+        self._manual_select_lock_until = 0.0
+        self._just_advanced_from_id = None
+        self._last_live_touch = None
+        self._last_feed_time = 0.0
+        self._last_live_dx_mm = 0.0
+        self._last_live_dy_mm = 0.0
+        self._last_live_err_mm = 0.0
         self.has_unsaved_changes = True
         self._sync_corrector()
 
@@ -1072,6 +1284,19 @@ class ManualGridSession:
                 "dispersion_mm": self.accumulator.dispersion_mm,
                 "quality": self.accumulator.dispersion_quality,
                 "phase": self.accumulator.phase,
+                "live_offset_dx_mm": getattr(self, "_last_live_dx_mm", 0.0),
+                "live_offset_dy_mm": getattr(self, "_last_live_dy_mm", 0.0),
+                "live_error_mm": getattr(self, "_last_live_err_mm", 0.0),
+                "live_touch_norm_x": (
+                    round(self._last_live_touch[0], 4)
+                    if (self._last_live_touch is not None and (time.time() - self._last_feed_time) <= 0.45)
+                    else None
+                ),
+                "live_touch_norm_y": (
+                    round(self._last_live_touch[1], 4)
+                    if (self._last_live_touch is not None and (time.time() - self._last_feed_time) <= 0.45)
+                    else None
+                ),
             },
             "points": [p.to_dict(self.display_width_mm, self.display_height_mm) for p in self.working_points]
         }

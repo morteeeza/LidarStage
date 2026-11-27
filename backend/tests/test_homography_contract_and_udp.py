@@ -178,7 +178,8 @@ class TestHomographyContractAndUDP(unittest.TestCase):
 
             self.assertEqual(payload["type"], "touches")
             self.assertEqual(payload["track_count"], 1)
-            t = payload["tracks"][0]
+            self.assertNotIn("tracks", payload)
+            t = payload["touches"][0]
 
             # 1. Calibrated normalized coordinates [0..1]
             self.assertEqual(t["norm_x"], 0.5)

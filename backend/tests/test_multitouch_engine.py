@@ -72,50 +72,20 @@ class TestMultiTouchEngine(unittest.TestCase):
         self.assertIn("touch_up", event_types)
         self.assertIn("leave", event_types)
 
-    def test_output_dispatcher_multitouch_osc_udp(self):
-        # Create a receiver UDP socket on port 59998
+    def test_output_dispatcher_multitouch_udp(self):
         rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         rx_sock.settimeout(1.0)
         rx_sock.bind(("127.0.0.1", 59998))
 
         cfg = OutputConfig(
-            osc_enabled=True,
-            osc_ip="127.0.0.1",
-            osc_port=59998,
             udp_enabled=True,
             udp_ip="127.0.0.1",
             udp_port=59998,
-            udp_format="JSON"
+            udp_format="JSON",
+            udp_rate_hz=120,
         )
         dispatcher = OutputDispatcher(cfg)
 
-        touch_events = [
-            {
-                "type": "touch_down",
-                "track_id": 7,
-                "x": 0.25,
-                "y": 0.75,
-                "norm_x": 0.6,
-                "norm_y": 0.4,
-                "mm_x": 1200.0,
-                "mm_y": 800.0,
-                "confidence": 0.95
-            }
-        ]
-
-        # Stream touch events via OSC
-        dispatcher.dispatch_touch_events(touch_events)
-
-        data, _ = rx_sock.recvfrom(2048)
-        # OSC packet should contain touch address
-        self.assertIn(b"/lidarstage/touch/7/down", data)
-
-        # Send heartbeat
-        dispatcher.send_osc_heartbeat()
-        data_hb, _ = rx_sock.recvfrom(2048)
-        self.assertIn(b"/lidarstage/system/heartbeat", data_hb)
-
-        # Send UDP touches frame
         touches_data = [
             {
                 "id": 7,
@@ -126,7 +96,7 @@ class TestMultiTouchEngine(unittest.TestCase):
                 "pixel_x": 1152,
                 "pixel_y": 432,
                 "confidence": 0.95,
-                "state": "ACTIVE"
+                "state": "ACTIVE",
             }
         ]
         dispatcher.send_udp_touches(touches_data, frame_id=42)

@@ -1,498 +1,294 @@
-import React, { useState, useEffect } from 'react';
-import { LidarState, PointerState, AppConfig } from '../types';
+import React, { useEffect } from 'react';
 import {
   MousePointer,
-  AlertOctagon,
-  ShieldCheck,
   ShieldAlert,
-  Play,
-  Pause,
-  Sliders,
-  Activity,
-  CheckCircle,
   RotateCcw,
-  Zap,
+  RefreshCw,
+  AlertTriangle,
+  Crosshair,
 } from 'lucide-react';
+import { AppConfig, LidarState } from '../types';
+import { SliderField, NumericField, ToggleField, SectionPanel } from './ui/Controls';
+import { ParamTooltip } from './ui/Tooltip';
 
-interface PointerControlPanelProps {
+interface Props {
+  config: AppConfig;
   state: LidarState | null;
-  config?: AppConfig | null;
+  pointerLogs: any[];
   onSendCommand: (cmd: Record<string, any>) => void;
 }
 
-export const PointerControlPanel: React.FC<PointerControlPanelProps> = ({ state, config, onSendCommand }) => {
-  const pointer: PointerState | undefined = state?.pointer;
-
-  const [smoothing, setSmoothing] = useState<number>(0.35);
-  const [speed, setSpeed] = useState<number>(1.0);
-  const [dwellSec, setDwellSec] = useState<number>(0.8);
-  const [deadZone, setDeadZone] = useState<number>(12);
-  const [allowEdge, setAllowEdge] = useState<boolean>(false);
+export const PointerControlPanel: React.FC<Props> = ({
+  config,
+  state,
+  pointerLogs,
+  onSendCommand,
+}) => {
+  const ptr = state?.pointer;
 
   useEffect(() => {
-    if (config && config.outputs) {
-      if (config.outputs.mouse_smoothing_factor !== undefined) setSmoothing(config.outputs.mouse_smoothing_factor);
-      if (config.outputs.mouse_pointer_speed !== undefined) setSpeed(config.outputs.mouse_pointer_speed);
-      if (config.outputs.mouse_dwell_duration_sec !== undefined) setDwellSec(config.outputs.mouse_dwell_duration_sec);
-      if (config.outputs.mouse_edge_dead_zone_px !== undefined) setDeadZone(config.outputs.mouse_edge_dead_zone_px);
-    }
-  }, [config]);
+    onSendCommand({ action: 'pointer_get_logs' });
+  }, [onSendCommand]);
 
-  const handleTogglePointer = (enabled: boolean) => {
-    onSendCommand({
-      action: 'pointer_set_mode',
-      pointer_enabled: enabled,
-    });
+  const sendMode = (partial: Record<string, any>) => {
+    onSendCommand({ action: 'pointer_set_mode', ...partial });
   };
 
-  const handleToggleClick = (enabled: boolean) => {
-    onSendCommand({
-      action: 'pointer_set_mode',
-      click_enabled: enabled,
-    });
-  };
+  const isEmergency = Boolean(ptr?.emergency_stop);
+  const pointerEnabled = ptr?.pointer_enabled ?? config.outputs.mouse_enabled;
+  const clickEnabled = ptr?.click_enabled ?? config.outputs.mouse_click_on_dwell;
+  const dryRun = ptr?.safe_test_mode ?? ptr?.dry_run ?? config.outputs.mouse_dry_run;
+  const allowEdge = ptr?.allow_edge_clicks ?? config.outputs.allow_edge_clicks;
 
-  const handleToggleSafeMode = (safe: boolean) => {
-    onSendCommand({
-      action: 'pointer_set_mode',
-      safe_test_mode: safe,
-    });
-  };
-
-  const handleEmergencyStop = () => {
-    onSendCommand({ action: 'pointer_emergency_stop', reason: 'Operator UI Emergency Button' });
-  };
-
-  const handleResetEmergency = () => {
-    onSendCommand({ action: 'pointer_reset_emergency' });
-  };
-
-  const handleApplySettings = () => {
-    onSendCommand({
-      action: 'pointer_set_mode',
-      smoothing_factor: smoothing,
-      pointer_speed: speed,
-      dwell_duration_sec: dwellSec,
-      edge_dead_zone_px: deadZone,
-      allow_edge_clicks: allowEdge,
-    });
-  };
-
-  const getStateBadgeColor = (st?: string) => {
-    switch (st) {
-      case 'HOVERING': return '#38bdf8';
-      case 'CANDIDATE': return '#f59e0b';
-      case 'PRESSED': return '#00ffaa';
-      case 'DRAGGING': return '#a855f7';
-      case 'RELEASED': return '#94a3b8';
-      case 'STALE': return '#f97316';
-      case 'BLOCKED': return '#f43f5e';
-      default: return 'var(--text-tertiary)';
-    }
-  };
+  const targetResW =
+    config.display.sub_region_enabled && config.display.touch_width > 0
+      ? config.display.touch_width
+      : config.display.resolution_width;
+  const targetResH =
+    config.display.sub_region_enabled && config.display.touch_height > 0
+      ? config.display.touch_height
+      : config.display.resolution_height;
 
   return (
-    <div style={{ maxWidth: 1080, margin: '0 auto', padding: '0 24px' }}>
-      {/* Top Banner: Prominent Emergency Stop & Safety Notice */}
+    <div className="space-y-3">
+      {/* Emergency Stop Banner */}
       <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          backgroundColor: pointer?.emergency_stop ? 'rgba(244, 63, 94, 0.2)' : 'var(--bg-surface)',
-          padding: '20px 28px',
-          borderRadius: 12,
-          border: `2px solid ${pointer?.emergency_stop ? '#f43f5e' : 'var(--border-subtle)'}`,
-          marginBottom: 24,
-        }}
+        className={`cad-panel p-3 flex flex-wrap items-center justify-between gap-2 ${
+          isEmergency ? 'border-[#E5534B] bg-[#E5534B]/12' : 'border-[#2C313A]'
+        }`}
       >
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <AlertOctagon size={24} color={pointer?.emergency_stop ? '#f43f5e' : '#f59e0b'} />
-            <h2 style={{ fontSize: 20, fontWeight: 800 }}>
-              {pointer?.emergency_stop ? 'EMERGENCY STOP ENGAGED' : 'Windows Pointer & Touch Interaction'}
-            </h2>
+        <div className="flex items-center gap-2.5">
+          <ShieldAlert
+            className={`w-5 h-5 shrink-0 ${isEmergency ? 'text-[#F47067]' : 'text-[#707A88]'}`}
+          />
+          <div>
+            <div className="text-[12px] font-semibold text-[#ECEFF4]">
+              {isEmergency ? 'EMERGENCY STOP ENGAGED' : 'Windows OS Pointer Safety Interlock'}
+            </div>
+            <div className="text-[11px] text-[#A9B1BC]">
+              {isEmergency
+                ? ptr?.emergency_reason || 'Operator triggered emergency halt'
+                : 'Press ESC or F12 anywhere to immediately halt OS cursor injection'}
+            </div>
           </div>
-          <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>
-            {pointer?.emergency_stop
-              ? 'Pointer output and click generation are frozen. Press Reset to restore normal operator controls.'
-              : 'Maps calibrated screen coordinates to Windows desktop cursor. Pointer and clicks are disabled by default for safety.'}
-          </p>
         </div>
 
-        {pointer?.emergency_stop ? (
-          <button
-            onClick={handleResetEmergency}
-            style={{
-              padding: '12px 24px',
-              backgroundColor: '#10b981',
-              borderRadius: 8,
-              color: '#fff',
-              fontSize: 14,
-              fontWeight: 800,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-            }}
-          >
-            <RotateCcw size={18} /> Reset Emergency Stop
-          </button>
-        ) : (
-          <button
-            onClick={handleEmergencyStop}
-            title="Press ESC or F12 anytime to trigger emergency stop"
-            style={{
-              padding: '14px 28px',
-              backgroundColor: '#f43f5e',
-              borderRadius: 8,
-              color: '#fff',
-              fontSize: 15,
-              fontWeight: 900,
-              letterSpacing: '0.04em',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 10,
-              boxShadow: '0 0 20px rgba(244, 63, 94, 0.4)',
-            }}
-          >
-            <AlertOctagon size={20} /> EMERGENCY STOP [ESC]
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {!isEmergency ? (
+            <button
+              type="button"
+              onClick={() =>
+                onSendCommand({
+                  action: 'pointer_emergency_stop',
+                  reason: 'Manual Emergency Stop button clicked',
+                })
+              }
+              className="cad-btn cad-btn-danger"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>EMERGENCY STOP</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onSendCommand({ action: 'pointer_reset_emergency' })}
+              className="cad-btn cad-btn-success"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Clear Interlock</span>
+            </button>
+          )}
+        </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1fr', gap: 24 }}>
-        {/* Left Column: Safety Master Switches & Live State */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          {/* Master Toggles Card */}
-          <div
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              padding: 24,
-              borderRadius: 12,
-              border: '1px solid var(--border-subtle)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 16,
-            }}
-          >
-            <h3 style={{ fontSize: 16, fontWeight: 700 }}>Master Operating Switches</h3>
+      {!config.calibration.homography_matrix && (
+        <div className="cad-panel border-[#D29922]/50 bg-[#D29922]/10 px-3 py-2 flex items-center gap-2 text-[11.5px] text-[#E3B341]">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>
+            No active homography calibration found — pointer injection falls back or pauses until calibrated.
+          </span>
+        </div>
+      )}
 
-            {/* Pointer Enable */}
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                padding: 14,
-                backgroundColor: 'var(--bg-base)',
-                borderRadius: 8,
-              }}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+        {/* Control Mode & Safety Switches */}
+        <SectionPanel
+          title="Windows OS Cursor Control"
+          subtitle={`Mapped region: ${targetResW}×${targetResH} px @ desktop (${ptr?.desktop_offset_x ?? 0}, ${ptr?.desktop_offset_y ?? 0})`}
+          rightSlot={
+            <span
+              className={`cad-badge ${
+                isEmergency
+                  ? 'cad-badge-red'
+                  : pointerEnabled
+                  ? dryRun
+                    ? 'cad-badge-amber'
+                    : 'cad-badge-green'
+                  : ''
+              }`}
             >
-              <div>
-                <span style={{ fontWeight: 600, fontSize: 14 }}>Enable Pointer Movement</span>
-                <p style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>
-                  Controls Windows cursor position using calibrated touch plane.
-                </p>
+              {isEmergency
+                ? 'HALTED'
+                : pointerEnabled
+                ? dryRun
+                  ? 'DRY-RUN'
+                  : 'LIVE OS'
+                : 'DISABLED'}
+            </span>
+          }
+        >
+          <div className="space-y-1.5">
+            <ToggleField
+              specKey="outputs.mouse_enabled"
+              checked={pointerEnabled}
+              disabled={isEmergency}
+              subtitle="Drive Windows virtual desktop mouse position from primary track"
+              onChange={(v) => sendMode({ pointer_enabled: v })}
+            />
+            <ToggleField
+              specKey="outputs.mouse_click_on_dwell"
+              checked={clickEnabled}
+              disabled={isEmergency}
+              subtitle="Send Windows left-click after stationary dwell hold"
+              onChange={(v) => sendMode({ click_enabled: v })}
+            />
+            <ToggleField
+              specKey="outputs.mouse_dry_run"
+              checked={dryRun}
+              subtitle="Trace OS pointer coordinates cleanly without moving cursor"
+              onChange={(v) => sendMode({ mouse_dry_run: v, safe_test_mode: v })}
+            />
+            <ToggleField
+              specKey="outputs.allow_edge_clicks"
+              checked={allowEdge}
+              subtitle="Bypass protective screen-border dwell-click margin"
+              onChange={(v) => sendMode({ allow_edge_clicks: v })}
+            />
+          </div>
+
+          {/* Live Cursor Telemetry Readout */}
+          <div className="cad-inset p-2.5 grid grid-cols-3 gap-2 text-[10.5px] font-mono">
+            <div>
+              <div className="text-[#707A88]">CURSOR XY</div>
+              <div className="text-[#ECEFF4]">
+                {Math.round(ptr?.cursor_x ?? 0)}, {Math.round(ptr?.cursor_y ?? 0)}
               </div>
-              <input
-                type="checkbox"
-                checked={pointer?.pointer_enabled || false}
-                disabled={pointer?.emergency_stop}
-                onChange={(e) => handleTogglePointer(e.target.checked)}
-                style={{ width: 20, height: 20, cursor: 'pointer' }}
+            </div>
+            <div>
+              <div className="text-[#707A88]">DISPATCHED</div>
+              <div className="text-[#6AD279]">
+                {ptr?.moves_dispatched ?? 0} mv / {ptr?.clicks_dispatched ?? 0} clk
+              </div>
+            </div>
+            <div>
+              <div className="text-[#707A88]">SUPPRESSED</div>
+              <div className="text-[#D29922]">
+                {ptr?.total_suppressed ?? 0} (dry: {ptr?.dry_run_moves ?? 0})
+              </div>
+            </div>
+          </div>
+
+          {/* Dwell Progress Meter */}
+          <div className="cad-inset p-2 space-y-1">
+            <div className="flex justify-between text-[10.5px] font-mono">
+              <span className="text-[#A9B1BC] flex items-center gap-1">
+                <Crosshair className="w-3 h-3 text-[#0696D7]" /> DWELL TRIGGER PROGRESS
+              </span>
+              <span className="text-[#58BBE8]">{Math.round((ptr?.dwell_progress ?? 0) * 100)}%</span>
+            </div>
+            <div className="h-1.5 bg-[#23272E] rounded-sm overflow-hidden">
+              <div
+                className="h-full bg-[#0696D7] transition-all duration-75"
+                style={{ width: `${Math.min(100, (ptr?.dwell_progress ?? 0) * 100)}%` }}
               />
             </div>
+          </div>
+        </SectionPanel>
 
-            {/* Click Generation Enable */}
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                padding: 14,
-                backgroundColor: 'var(--bg-base)',
-                borderRadius: 8,
-              }}
+        {/* Pointer Dynamics & Safety Guardrails */}
+        <SectionPanel title="Dynamics & Safety Thresholds">
+          <SliderField
+            specKey="outputs.mouse_pointer_speed"
+            value={ptr?.pointer_speed ?? config.outputs.mouse_pointer_speed}
+            onChange={(v) => sendMode({ pointer_speed: v })}
+          />
+          <SliderField
+            specKey="outputs.mouse_smoothing_factor"
+            value={ptr?.smoothing_factor ?? config.outputs.mouse_smoothing_factor}
+            onChange={(v) => sendMode({ smoothing_factor: v })}
+          />
+          <SliderField
+            specKey="outputs.mouse_dwell_duration_sec"
+            value={ptr?.dwell_duration_sec ?? config.outputs.mouse_dwell_duration_sec}
+            onChange={(v) => sendMode({ dwell_duration_sec: v })}
+          />
+          <div className="grid grid-cols-2 gap-2.5">
+            <NumericField
+              specKey="outputs.mouse_edge_dead_zone_px"
+              value={ptr?.edge_dead_zone_px ?? config.outputs.mouse_edge_dead_zone_px}
+              decimals={0}
+              onCommit={(v) => sendMode({ edge_dead_zone_px: Math.round(v) })}
+            />
+            <NumericField
+              specKey="outputs.mouse_max_jump_px"
+              value={ptr?.max_jump_px ?? config.outputs.mouse_max_jump_px}
+              decimals={0}
+              onCommit={(v) => sendMode({ max_jump_px: v })}
+            />
+            <NumericField
+              specKey="outputs.mouse_min_confidence"
+              value={ptr?.min_confidence ?? config.outputs.mouse_min_confidence}
+              decimals={2}
+              onCommit={(v) => sendMode({ min_confidence: v })}
+            />
+            <NumericField
+              specKey="outputs.stale_timeout_sec"
+              value={ptr?.stale_timeout_sec ?? config.outputs.stale_timeout_sec}
+              decimals={2}
+              onCommit={(v) => sendMode({ stale_timeout_sec: v })}
+            />
+          </div>
+        </SectionPanel>
+      </div>
+
+      {/* Pointer Event Audit Log */}
+      <SectionPanel
+        title="Pointer Event Audit Trail"
+        rightSlot={
+          <ParamTooltip title="Refresh Logs" description="Fetches recent OS pointer injections, dwell clicks, and safety suppressions.">
+            <button
+              type="button"
+              onClick={() => onSendCommand({ action: 'pointer_get_logs' })}
+              className="cad-btn h-6 text-[11px]"
             >
-              <div>
-                <span style={{ fontWeight: 600, fontSize: 14 }}>Enable Click & Drag Generation</span>
-                <p style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>
-                  Generates left-click events when hand dwells on an interactive element.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={pointer?.click_enabled || false}
-                disabled={pointer?.emergency_stop}
-                onChange={(e) => handleToggleClick(e.target.checked)}
-                style={{ width: 20, height: 20, cursor: 'pointer' }}
-              />
+              <RefreshCw className="w-3 h-3" />
+              <span>Refresh</span>
+            </button>
+          </ParamTooltip>
+        }
+      >
+        <div className="cad-inset p-2 max-h-40 overflow-y-auto font-mono text-[10.5px] space-y-1">
+          {pointerLogs.length === 0 ? (
+            <div className="text-[#707A88] py-3 text-center flex items-center justify-center gap-1.5">
+              <MousePointer className="w-3.5 h-3.5" />
+              <span>No pointer injection events recorded yet.</span>
             </div>
-
-            {/* Safe Test Mode Toggle */}
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                padding: 14,
-                backgroundColor: pointer?.safe_test_mode ? 'rgba(56, 189, 248, 0.08)' : 'rgba(245, 158, 11, 0.08)',
-                border: `1px solid ${pointer?.safe_test_mode ? '#38bdf8' : '#f59e0b'}`,
-                borderRadius: 8,
-              }}
-            >
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  {pointer?.safe_test_mode ? (
-                    <ShieldCheck size={16} color="#38bdf8" />
-                  ) : (
-                    <ShieldAlert size={16} color="#f59e0b" />
-                  )}
-                  <span style={{ fontWeight: 700, fontSize: 13, color: pointer?.safe_test_mode ? '#38bdf8' : '#f59e0b' }}>
-                    {pointer?.safe_test_mode ? 'Safe Simulation Mode' : 'Live Windows OS Mouse Mode'}
+          ) : (
+            pointerLogs
+              .slice(-40)
+              .reverse()
+              .map((log, i) => (
+                <div key={i} className="flex items-center justify-between gap-2 border-b border-[#23272E] pb-0.5">
+                  <span className="text-[#58BBE8] shrink-0">[{log.event_type || log.action || 'EVENT'}]</span>
+                  <span className="text-[#A9B1BC] truncate flex-1">{log.detail || log.message || JSON.stringify(log)}</span>
+                  <span className="text-[#707A88] shrink-0">
+                    {log.timestamp ? new Date(log.timestamp * 1000).toLocaleTimeString() : ''}
                   </span>
                 </div>
-                <p style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  {pointer?.safe_test_mode
-                    ? 'Simulates cursor & clicks visually on-screen without moving the Windows desktop cursor.'
-                    : 'Dispatches real hardware cursor events to Windows applications.'}
-                </p>
-              </div>
-              <button
-                onClick={() => handleToggleSafeMode(!pointer?.safe_test_mode)}
-                style={{
-                  padding: '6px 12px',
-                  borderRadius: 6,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  backgroundColor: pointer?.safe_test_mode ? '#38bdf8' : '#f59e0b',
-                  color: '#000',
-                }}
-              >
-                {pointer?.safe_test_mode ? 'Go Live' : 'Test Mode'}
-              </button>
-            </div>
-          </div>
-
-          {/* Live Interaction Status Card */}
-          <div
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              padding: 24,
-              borderRadius: 12,
-              border: '1px solid var(--border-subtle)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 16,
-            }}
-          >
-            <h3 style={{ fontSize: 16, fontWeight: 700 }}>Real-Time Interaction State</h3>
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Current Gesture Status:</span>
-              <div
-                style={{
-                  padding: '6px 16px',
-                  borderRadius: 20,
-                  fontSize: 13,
-                  fontWeight: 800,
-                  backgroundColor: 'rgba(0,0,0,0.4)',
-                  color: getStateBadgeColor(pointer?.interaction_state),
-                  border: `2px solid ${getStateBadgeColor(pointer?.interaction_state)}`,
-                }}
-              >
-                {pointer?.interaction_state || 'IDLE'}
-              </div>
-            </div>
-
-            {/* Dwell Progress Bar */}
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 4 }}>
-                <span style={{ color: 'var(--text-tertiary)' }}>DWELL CLICK PROGRESS</span>
-                <span className="mono" style={{ color: '#00ffaa' }}>
-                  {Math.round((pointer?.dwell_progress || 0) * 100)}%
-                </span>
-              </div>
-              <div style={{ width: '100%', height: 8, borderRadius: 4, backgroundColor: 'var(--bg-base)', overflow: 'hidden' }}>
-                <div
-                  style={{
-                    width: `${(pointer?.dwell_progress || 0) * 100}%`,
-                    height: '100%',
-                    backgroundColor: '#00ffaa',
-                    transition: 'width 0.05s linear',
-                  }}
-                />
-              </div>
-            </div>
-
-            {/* Coordinates & Target */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }} className="mono">
-              <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>CURSOR X</span>
-                <span style={{ fontSize: 16, fontWeight: 700, color: '#fff' }}>{pointer?.cursor_x ?? 0} px</span>
-              </div>
-              <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>CURSOR Y</span>
-                <span style={{ fontSize: 16, fontWeight: 700, color: '#fff' }}>{pointer?.cursor_y ?? 0} px</span>
-              </div>
-              <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>TOTAL CLICKS</span>
-                <span style={{ fontSize: 16, fontWeight: 700, color: '#00ffaa' }}>{pointer?.stats.clicks ?? 0}</span>
-              </div>
-            </div>
-          </div>
+              ))
+          )}
         </div>
-
-        {/* Right Column: Dynamics Configuration & Interaction Event Logs */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          {/* Settings Card */}
-          <div
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              padding: 24,
-              borderRadius: 12,
-              border: '1px solid var(--border-subtle)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 16,
-            }}
-          >
-            <h3 style={{ fontSize: 16, fontWeight: 700 }}>Interaction Dynamics & Dead-Zones</h3>
-
-            {/* Dwell Duration */}
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
-                <span>Dwell Hold Duration</span>
-                <span className="mono" style={{ color: 'var(--accent-cyan)' }}>{dwellSec.toFixed(2)} sec</span>
-              </div>
-              <input
-                type="range"
-                min={0.3}
-                max={2.0}
-                step={0.05}
-                value={dwellSec}
-                onChange={(e) => setDwellSec(parseFloat(e.target.value))}
-                style={{ width: '100%' }}
-              />
-            </div>
-
-            {/* Smoothing Factor */}
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
-                <span>Pointer Smoothing</span>
-                <span className="mono" style={{ color: 'var(--accent-cyan)' }}>{smoothing.toFixed(2)}</span>
-              </div>
-              <input
-                type="range"
-                min={0.05}
-                max={0.9}
-                step={0.05}
-                value={smoothing}
-                onChange={(e) => setSmoothing(parseFloat(e.target.value))}
-                style={{ width: '100%' }}
-              />
-            </div>
-
-            {/* Edge Dead Zone */}
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
-                <span>Screen Edge Dead-Zone Margin</span>
-                <span className="mono" style={{ color: 'var(--accent-cyan)' }}>{deadZone} px</span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={40}
-                step={2}
-                value={deadZone}
-                onChange={(e) => setDeadZone(parseInt(e.target.value))}
-                style={{ width: '100%' }}
-              />
-            </div>
-
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={allowEdge}
-                onChange={(e) => setAllowEdge(e.target.checked)}
-              />
-              Allow Clicks in Screen Margins (Caution: may trigger Windows taskbar/edges)
-            </label>
-
-            <button
-              onClick={handleApplySettings}
-              style={{
-                marginTop: 8,
-                padding: '10px 16px',
-                borderRadius: 8,
-                fontSize: 13,
-                fontWeight: 600,
-                backgroundColor: 'var(--bg-surface-active)',
-                border: '1px solid var(--border-strong)',
-                color: '#fff',
-              }}
-            >
-              Apply Pointer Settings
-            </button>
-          </div>
-
-          {/* Real-Time Event Log */}
-          <div
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              padding: 24,
-              borderRadius: 12,
-              border: '1px solid var(--border-subtle)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 12,
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ fontSize: 15, fontWeight: 700 }}>Interaction Event Audit Log</h3>
-              <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>Timestamped</span>
-            </div>
-
-            <div
-              style={{
-                maxHeight: 220,
-                overflowY: 'auto',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 6,
-                fontFamily: 'JetBrains Mono',
-                fontSize: 11,
-              }}
-            >
-              {pointer?.recent_logs && pointer.recent_logs.length > 0 ? (
-                pointer.recent_logs.slice().reverse().map((log, i) => (
-                  <div
-                    key={i}
-                    style={{
-                      padding: '6px 10px',
-                      borderRadius: 4,
-                      backgroundColor: 'var(--bg-base)',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                    }}
-                  >
-                    <div>
-                      <span style={{ color: '#00ffaa', marginRight: 8 }}>[{log.event_type}]</span>
-                      <span style={{ color: '#fff' }}>({log.screen_x}, {log.screen_y})</span>
-                    </div>
-                    <span style={{ color: 'var(--text-tertiary)', fontSize: 10 }}>{log.reason}</span>
-                  </div>
-                ))
-              ) : (
-                <div style={{ color: 'var(--text-tertiary)', textAlign: 'center', padding: 14 }}>
-                  No interaction events logged yet.
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
+      </SectionPanel>
     </div>
   );
 };

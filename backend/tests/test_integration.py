@@ -10,10 +10,12 @@ import json
 import os
 import http.client
 import struct
+import tempfile
 import time
 import urllib.request
 import unittest
 
+from backend.calibration import ProfileManager
 from backend.server import LidarStageCore, LidarStageServer, WS_GUID
 
 
@@ -21,7 +23,9 @@ class TestIntegration(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.core = LidarStageCore()
+        cls._tmp_dir = tempfile.TemporaryDirectory()
+        cls.core = LidarStageCore(config_path=os.path.join(cls._tmp_dir.name, "test_cfg.json"))
+        cls.core.profile_manager = ProfileManager(profiles_dir=os.path.join(cls._tmp_dir.name, "profiles"))
         cls.core.start(source="mock")
         cls.server = LidarStageServer(cls.core, host="127.0.0.1", port=8089, static_dir="frontend/dist")
         cls.server.start()
@@ -31,6 +35,11 @@ class TestIntegration(unittest.TestCase):
     def tearDownClass(cls):
         cls.core.transport.stop()
         cls.server.stop()
+        try:
+            cls.core.native_engine and cls.core.native_engine.close()
+        except Exception:
+            pass
+        cls._tmp_dir.cleanup()
 
     def test_http_index_served(self):
         url = "http://127.0.0.1:8089/"

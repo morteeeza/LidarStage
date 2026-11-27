@@ -15,7 +15,12 @@ from typing import List, Dict, Optional, Tuple, Any
 import numpy as np
 from backend.config import TrackerConfig
 from backend.pipeline import StagePoint
-from backend.kalman import KalmanTrackFilter
+from backend.kalman import KalmanTrackFilter, OneEuroFilter1D
+
+try:
+    from sklearn.cluster import DBSCAN as _SKLEARN_DBSCAN
+except ImportError:
+    _SKLEARN_DBSCAN = None
 
 
 class DEMAFilter:
@@ -203,43 +208,55 @@ def extract_fingertip_coordinate(
 
 class FrameInterpolator:
     """
-    Interpolates between real LiDAR frames (~10-15Hz) to provide smooth 30/60 FPS output.
-    Thread-safe, handles track addition/removal, and small extrapolation (up to 1.3x dt).
+    Smoothly propagates & blends tracks between real LiDAR updates up to 240 Hz.
+    Uses velocity-damped exponential continuation (v * (1 - exp(-k*dt)) / k) instead of hard freezing,
+    eliminating 10 Hz staircase jitter while preventing runaway overshoot when fingers stop.
     """
-    def __init__(self, target_fps: float = 30.0):
+    def __init__(self, target_fps: float = 120.0, decay_rate: float = 4.0):
         self.target_fps = max(1.0, float(target_fps))
         self.target_interval = 1.0 / self.target_fps
+        self.decay_rate = max(0.5, float(decay_rate))
         self._prev: Dict[int, Tuple[float, ...]] = {}
         self._curr: Dict[int, Tuple[float, ...]] = {}
+        self._vel: Dict[int, Tuple[float, ...]] = {}
         self._prev_time: float = 0.0
         self._curr_time: float = 0.0
         self._lock = threading.Lock()
 
     def push_frame(self, tracks: Dict[int, Tuple[float, ...]]):
-        """Called with each real LiDAR frame."""
+        """Called with each real LiDAR measurement update."""
         with self._lock:
+            now = time.perf_counter()
+            dt = max(1e-3, now - self._curr_time) if self._curr_time > 0.0 else 0.1
             self._prev = self._curr.copy()
             self._prev_time = self._curr_time
+            new_vel: Dict[int, Tuple[float, ...]] = {}
+            for tid, vals in tracks.items():
+                if tid in self._curr and dt < 0.35:
+                    pv = self._curr[tid]
+                    new_vel[tid] = tuple((cv - pval) / dt for pval, cv in zip(pv, vals))
+                else:
+                    new_vel[tid] = tuple(0.0 for _ in vals)
+            self._vel = new_vel
             self._curr = tracks.copy()
-            self._curr_time = time.monotonic()
+            self._curr_time = now
 
     def get_interpolated(self) -> Dict[int, Tuple[float, ...]]:
-        """Called in the broadcast loop with target_fps."""
+        """Evaluated in the 60/120/240 Hz output loop."""
         with self._lock:
-            now = time.monotonic()
-            dt = self._curr_time - self._prev_time
-            if dt < 1e-6 or not self._prev:
+            if not self._curr:
+                return {}
+            now = time.perf_counter()
+            if not self._prev or self._curr_time <= 0.0:
                 return self._curr.copy()
-            # t=0 -> prev, t=1 -> curr, t>1 -> extrapolate slightly (max 1.3)
-            t = min(max(0.0, (now - self._curr_time) / dt + 1.0), 1.3)
+            elapsed = max(0.0, min(0.18, now - self._curr_time))
+            k = self.decay_rate
+            dt_eff = (1.0 - math.exp(-k * elapsed)) / k
             result = {}
             for tid, curr_vals in self._curr.items():
-                if tid in self._prev:
-                    prev_vals = self._prev[tid]
-                    result[tid] = tuple(
-                        pv + (cv - pv) * t
-                        for pv, cv in zip(prev_vals, curr_vals)
-                    )
+                vels = self._vel.get(tid)
+                if vels is not None and tid in self._prev:
+                    result[tid] = tuple(cv + vv * dt_eff for cv, vv in zip(curr_vals, vels))
                 else:
                     result[tid] = curr_vals
             return result
@@ -248,6 +265,7 @@ class FrameInterpolator:
         with self._lock:
             self._prev.clear()
             self._curr.clear()
+            self._vel.clear()
             self._prev_time = 0.0
             self._curr_time = 0.0
 
@@ -392,16 +410,45 @@ def compute_wrist_centroid(
     if n == 0:
         return 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0
 
+    if not intensity_weighting and not (use_trimmed_mean and n >= 5):
+        def _fast_med(vals: List[float]) -> float:
+            vals.sort()
+            m = n >> 1
+            return vals[m] if (n & 1) else 0.5 * (vals[m - 1] + vals[m])
+
+        xs_l = [pt.x for pt in cluster_pts]
+        ys_l = [pt.y for pt in cluster_pts]
+        nxs_l = [pt.norm_x for pt in cluster_pts]
+        nys_l = [pt.norm_y for pt in cluster_pts]
+        mmxs_l = [pt.mm_x if pt.mm_x != 0.0 else pt.norm_x * display_width_mm for pt in cluster_pts]
+        mmys_l = [pt.mm_y if pt.mm_y != 0.0 else pt.norm_y * display_height_mm for pt in cluster_pts]
+        cx = _fast_med(list(xs_l))
+        cy = _fast_med(list(ys_l))
+        cnx = _fast_med(nxs_l)
+        cny = _fast_med(nys_l)
+        cmx = _fast_med(mmxs_l)
+        cmy = _fast_med(mmys_l)
+
+        base_conf = min(1.0, max(0.25, n / 4.0))
+        if n > 1:
+            hypot_fn = math.hypot
+            spread = max(hypot_fn(xv - cx, yv - cy) for xv, yv in zip(xs_l, ys_l))
+        else:
+            spread = 0.02
+        spread_ratio = min(1.0, spread / max(0.05, max_cluster_radius_m))
+        conf = max(0.1, min(1.0, base_conf * (1.1 - 0.5 * spread_ratio)))
+        return cx, cy, cnx, cny, cmx, cmy, conf
+
     xs = np.array([pt.x for pt in cluster_pts], dtype=np.float64)
     ys = np.array([pt.y for pt in cluster_pts], dtype=np.float64)
     nxs = np.array([pt.norm_x for pt in cluster_pts], dtype=np.float64)
     nys = np.array([pt.norm_y for pt in cluster_pts], dtype=np.float64)
     mmxs = np.array([
-        getattr(pt, "mm_x", None) if getattr(pt, "mm_x", None) not in (None, 0.0) else pt.norm_x * display_width_mm
+        pt.mm_x if pt.mm_x != 0.0 else pt.norm_x * display_width_mm
         for pt in cluster_pts
     ], dtype=np.float64)
     mmys = np.array([
-        getattr(pt, "mm_y", None) if getattr(pt, "mm_y", None) not in (None, 0.0) else pt.norm_y * display_height_mm
+        pt.mm_y if pt.mm_y != 0.0 else pt.norm_y * display_height_mm
         for pt in cluster_pts
     ], dtype=np.float64)
 
@@ -431,12 +478,9 @@ def compute_wrist_centroid(
         cmx = _trim_mean(mmxs)
         cmy = _trim_mean(mmys)
     else:
-        cx = float(np.median(xs))
-        cy = float(np.median(ys))
-        cnx = float(np.median(nxs))
-        cny = float(np.median(nys))
-        cmx = float(np.median(mmxs))
-        cmy = float(np.median(mmys))
+        mats = np.vstack((xs, ys, nxs, nys, mmxs, mmys))
+        meds = np.median(mats, axis=1)
+        cx, cy, cnx, cny, cmx, cmy = float(meds[0]), float(meds[1]), float(meds[2]), float(meds[3]), float(meds[4]), float(meds[5])
 
     # Calculate confidence based on point count and compactness
     base_conf = min(1.0, max(0.25, n / 4.0))
@@ -447,7 +491,7 @@ def compute_wrist_centroid(
     return cx, cy, cnx, cny, cmx, cmy, conf
 
 
-@dataclass
+@dataclass(slots=True)
 class Cluster:
     x: float
     y: float
@@ -501,6 +545,8 @@ class Track:
     last_seen_time: float = field(default_factory=time.time)
     filter_stage: Any = field(default=None, repr=False)
     filter_norm: Any = field(default=None, repr=False)
+    euro_x: Any = field(default=None, repr=False)
+    euro_y: Any = field(default=None, repr=False)
     # Phase 1 Parallel Shadow Kalman State Estimator (A/B evaluation only, zero impact on live outputs)
     shadow_kalman_stage: Any = field(default=None, repr=False)
     shadow_x: float = 0.0
@@ -514,7 +560,19 @@ class Track:
     pred_norm_x: float = 0.5
     pred_norm_y: float = 0.5
 
-    def init_filters(self, filter_type: str = "DEMA", alpha: float = 0.35, window: int = 5):
+    def init_filters(
+        self,
+        filter_type: str = "DEMA",
+        alpha: float = 0.35,
+        window: int = 5,
+        one_euro_min_cutoff: float = 1.6,
+        one_euro_beta: float = 0.06,
+        one_euro_d_cutoff: float = 1.0,
+        sigma_a: float = 0.8,
+        sigma_a_fast: float = 22.0,
+        sigma_m: float = 0.006,
+        nis_adaptive_q: bool = True,
+    ):
         if filter_type == "DEMA":
             self.filter_stage = DEMAFilter(alpha=alpha)
             self.filter_norm = DEMAFilter(alpha=alpha)
@@ -522,19 +580,28 @@ class Track:
             self.filter_stage = TemporalMedianFilter(window=window)
             self.filter_norm = TemporalMedianFilter(window=window)
         else:
-            self.filter_stage = None
-            self.filter_norm = None
+            self.filter_stage = DEMAFilter(alpha=alpha)
+            self.filter_norm = DEMAFilter(alpha=alpha)
         if self.filter_stage is not None:
             self.filter_stage.update(self.x, self.y)
         if self.filter_norm is not None:
             self.filter_norm.update(self.norm_x, self.norm_y)
 
-        # Initialize shadow Kalman state estimator
+        self.euro_x = OneEuroFilter1D(min_cutoff=one_euro_min_cutoff, beta=one_euro_beta, d_cutoff=one_euro_d_cutoff)
+        self.euro_y = OneEuroFilter1D(min_cutoff=one_euro_min_cutoff, beta=one_euro_beta, d_cutoff=one_euro_d_cutoff)
+        self.euro_x.update(self.x, 0.1)
+        self.euro_y.update(self.y, 0.1)
+
+        # Initialize NIS-Gated Adaptive Kalman State Estimator
         self.shadow_kalman_stage = KalmanTrackFilter(
             initial_x=self.x,
             initial_y=self.y,
             initial_vx=self.vx,
-            initial_vy=self.vy
+            initial_vy=self.vy,
+            sigma_process_accel=sigma_a,
+            sigma_measurement=sigma_m,
+            sigma_process_fast=sigma_a_fast,
+            nis_adaptive_q=nis_adaptive_q,
         )
         self.shadow_x = self.x
         self.shadow_y = self.y
@@ -568,6 +635,8 @@ class Track:
             "pred_y": round(self.pred_y, 3),
             "pred_norm_x": round(self.pred_norm_x, 3),
             "pred_norm_y": round(self.pred_norm_y, 3),
+            "pre_manual_norm_x": round(self.pre_manual_norm_x, 4),
+            "pre_manual_norm_y": round(self.pre_manual_norm_y, 4),
         }
 
 
@@ -712,23 +781,24 @@ class DBSCANClustering(ClusteringStrategy):
         if not points:
             return []
 
-        coords = np.array([[p.x, p.y] for p in points], dtype=np.float64)
+        if _SKLEARN_DBSCAN is not None:
+            coords = np.array([[p.x, p.y] for p in points], dtype=np.float64)
+            db = _SKLEARN_DBSCAN(eps=self.epsilon_m, min_samples=self.min_samples, algorithm="ball_tree", metric="euclidean")
+            labels = db.fit_predict(coords).tolist()
+        else:
+            xs = [p.x for p in points]
+            ys = [p.y for p in points]
+            labels = StageTracker._dbscan_lists(xs, ys, self.epsilon_m, self.min_samples)
 
-        try:
-            from sklearn.cluster import DBSCAN as SklearnDBSCAN
-            db = SklearnDBSCAN(eps=self.epsilon_m, min_samples=self.min_samples, algorithm="ball_tree", metric="euclidean")
-            labels = db.fit_predict(coords)
-        except ImportError:
-            labels = StageTracker._dbscan_numpy(coords, eps=self.epsilon_m, min_samples=self.min_samples)
-
-        clusters: List[List[StagePoint]] = []
-        unique_labels = set(labels)
-        for label in unique_labels:
-            if label == -1:
-                continue
-            cluster_pts = [points[i] for i, lbl in enumerate(labels) if lbl == label]
-            clusters.append(cluster_pts)
-        return clusters
+        grouped: Dict[int, List[StagePoint]] = {}
+        for p, lbl in zip(points, labels):
+            if lbl != -1:
+                grp = grouped.get(lbl)
+                if grp is None:
+                    grouped[lbl] = [p]
+                else:
+                    grp.append(p)
+        return list(grouped.values())
 
 
 class StageTracker:
@@ -757,26 +827,37 @@ class StageTracker:
             track.init_filters(
                 filter_type=getattr(self.config, "filter_type", "DEMA"),
                 alpha=self.config.smoothing_factor,
-                window=getattr(self.config, "filter_window", 5)
+                window=getattr(self.config, "filter_window", 5),
+                one_euro_min_cutoff=getattr(self.config, "one_euro_min_cutoff", 1.6),
+                one_euro_beta=getattr(self.config, "one_euro_beta", 0.06),
+                one_euro_d_cutoff=getattr(self.config, "one_euro_d_cutoff", 1.0),
+                sigma_a=getattr(self.config, "kalman_process_noise", 0.8),
+                sigma_a_fast=getattr(self.config, "kalman_fast_process_noise", 22.0),
+                sigma_m=getattr(self.config, "kalman_measurement_noise", 0.006),
+                nis_adaptive_q=getattr(self.config, "nis_adaptive_q", True),
             )
 
     def cluster_points(self, points: List[StagePoint]) -> List[Cluster]:
         """
-        Spatial clustering with two modes:
-        1. BFS (default): Fast connected-component clustering with range-dependent adaptive spacing.
-        2. DBSCAN (config.use_dbscan=True): Sklearn DBSCAN for superior noise rejection.
-           Uses epsilon=dbscan_epsilon_m (default 80mm), min_samples=dbscan_min_samples.
-        Filters out background points and points outside interaction zone.
+        Multi-strategy point clustering supporting:
+        - ABD_POLAR_HYBRID: O(N) range-adaptive breakpoint detection (ideal for huge LED walls)
+        - DBSCAN_GRID: Spatial grid DBSCAN
+        - BFS_GRID: Connected-component BFS
         """
         active_pts = [p for p in points if p.inside_zone and not getattr(p, "is_background", False)]
         if not active_pts:
             return []
 
+        cmode = str(getattr(self.config, "clustering_mode", "") or "").upper()
+        use_abd = getattr(self.config, "use_abd_clustering", False)
         use_dbscan = getattr(self.config, "use_dbscan", False)
-        if use_dbscan:
-            raw_clusters = self._cluster_dbscan(active_pts)
-        else:
+
+        if cmode == "ABD_POLAR_HYBRID" or (cmode == "" and use_abd):
+            raw_clusters = self._cluster_abd_polar(active_pts)
+        elif cmode == "BFS_GRID" or (cmode == "" and not use_dbscan):
             raw_clusters = self._cluster_bfs(active_pts)
+        else:
+            raw_clusters = self._cluster_dbscan(active_pts)
 
         # Sub-cluster aggregation for hand/palm cohesiveness:
         # If multiple sub-clusters belong to the same hand (separated by palm folds, thumb gap, or beam density variation),
@@ -790,30 +871,52 @@ class StageTracker:
 
         if num_sc > 1 and merge_dist > 0:
             sc_centroids = [
-                (float(np.mean([p.x for p in cl])), float(np.mean([p.y for p in cl])))
+                (sum(p.x for p in cl) / len(cl), sum(p.y for p in cl) / len(cl))
                 for cl in cand_sub_clusters
             ]
+            max_c_dist = merge_dist * 1.35
+            max_span_lim = max_spread * 1.25
+            merge_dist_sq = merge_dist * merge_dist
             adj: List[List[int]] = [[] for _ in range(num_sc)]
             for i in range(num_sc):
+                sci_x, sci_y = sc_centroids[i]
+                cl_i = cand_sub_clusters[i]
                 for j in range(i + 1, num_sc):
-                    # Check centroid distance
-                    c_dist = math.hypot(sc_centroids[i][0] - sc_centroids[j][0], sc_centroids[i][1] - sc_centroids[j][1])
-                    if c_dist > merge_dist * 1.35:
+                    scj_x, scj_y = sc_centroids[j]
+                    if math.hypot(sci_x - scj_x, sci_y - scj_y) > max_c_dist:
                         continue
 
-                    # Check combined bounding span
-                    all_xs = [p.x for p in cand_sub_clusters[i]] + [p.x for p in cand_sub_clusters[j]]
-                    all_ys = [p.y for p in cand_sub_clusters[i]] + [p.y for p in cand_sub_clusters[j]]
-                    if (max(all_xs) - min(all_xs)) > max_spread * 1.25 or (max(all_ys) - min(all_ys)) > max_spread * 1.25:
+                    cl_j = cand_sub_clusters[j]
+                    min_x = max_x = cl_i[0].x
+                    min_y = max_y = cl_i[0].y
+                    for p in cl_i:
+                        px, py = p.x, p.y
+                        if px < min_x: min_x = px
+                        elif px > max_x: max_x = px
+                        if py < min_y: min_y = py
+                        elif py > max_y: max_y = py
+                    for p in cl_j:
+                        px, py = p.x, p.y
+                        if px < min_x: min_x = px
+                        elif px > max_x: max_x = px
+                        if py < min_y: min_y = py
+                        elif py > max_y: max_y = py
+                    if (max_x - min_x) > max_span_lim or (max_y - min_y) > max_span_lim:
                         continue
 
-                    # Check point-to-point min distance
-                    min_d_sq = min(
-                        (p1.x - p2.x)**2 + (p1.y - p2.y)**2
-                        for p1 in cand_sub_clusters[i]
-                        for p2 in cand_sub_clusters[j]
-                    )
-                    if min_d_sq <= (merge_dist * merge_dist):
+                    # Check point-to-point min distance with early exit
+                    close = False
+                    for p1 in cl_i:
+                        x1, y1 = p1.x, p1.y
+                        for p2 in cl_j:
+                            ddx = x1 - p2.x
+                            ddy = y1 - p2.y
+                            if ddx * ddx + ddy * ddy <= merge_dist_sq:
+                                close = True
+                                break
+                        if close:
+                            break
+                    if close:
                         adj[i].append(j)
                         adj[j].append(i)
 
@@ -836,9 +939,13 @@ class StageTracker:
             merged_clusters = cand_sub_clusters
 
         clusters: List[Cluster] = []
+        far_single_ok = bool(getattr(self.config, "far_single_point_enabled", False))
+        min_cl_pts = self.config.min_cluster_points
         for cluster_pts in merged_clusters:
-            if len(cluster_pts) < self.config.min_cluster_points:
-                continue
+            n_pts = len(cluster_pts)
+            if n_pts < min_cl_pts:
+                if not (far_single_ok and n_pts == 1 and getattr(cluster_pts[0], "distance_m", 0.0) > 4.5 and getattr(cluster_pts[0], "intensity", 0) >= 20):
+                    continue
 
             disp_w_mm = getattr(self.config, "display_width_mm", 2000.0)
             disp_h_mm = getattr(self.config, "display_height_mm", 1125.0)
@@ -853,13 +960,17 @@ class StageTracker:
                 display_height_mm=disp_h_mm
             )
 
-            # 2. Geometric Fingertip & Leading Edge (for visualization / fallback)
-            tip_x, tip_y, tip_nx, tip_ny, tip_mmx, tip_mmy = extract_fingertip_coordinate(
-                cluster_pts,
-                display_width_mm=disp_w_mm,
-                display_height_mm=disp_h_mm
-            )
-            fingertip_proxy = (tip_x, tip_y)
+            anchor_mode = getattr(self.config, "touch_anchor_mode", "WRIST_CENTROID")
+            if anchor_mode in ("FINGERTIP", "FINGERTIP_PROXY"):
+                tip_x, tip_y, tip_nx, tip_ny, tip_mmx, tip_mmy = extract_fingertip_coordinate(
+                    cluster_pts,
+                    display_width_mm=disp_w_mm,
+                    display_height_mm=disp_h_mm,
+                )
+                fingertip_proxy = (tip_x, tip_y)
+            else:
+                tip_x, tip_y, tip_nx, tip_ny, tip_mmx, tip_mmy = wx, wy, wnx, wny, wmx, wmy
+                fingertip_proxy = (wx, wy)
 
             # 3. LEADING_EDGE (point closest to screen perimeter)
             edge_pt = min(cluster_pts, key=lambda pt: min(pt.norm_x, 1.0 - pt.norm_x, pt.norm_y, 1.0 - pt.norm_y))
@@ -867,7 +978,6 @@ class StageTracker:
 
             max_r = max(math.hypot(pt.x - wx, pt.y - wy) for pt in cluster_pts)
             if max_r <= self.config.max_cluster_radius_m:
-                anchor_mode = getattr(self.config, "touch_anchor_mode", "WRIST_CENTROID")
                 if anchor_mode in ("FINGERTIP", "FINGERTIP_PROXY"):
                     cx, cy = tip_x, tip_y
                     cn_x, cn_y = tip_nx, tip_ny
@@ -887,14 +997,29 @@ class StageTracker:
                     cn_x, cn_y = wnx, wny
                     cm_x, cm_y = wmx, wmy
 
-                pre_nxs = [getattr(pt, "pre_manual_norm_x", pt.norm_x) for pt in cluster_pts]
-                pre_nys = [getattr(pt, "pre_manual_norm_y", pt.norm_y) for pt in cluster_pts]
-
-                # Phase 1: Calculate cluster spatial spread for adaptive Kalman R
-                if len(cluster_pts) > 2:
-                    cluster_spread = float(np.std(np.sqrt(np.array([(pt.x - cx)**2 + (pt.y - cy)**2 for pt in cluster_pts]))))
+                # Scalar spatial spread for adaptive Kalman R (zero NumPy overhead)
+                if n_pts > 2:
+                    rs_sum = 0.0
+                    rs_sq_sum = 0.0
+                    hypot_fn = math.hypot
+                    for pt in cluster_pts:
+                        r_d = hypot_fn(pt.x - cx, pt.y - cy)
+                        rs_sum += r_d
+                        rs_sq_sum += r_d * r_d
+                    inv_n = 1.0 / n_pts
+                    mean_r = rs_sum * inv_n
+                    var_r = max(0.0, rs_sq_sum * inv_n - mean_r * mean_r)
+                    cluster_spread = math.sqrt(var_r)
                 else:
                     cluster_spread = 0.01
+
+                pre_nxs = [getattr(pt, "pre_manual_norm_x", pt.norm_x) for pt in cluster_pts]
+                pre_nys = [getattr(pt, "pre_manual_norm_y", pt.norm_y) for pt in cluster_pts]
+                pre_nxs.sort()
+                pre_nys.sort()
+                mid_idx = n_pts >> 1
+                pre_med_x = pre_nxs[mid_idx] if (n_pts & 1) else 0.5 * (pre_nxs[mid_idx - 1] + pre_nxs[mid_idx])
+                pre_med_y = pre_nys[mid_idx] if (n_pts & 1) else 0.5 * (pre_nys[mid_idx - 1] + pre_nys[mid_idx])
 
                 clusters.append(Cluster(
                     x=cx,
@@ -903,11 +1028,11 @@ class StageTracker:
                     norm_y=cn_y,
                     confidence=cluster_conf,
                     raw_centroid=(wx, wy),
-                    pre_manual_norm_x=float(np.median(pre_nxs)),
-                    pre_manual_norm_y=float(np.median(pre_nys)),
+                    pre_manual_norm_x=pre_med_x,
+                    pre_manual_norm_y=pre_med_y,
                     mm_x=cm_x,
                     mm_y=cm_y,
-                    point_count=len(cluster_pts),
+                    point_count=n_pts,
                     radius=max(0.04, max_r),
                     wrist_centroid=(wx, wy),
                     leading_edge=leading_edge,
@@ -919,95 +1044,149 @@ class StageTracker:
         return clusters
 
     @staticmethod
-    def _dbscan_numpy(coords: np.ndarray, eps: float, min_samples: int) -> np.ndarray:
-        """
-        Fast spatial grid-indexed DBSCAN in pure NumPy.
-        Runs in O(N) average time without external dependencies.
-        Returns array of cluster labels where -1 indicates noise.
-        """
-        n = len(coords)
+    def _dbscan_lists(xs: List[float], ys: List[float], eps: float, min_samples: int) -> List[int]:
+        """Zero-NumPy-overhead O(N) spatial hash DBSCAN over coordinate lists using packed integer cell keys."""
+        n = len(xs)
         if n == 0:
-            return np.array([], dtype=int)
+            return []
 
         cell_size = max(0.001, float(eps))
+        inv_cell = 1.0 / cell_size
         eps_sq = cell_size * cell_size
+        floor_fn = math.floor
 
-        # 1. Spatial Grid Hash
-        grid: Dict[Tuple[int, int], List[int]] = {}
+        stride = 1048576
+        offset = 524288
+        cell_offsets = (-stride - 1, -stride, -stride + 1, -1, 0, 1, stride - 1, stride, stride + 1)
+
+        grid: Dict[int, List[int]] = {}
+        grid_get = grid.get
+        cell_keys = [0] * n
         for i in range(n):
-            gx = int(math.floor(coords[i, 0] / cell_size))
-            gy = int(math.floor(coords[i, 1] / cell_size))
-            grid.setdefault((gx, gy), []).append(i)
+            gx = int(floor_fn(xs[i] * inv_cell)) + offset
+            gy = int(floor_fn(ys[i] * inv_cell)) + offset
+            key = gx * stride + gy
+            cell_keys[i] = key
+            cell = grid_get(key)
+            if cell is None:
+                grid[key] = [i]
+            else:
+                cell.append(i)
 
-        # 2. Neighborhood queries
         neighbors: List[List[int]] = [[] for _ in range(n)]
-        for (gx, gy), cell_indices in grid.items():
-            cand_indices: List[int] = []
-            for nx in (gx - 1, gx, gx + 1):
-                for ny in (gy - 1, gy, gy + 1):
-                    if (nx, ny) in grid:
-                        cand_indices.extend(grid[(nx, ny)])
+        for i in range(n):
+            xi = xs[i]
+            yi = ys[i]
+            base_key = cell_keys[i]
+            nb_i = neighbors[i]
+            for off in cell_offsets:
+                cell = grid_get(base_key + off)
+                if cell is None:
+                    continue
+                for j in cell:
+                    if j >= i:
+                        ddx = xi - xs[j]
+                        ddy = yi - ys[j]
+                        if ddx * ddx + ddy * ddy <= eps_sq:
+                            nb_i.append(j)
+                            if j != i:
+                                neighbors[j].append(i)
 
-            cand_arr = np.array(cand_indices, dtype=int)
-            cand_pts = coords[cand_arr]
-            for i in cell_indices:
-                dx = cand_pts[:, 0] - coords[i, 0]
-                dy = cand_pts[:, 1] - coords[i, 1]
-                d_sq = dx * dx + dy * dy
-                mask = d_sq <= eps_sq
-                neighbors[i] = cand_arr[mask].tolist()
-
-        # 3. Cluster expansion
-        labels = np.full(n, -1, dtype=int)
-        visited = np.zeros(n, dtype=bool)
+        labels = [-1] * n
+        visited = [False] * n
         cluster_id = 0
-
         for i in range(n):
             if visited[i]:
                 continue
             visited[i] = True
-
             nb = neighbors[i]
             if len(nb) < min_samples:
-                labels[i] = -1  # Noise
-            else:
-                labels[i] = cluster_id
-                seed_queue = [idx for idx in nb if idx != i]
-                in_queue = set(seed_queue)
-                head = 0
-                while head < len(seed_queue):
-                    curr = seed_queue[head]
-                    head += 1
-                    if not visited[curr]:
-                        visited[curr] = True
-                        curr_nb = neighbors[curr]
-                        if len(curr_nb) >= min_samples:
-                            for nxt in curr_nb:
-                                if nxt not in in_queue and not visited[nxt]:
-                                    seed_queue.append(nxt)
-                                    in_queue.add(nxt)
-                    if labels[curr] == -1:
-                        labels[curr] = cluster_id
-                cluster_id += 1
+                continue
+            labels[i] = cluster_id
+            seed_queue = [idx for idx in nb if idx != i]
+            in_queue = set(seed_queue)
+            head = 0
+            while head < len(seed_queue):
+                curr = seed_queue[head]
+                head += 1
+                if not visited[curr]:
+                    visited[curr] = True
+                    curr_nb = neighbors[curr]
+                    if len(curr_nb) >= min_samples:
+                        for nxt in curr_nb:
+                            if nxt not in in_queue and not visited[nxt]:
+                                seed_queue.append(nxt)
+                                in_queue.add(nxt)
+                if labels[curr] == -1:
+                    labels[curr] = cluster_id
+            cluster_id += 1
 
         return labels
 
+    @staticmethod
+    def _dbscan_numpy(coords: np.ndarray, eps: float, min_samples: int) -> np.ndarray:
+        """
+        Fast spatial grid-indexed DBSCAN in pure Python/NumPy.
+        Runs in O(N) average time without external dependencies.
+        """
+        if len(coords) == 0:
+            return np.array([], dtype=int)
+        labels = StageTracker._dbscan_lists(coords[:, 0].tolist(), coords[:, 1].tolist(), eps, min_samples)
+        return np.array(labels, dtype=int)
+
+    def _cluster_abd_polar(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
+        """
+        Borges & Aldon Range-Adaptive Breakpoint Detector (ABD) ordered by polar angle,
+        followed by spatial proximity chaining for cross-sector continuity on giant LED walls.
+        """
+        n = len(active_pts)
+        if n == 0:
+            return []
+        ordered = sorted(active_pts, key=lambda p: getattr(p, "angle_deg", 0.0))
+        dtheta = math.radians(0.80)  # Nominal physical LD19/D500 angular resolution (~0.8 deg)
+        lam_rad = math.radians(max(2.0, min(45.0, float(getattr(self.config, "abd_lambda_deg", 12.0)))))
+        sin_dt = math.sin(dtheta)
+        sin_denom = max(1e-3, math.sin(max(1e-3, lam_rad - dtheta)))
+        three_sigma_r = 3.0 * float(getattr(self.config, "abd_sigma_r_m", 0.015))
+        base_gap = float(getattr(self.config, "cluster_distance_m", 0.09))
+        max_gap = float(getattr(self.config, "abd_max_gap_m", 0.35))
+
+        raw_groups: List[List[StagePoint]] = [[ordered[0]]]
+        for i in range(1, n):
+            prev_p = ordered[i - 1]
+            curr_p = ordered[i]
+            prev_r = max(0.15, float(getattr(prev_p, "distance_m", 1.5)))
+            d_thd = max(base_gap, min(max_gap, prev_r * (sin_dt / sin_denom) + three_sigma_r))
+            dist = math.hypot(curr_p.x - prev_p.x, curr_p.y - prev_p.y)
+            if dist <= d_thd:
+                raw_groups[-1].append(curr_p)
+            else:
+                raw_groups.append([curr_p])
+
+        if len(raw_groups) > 1:
+            p_last = raw_groups[-1][-1]
+            p_first = raw_groups[0][0]
+            wrap_r = max(0.15, float(getattr(p_last, "distance_m", 1.5)))
+            wrap_thd = max(base_gap, min(max_gap, wrap_r * (sin_dt / sin_denom) + three_sigma_r))
+            if math.hypot(p_last.x - p_first.x, p_last.y - p_first.y) <= wrap_thd:
+                raw_groups[0] = raw_groups[-1] + raw_groups[0]
+                raw_groups.pop()
+
+        return raw_groups
+
     def _cluster_dbscan(self, active_pts: List[StagePoint]) -> List[List[StagePoint]]:
         """
-        DBSCAN clustering strategy (sklearn or fast spatial NumPy fallback).
-        Dynamically adapts epsilon at long distances to compensate for LiDAR beam angular divergence,
-        guaranteeing reliable hand/finger clustering even at wide angles and outer wall corners.
+        DBSCAN clustering strategy with adaptive range scaling for wide/large walls.
         """
         base_eps = float(getattr(self.config, "dbscan_epsilon_m", 0.08))
         min_samples = int(getattr(self.config, "dbscan_min_samples", 2))
         adaptive = getattr(self.config, "adaptive_clustering_enabled", True)
 
         if adaptive and active_pts:
-            # Scale epsilon when points are far from sensor to account for beam spread (0.8 deg = 0.014 rad)
-            avg_dist = float(np.mean([getattr(p, "distance_m", 1.5) for p in active_pts]))
+            avg_dist = sum(getattr(p, "distance_m", 1.5) for p in active_pts) / len(active_pts)
             if avg_dist > 1.8:
                 eps_scaled = avg_dist * 0.014 * 2.2
-                base_eps = max(base_eps, min(0.14, eps_scaled))
+                base_eps = max(base_eps, min(0.24, eps_scaled))
 
         return DBSCANClustering(epsilon_m=base_eps, min_samples=min_samples).cluster(active_pts)
 
@@ -1110,62 +1289,65 @@ class StageTracker:
                         track.init_filters(
                             filter_type=getattr(self.config, "filter_type", "DEMA"),
                             alpha=self.config.smoothing_factor,
-                            window=getattr(self.config, "filter_window", 5)
+                            window=getattr(self.config, "filter_window", 5),
+                            one_euro_min_cutoff=getattr(self.config, "one_euro_min_cutoff", 1.6),
+                            one_euro_beta=getattr(self.config, "one_euro_beta", 0.06),
+                            one_euro_d_cutoff=getattr(self.config, "one_euro_d_cutoff", 1.0),
+                            sigma_a=getattr(self.config, "kalman_process_noise", 0.8),
+                            sigma_a_fast=getattr(self.config, "kalman_fast_process_noise", 22.0),
+                            sigma_m=getattr(self.config, "kalman_measurement_noise", 0.006),
+                            nis_adaptive_q=getattr(self.config, "nis_adaptive_q", True),
                         )
 
-                    # === Phase 1: Switchable Kalman vs DEMA Filter ===
-                    if self.config.use_kalman_filter:
-                        # KALMAN PRIMARY PATH
-                        if track.shadow_kalman_stage is not None:
-                            # Adaptive measurement uncertainty based on cluster spread
-                            measurement_uncertainty_m = None
-                            if self.config.kalman_adaptive_r and hasattr(c, 'spread'):
-                                # Bound between 1mm and 50mm
-                                measurement_uncertainty_m = max(0.001, min(0.050, c.spread))
-                            
-                            # Kalman predict + update
-                            kx, ky = track.shadow_kalman_stage.update(
-                                meas_x=tgt_x,
-                                meas_y=tgt_y,
-                                dt=dt,
-                                measurement_uncertainty_m=measurement_uncertainty_m
-                            )
-                            
-                            # Update track position from Kalman
+                    filter_mode_str = str(getattr(self.config, "filter_mode", "") or "").upper()
+                    use_kalman = bool(self.config.use_kalman_filter) or filter_mode_str in ("ADAPTIVE_KALMAN_ONE_EURO", "KALMAN")
+                    use_one_euro = filter_mode_str in ("ADAPTIVE_KALMAN_ONE_EURO", "ONE_EURO", "1EURO")
+
+                    if use_kalman and track.shadow_kalman_stage is not None:
+                        measurement_uncertainty_m = None
+                        if self.config.kalman_adaptive_r and hasattr(c, "spread"):
+                            measurement_uncertainty_m = max(0.001, min(0.050, c.spread))
+
+                        kx, ky = track.shadow_kalman_stage.update(
+                            meas_x=tgt_x,
+                            meas_y=tgt_y,
+                            dt=dt,
+                            measurement_uncertainty_m=measurement_uncertainty_m,
+                        )
+                        track.vx, track.vy = track.shadow_kalman_stage.velocity
+                        track.speed = track.shadow_kalman_stage.speed
+                        if use_one_euro and track.euro_x is not None and track.euro_y is not None:
+                            track.x = track.euro_x.update(kx, dt)
+                            track.y = track.euro_y.update(ky, dt)
+                        else:
                             track.x, track.y = kx, ky
-                            track.vx, track.vy = track.shadow_kalman_stage.velocity
-                            track.speed = track.shadow_kalman_stage.speed
-                            
-                            # Store Kalman state for diagnostics
-                            track.shadow_x = kx
-                            track.shadow_y = ky
-                            track.shadow_vx, track.shadow_vy = track.shadow_kalman_stage.velocity
-                            track.shadow_uncertainty_mm = track.shadow_kalman_stage.position_uncertainty_mm
-                            
-                            # Also update normalized coordinates (pass through DEMA for smoothness)
-                            if track.filter_norm is not None:
-                                track.norm_x, track.norm_y = track.filter_norm.update(tgt_nx, tgt_ny)
-                        else:
-                            # Fallback to raw if Kalman not initialized
-                            track.x, track.y = tgt_x, tgt_y
-                            track.norm_x, track.norm_y = tgt_nx, tgt_ny
-                    else:
-                        # === DEMA FALLBACK PATH (Original Code) ===
-                        if track.filter_stage is not None:
-                            track.x, track.y = track.filter_stage.update(tgt_x, tgt_y)
-                        else:
-                            track.x, track.y = tgt_x, tgt_y
-                        
+
+                        track.shadow_x, track.shadow_y = kx, ky
+                        track.shadow_vx, track.shadow_vy = track.shadow_kalman_stage.velocity
+                        track.shadow_uncertainty_mm = track.shadow_kalman_stage.position_uncertainty_mm
+
                         if track.filter_norm is not None:
                             track.norm_x, track.norm_y = track.filter_norm.update(tgt_nx, tgt_ny)
                         else:
                             track.norm_x, track.norm_y = tgt_nx, tgt_ny
-                        
-                        # Update shadow Kalman in parallel (for A/B comparison)
+                    elif use_one_euro and track.euro_x is not None and track.euro_y is not None:
+                        track.x = track.euro_x.update(tgt_x, dt)
+                        track.y = track.euro_y.update(tgt_y, dt)
+                        if track.filter_norm is not None:
+                            track.norm_x, track.norm_y = track.filter_norm.update(tgt_nx, tgt_ny)
+                        else:
+                            track.norm_x, track.norm_y = tgt_nx, tgt_ny
+                    else:
+                        if track.filter_stage is not None:
+                            track.x, track.y = track.filter_stage.update(tgt_x, tgt_y)
+                        else:
+                            track.x, track.y = tgt_x, tgt_y
+                        if track.filter_norm is not None:
+                            track.norm_x, track.norm_y = track.filter_norm.update(tgt_nx, tgt_ny)
+                        else:
+                            track.norm_x, track.norm_y = tgt_nx, tgt_ny
                         if track.shadow_kalman_stage is not None:
-                            track.shadow_x, track.shadow_y = track.shadow_kalman_stage.update(
-                                tgt_x, tgt_y, dt
-                            )
+                            track.shadow_x, track.shadow_y = track.shadow_kalman_stage.update(tgt_x, tgt_y, dt)
                             track.shadow_vx, track.shadow_vy = track.shadow_kalman_stage.velocity
                             track.shadow_uncertainty_mm = track.shadow_kalman_stage.position_uncertainty_mm
                     
@@ -1377,7 +1559,8 @@ class StageTracker:
                 while logical_id in used_logical_ids:
                     logical_id += 1
 
-                init_state = "ACTIVE" if confirmation_frames <= 1 else "NEW"
+                instant_confirm = getattr(self.config, "confidence_instant_confirm", True) and c.point_count >= 3
+                init_state = "ACTIVE" if (confirmation_frames <= 1 or instant_confirm) else "NEW"
                 new_track = Track(
                     id=new_id,
                     logical_id=logical_id,
@@ -1403,9 +1586,28 @@ class StageTracker:
                 new_track.init_filters(
                     filter_type=getattr(self.config, "filter_type", "DEMA"),
                     alpha=self.config.smoothing_factor,
-                    window=getattr(self.config, "filter_window", 5)
+                    window=getattr(self.config, "filter_window", 5),
+                    one_euro_min_cutoff=getattr(self.config, "one_euro_min_cutoff", 1.6),
+                    one_euro_beta=getattr(self.config, "one_euro_beta", 0.06),
+                    one_euro_d_cutoff=getattr(self.config, "one_euro_d_cutoff", 1.0),
+                    sigma_a=getattr(self.config, "kalman_process_noise", 0.8),
+                    sigma_a_fast=getattr(self.config, "kalman_fast_process_noise", 22.0),
+                    sigma_m=getattr(self.config, "kalman_measurement_noise", 0.006),
+                    nis_adaptive_q=getattr(self.config, "nis_adaptive_q", True),
                 )
                 self.tracks[new_id] = new_track
+
+                if init_state == "ACTIVE":
+                    events.append({
+                        "type": "touch_down",
+                        "track_id": new_id,
+                        "logical_id": logical_id,
+                        "x": c.x, "y": c.y,
+                        "norm_x": c.norm_x, "norm_y": c.norm_y,
+                        "mm_x": c.mm_x, "mm_y": c.mm_y,
+                        "confidence": getattr(c, "confidence", 0.5),
+                        "timestamp": now,
+                    })
 
                 events.append({
                     "type": "enter",
@@ -1474,7 +1676,7 @@ class HandTracker:
         generation: Optional[int] = None,
         min_points_override: Optional[int] = None
     ) -> HandObservation:
-        now_mono = time.monotonic()
+        now_mono = time.perf_counter()
         now = time.time()
         if session_id != self.current_session_id or (generation is not None and generation != self.current_generation):
             self.reset()

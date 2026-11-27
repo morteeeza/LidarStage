@@ -28,29 +28,37 @@ class TestAuditRepairs(unittest.TestCase):
 
     def test_phase1a_cal_accept_resets_trackers(self):
         """Phase 1a / F-3: cal_accept must reset tracker and hand_tracker state."""
-        core = LidarStageCore()
-        session = core.calibration_session
-        session.start("4_POINT")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            from backend.calibration import ProfileManager
+            cfg_path = os.path.join(tmpdir, "test_audit_cfg.json")
+            core = LidarStageCore(config_path=cfg_path)
+            core.profile_manager = ProfileManager(profiles_dir=os.path.join(tmpdir, "profiles"))
+            session = core.calibration_session
+            session.start("4_POINT")
 
-        # Simulate hand tracker having state
-        core.hand_tracker.smoothed_position = (0.2, 0.3, 0.05)
-        self.assertIsNotNone(core.hand_tracker.smoothed_position)
+            # Simulate hand tracker having state
+            core.hand_tracker.smoothed_position = (0.2, 0.3, 0.05)
+            self.assertIsNotNone(core.hand_tracker.smoothed_position)
 
-        # Feed 4 valid calibration points
-        pts = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
-        for x, y in pts:
-            session.capture_current_point(manual_x=x, manual_y=y)
-        session.compute_transformation()
-        self.assertIsNotNone(session.homography_matrix)
+            # Feed 4 valid calibration points
+            pts = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+            for x, y in pts:
+                session.capture_current_point(manual_x=x, manual_y=y)
+            session.compute_transformation()
+            self.assertIsNotNone(session.homography_matrix)
 
-        # Accept calibration
-        res = core.handle_command({"action": "cal_accept"})
-        self.assertEqual(res.get("status"), "ok")
+            # Accept calibration
+            res = core.handle_command({"action": "cal_accept", "profile_name": "Audit Temp Profile"})
+            self.assertEqual(res.get("status"), "ok")
 
-        # Verify trackers were cleanly reset
-        self.assertIsNone(core.hand_tracker.smoothed_position)
-        self.assertEqual(len(core.tracker.tracks), 0)
-        self.assertFalse(core.calibration_session.is_active)
+            # Verify trackers were cleanly reset
+            self.assertIsNone(core.hand_tracker.smoothed_position)
+            self.assertEqual(len(core.tracker.tracks), 0)
+            self.assertFalse(core.calibration_session.is_active)
+            try:
+                core.native_engine and core.native_engine.close()
+            except Exception:
+                pass
 
     def test_phase1b_pipeline_does_not_mutate_calibration_config_flip(self):
         """Phase 1b / F-2: _precompute_transforms must NOT overwrite CalibrationConfig.flip_x/y."""
@@ -222,13 +230,18 @@ class TestAuditRepairs(unittest.TestCase):
 
     def test_phase4_diagnostics_in_state_dict(self):
         """Phase 4 / F-11: State dictionary must contain raw_cluster_centroid, sensor_state_hash, and is_valid."""
-        core = LidarStageCore()
-        state = core.get_state_dict()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            core = LidarStageCore(config_path=os.path.join(tmpdir, "diag_cfg.json"))
+            state = core.get_state_dict()
+            try:
+                core.native_engine and core.native_engine.close()
+            except Exception:
+                pass
 
-        self.assertIn("raw_cluster_centroid", state)
-        self.assertIn("background", state)
-        self.assertIn("sensor_state_hash", state["background"])
-        self.assertIn("is_valid", state["background"])
+            self.assertIn("raw_cluster_centroid", state)
+            self.assertIn("background", state)
+            self.assertIn("sensor_state_hash", state["background"])
+            self.assertIn("is_valid", state["background"])
 
 
 if __name__ == "__main__":

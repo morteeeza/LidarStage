@@ -1,25 +1,28 @@
 import React, { useRef, useEffect, useState } from 'react';
-import { LidarState, TrackData } from '../types';
-import { Maximize2, Minimize2, Eye, EyeOff, Layers } from 'lucide-react';
+import { LidarState } from '../types';
 
 interface StageOutputViewProps {
   state: LidarState | null;
   standalone?: boolean;
+  presentationMode?: boolean;
 }
 
-export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standalone = false }) => {
+export const StageOutputView: React.FC<StageOutputViewProps> = ({
+  state,
+  standalone = false,
+  presentationMode = false,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [size, setSize] = useState({ width: 960, height: 540 });
 
-  // Operator toggles
   const [showGrid, setShowGrid] = useState<boolean>(false);
   const [showZone, setShowZone] = useState<boolean>(false);
   const [showTrails, setShowTrails] = useState<boolean>(true);
   const [showDebug, setShowDebug] = useState<boolean>(true);
   const [precisionCrosshair, setPrecisionCrosshair] = useState<boolean>(true);
   const [backgroundColor, setBackgroundColor] = useState<string>('#000000');
-
-  const isCalibrating = state?.calibration_session?.active || false;
-  const calSession = state?.calibration_session;
+  const normTrailsRef = useRef<Map<number, [number, number][]>>(new Map());
 
   useEffect(() => {
     if (standalone) {
@@ -28,7 +31,22 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
   }, [standalone]);
 
   useEffect(() => {
-    let animationFrameId: number;
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setSize({
+          width: Math.max(160, Math.floor(entry.contentRect.width)),
+          height: Math.max(120, Math.floor(entry.contentRect.height)),
+        });
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    let rafId: number;
 
     const render = () => {
       const canvas = canvasRef.current;
@@ -37,537 +55,506 @@ export const StageOutputView: React.FC<StageOutputViewProps> = ({ state, standal
       if (!ctx) return;
 
       const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      if (canvas.width !== rect.width * dpr || canvas.height !== rect.height * dpr) {
-        canvas.width = rect.width * dpr;
-        canvas.height = rect.height * dpr;
+      const w = size.width;
+      const h = size.height;
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
       }
 
-      ctx.save();
-      ctx.scale(dpr, dpr);
-
-      const w = rect.width;
-      const h = rect.height;
-
-      // Determine Sub-Region / ROI mapping for Ultrawide LED walls (e.g. NovaStar 3360x672, Touch Left 2184x672)
-      const dCfg = state?.display;
-      const isSubRegion = Boolean(
-        dCfg?.sub_region_enabled ||
-        (dCfg?.touch_width && dCfg?.canvas_width && dCfg.touch_width < dCfg.canvas_width)
-      );
-
-      const canvasW = (isSubRegion && dCfg?.canvas_width && dCfg.canvas_width > 0) ? dCfg.canvas_width : w;
-      const canvasH = (isSubRegion && dCfg?.canvas_height && dCfg.canvas_height > 0) ? dCfg.canvas_height : h;
-      const touchW = (isSubRegion && dCfg?.touch_width && dCfg.touch_width > 0) ? dCfg.touch_width : canvasW;
-      const touchH = (isSubRegion && dCfg?.touch_height && dCfg.touch_height > 0) ? dCfg.touch_height : canvasH;
-      const touchOffX = (isSubRegion && dCfg?.touch_offset_x !== undefined) ? dCfg.touch_offset_x : 0;
-      const touchOffY = (isSubRegion && dCfg?.touch_offset_y !== undefined) ? dCfg.touch_offset_y : 0;
-
-      const scaleX = w / canvasW;
-      const scaleY = h / canvasH;
-
-      const activeLeft = touchOffX * scaleX;
-      const activeTop = touchOffY * scaleY;
-      const activeW = touchW * scaleX;
-      const activeH = touchH * scaleY;
-
-      // 1. Fill Background (Pure black ensures inactive LED wall pixels remain completely unlit)
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.fillStyle = backgroundColor;
       ctx.fillRect(0, 0, w, h);
 
-      // 2. Subtle Calibration Grid (if enabled, bound to interactive area)
-      if (showGrid) {
-        ctx.lineWidth = 1;
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
-        const step = 60;
-        for (let x = activeLeft; x <= activeLeft + activeW; x += step) {
-          ctx.beginPath(); ctx.moveTo(x, activeTop); ctx.lineTo(x, activeTop + activeH); ctx.stroke();
-        }
-        for (let y = activeTop; y <= activeTop + activeH; y += step) {
-          ctx.beginPath(); ctx.moveTo(activeLeft, y); ctx.lineTo(activeLeft + activeW, y); ctx.stroke();
-        }
-      }
+      // Sub-region ROI geometry
+      const dCfg = state?.display;
+      const isSubRegion = Boolean(
+        dCfg?.sub_region_enabled &&
+        dCfg.canvas_width > 0 &&
+        dCfg.canvas_height > 0 &&
+        dCfg.touch_width > 0 &&
+        dCfg.touch_height > 0
+      );
 
-      // 3. Interaction Zone Outline & Sub-Region Boundary Divider
-      if (showZone || isSubRegion) {
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = 'rgba(0, 229, 255, 0.35)';
-        ctx.setLineDash([8, 6]);
-        ctx.strokeRect(activeLeft + 8, activeTop + 8, activeW - 16, activeH - 16);
+      let activeLeft = 0;
+      let activeTop = 0;
+      let activeW = w;
+      let activeH = h;
+
+      if (isSubRegion && dCfg) {
+        const sx = w / dCfg.canvas_width;
+        const sy = h / dCfg.canvas_height;
+        activeLeft = dCfg.touch_offset_x * sx;
+        activeTop = dCfg.touch_offset_y * sy;
+        activeW = dCfg.touch_width * sx;
+        activeH = dCfg.touch_height * sy;
+
+        // Subtle mask outside active touch crop
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+        ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = backgroundColor;
+        ctx.fillRect(activeLeft, activeTop, activeW, activeH);
+        ctx.strokeStyle = '#0696D7';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(activeLeft, activeTop, activeW, activeH);
         ctx.setLineDash([]);
+      }
 
-        // If this is a sub-region wall, draw visual boundaries for any non-touch areas (Left, Right, or Center)
-        if (isSubRegion) {
-          ctx.lineWidth = 2.5;
-          ctx.strokeStyle = '#38bdf8';
+      // 1. Optional Alignment Grid
+      const calSession = state?.calibration_session;
+      const isCalibrating = Boolean(calSession?.active);
 
-          // 1. If inactive zone exists to the LEFT of the touch area (e.g. Touch on Right side)
-          if (activeLeft > 10) {
-            ctx.beginPath();
-            ctx.moveTo(activeLeft, 0);
-            ctx.lineTo(activeLeft, h);
-            ctx.stroke();
-
-            // Left inactive zone label
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
-            ctx.font = '10px "JetBrains Mono", monospace';
-            ctx.textAlign = 'right';
-            ctx.fillText(`NON-TOUCH LED WALL (${touchOffX}px)`, activeLeft - 16, 30);
-
-            // Touch zone label on the inner right
-            ctx.fillStyle = 'rgba(8, 12, 22, 0.85)';
-            ctx.fillRect(activeLeft + 15, 14, 155, 24);
-            ctx.strokeStyle = '#38bdf8';
-            ctx.lineWidth = 1;
-            ctx.strokeRect(activeLeft + 15, 14, 155, 24);
-            ctx.fillStyle = '#38bdf8';
-            ctx.font = 'bold 11px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            ctx.fillText(`TOUCH ZONE (${touchW}px)`, activeLeft + 92, 30);
-          }
-
-          // 2. If inactive zone exists to the RIGHT of the touch area (e.g. Touch on Left side)
-          if (activeLeft + activeW < w - 10) {
-            const divXRight = activeLeft + activeW;
-            ctx.beginPath();
-            ctx.moveTo(divXRight, 0);
-            ctx.lineTo(divXRight, h);
-            ctx.stroke();
-
-            // Touch zone label on the inner left (if not already drawn on the left)
-            if (activeLeft <= 10) {
-              ctx.fillStyle = 'rgba(8, 12, 22, 0.85)';
-              ctx.fillRect(divXRight - 170, 14, 155, 24);
-              ctx.strokeStyle = '#38bdf8';
-              ctx.lineWidth = 1;
-              ctx.strokeRect(divXRight - 170, 14, 155, 24);
-              ctx.fillStyle = '#38bdf8';
-              ctx.font = 'bold 11px "JetBrains Mono", monospace';
-              ctx.textAlign = 'center';
-              ctx.fillText(`TOUCH ZONE (${touchW}px)`, divXRight - 92, 30);
-            }
-
-            // Right inactive zone label
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
-            ctx.font = '10px "JetBrains Mono", monospace';
-            ctx.textAlign = 'left';
-            const rightW = canvasW - (touchOffX + touchW);
-            ctx.fillText(`NON-TOUCH LED WALL (${rightW}px)`, divXRight + 16, 30);
-          }
+      if (showGrid || isCalibrating) {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+        ctx.lineWidth = 1;
+        for (let i = 1; i < 8; i++) {
+          const gx = activeLeft + (activeW * i) / 8;
+          ctx.beginPath();
+          ctx.moveTo(gx, activeTop);
+          ctx.lineTo(gx, activeTop + activeH);
+          ctx.stroke();
+        }
+        for (let j = 1; j < 6; j++) {
+          const gy = activeTop + (activeH * j) / 6;
+          ctx.beginPath();
+          ctx.moveTo(activeLeft, gy);
+          ctx.lineTo(activeLeft + activeW, gy);
+          ctx.stroke();
         }
       }
 
-      // 4. Tracked Hand / Person Entities
-      if (state?.tracks && state.tracks.length > 0) {
-        for (const track of state.tracks) {
-          // Transform normalized [0..1] within active touch surface
-          const tx = activeLeft + track.norm_x * activeW;
-          const ty = activeTop + track.norm_y * activeH;
-          const tRadius = Math.max(22, track.radius * 60);
+      // 2. Optional Zone Outline
+      if (showZone) {
+        ctx.strokeStyle = 'rgba(63, 185, 80, 0.55)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(activeLeft + 2, activeTop + 2, activeW - 4, activeH - 4);
+        ctx.setLineDash([]);
+      }
 
-          // A. Glowing Motion Trail
-          if (showTrails && track.trail && track.trail.length > 1) {
-            ctx.beginPath();
-            for (let i = 0; i < track.trail.length; i++) {
-              const [trNormX, trNormY] = track.trail[i];
-              const trX = activeLeft + trNormX * activeW;
-              const trY = activeTop + trNormY * activeH;
-              if (i === 0) ctx.moveTo(trX, trY);
-              else ctx.lineTo(trX, trY);
-            }
-            ctx.strokeStyle = track.triggered ? 'rgba(255, 51, 102, 0.5)' : 'rgba(0, 255, 170, 0.4)';
-            ctx.lineWidth = 3;
-            ctx.stroke();
-          }
+      // 3. Live Tracked Entities in Calibrated Output Surface
+      const mg = state?.manual_grid;
+      const tracks = state?.tracks || [];
+      const activeIds = new Set<number>();
+      for (const t of tracks) {
+        if (t.state === 'LOST') continue;
+        activeIds.add(t.id);
+        const tx = activeLeft + t.norm_x * activeW;
+        const ty = activeTop + t.norm_y * activeH;
 
-          // B. Multi-Layered Glowing Aura
-          const auraColor = track.triggered ? 'rgba(255, 51, 102, 0.25)' : 'rgba(0, 255, 170, 0.2)';
-          const coreColor = track.triggered ? '#ff3366' : '#00ffaa';
-
-          const grad = ctx.createRadialGradient(tx, ty, 5, tx, ty, tRadius * 1.5);
-          grad.addColorStop(0, auraColor);
-          grad.addColorStop(1, 'rgba(0,0,0,0)');
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.arc(tx, ty, tRadius * 1.5, 0, Math.PI * 2);
-          ctx.fill();
-
-          // Entity boundary ring
-          ctx.beginPath();
-          ctx.arc(tx, ty, tRadius, 0, Math.PI * 2);
-          ctx.strokeStyle = coreColor;
-          ctx.lineWidth = 2.5;
-          ctx.stroke();
-
-          // Centroid spot
-          ctx.beginPath();
-          ctx.arc(tx, ty, 6, 0, Math.PI * 2);
-          ctx.fillStyle = '#ffffff';
-          ctx.fill();
-
-          // Optional Target Ripples
-          const now = Date.now() / 1000;
-          const pulse = (Math.sin(now * 4) + 1) * 0.5;
-          ctx.beginPath();
-          ctx.arc(tx, ty, tRadius + pulse * 14, 0, Math.PI * 2);
-          ctx.strokeStyle = `${coreColor}44`;
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-
-          // Precision Contact Crosshairs
-          if (precisionCrosshair) {
-            ctx.strokeStyle = '#00ffaa';
+        // During 20-Point Fine-Tuning live overlay, visualize Pre-Correction Raw Touch -> Post-Correction Output
+        if (
+          !isCalibrating &&
+          mg?.live_test &&
+          typeof t.pre_manual_norm_x === 'number' &&
+          typeof t.pre_manual_norm_y === 'number'
+        ) {
+          const rtx = activeLeft + t.pre_manual_norm_x * activeW;
+          const rty = activeTop + t.pre_manual_norm_y * activeH;
+          if (Math.hypot(tx - rtx, ty - rty) > 2.0) {
+            ctx.save();
+            ctx.setLineDash([4, 3]);
+            ctx.strokeStyle = '#D29922';
             ctx.lineWidth = 1.5;
             ctx.beginPath();
-            ctx.moveTo(tx - 16, ty); ctx.lineTo(tx + 16, ty);
-            ctx.moveTo(tx, ty - 16); ctx.lineTo(tx + 16, ty);
+            ctx.moveTo(rtx, rty);
+            ctx.lineTo(tx, ty);
             ctx.stroke();
+            ctx.setLineDash([]);
 
             ctx.beginPath();
-            ctx.arc(tx, ty, 8, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(0, 255, 170, 0.7)';
-            ctx.lineWidth = 1.2;
+            ctx.arc(rtx, rty, 7, 0, Math.PI * 2);
+            ctx.strokeStyle = '#D29922';
+            ctx.lineWidth = 1.5;
             ctx.stroke();
 
+            ctx.fillStyle = '#D29922';
             ctx.beginPath();
-            ctx.arc(tx, ty, 2.5, 0, Math.PI * 2);
-            ctx.fillStyle = '#ffffff';
+            ctx.arc(rtx, rty, 2.5, 0, Math.PI * 2);
             ctx.fill();
+            ctx.restore();
           }
+        }
 
-          // Forward Motion Predictor Vector & Reticle
-          if (track.pred_norm_x !== undefined && track.pred_norm_y !== undefined) {
-            const px = activeLeft + track.pred_norm_x * activeW;
-            const py = activeTop + track.pred_norm_y * activeH;
-            const distPx = Math.hypot(px - tx, py - ty);
+        const hist = normTrailsRef.current.get(t.id) || [];
+        const last = hist[hist.length - 1];
+        if (!last || Math.hypot(t.norm_x - last[0], t.norm_y - last[1]) > 0.002) {
+          hist.push([t.norm_x, t.norm_y]);
+          if (hist.length > 24) hist.shift();
+          normTrailsRef.current.set(t.id, hist);
+        }
 
-            if (distPx > 1.5) {
-              ctx.setLineDash([4, 3]);
-              ctx.strokeStyle = 'rgba(0, 229, 255, 0.7)';
-              ctx.lineWidth = 1.8;
-              ctx.beginPath();
-              ctx.moveTo(tx, ty);
-              ctx.lineTo(px, py);
-              ctx.stroke();
-              ctx.setLineDash([]);
+        if (showTrails && hist.length > 1) {
+          ctx.beginPath();
+          hist.forEach((pt, idx) => {
+            const ppx = activeLeft + pt[0] * activeW;
+            const ppy = activeTop + pt[1] * activeH;
+            if (idx === 0) ctx.moveTo(ppx, ppy);
+            else ctx.lineTo(ppx, ppy);
+          });
+          ctx.strokeStyle = t.triggered ? 'rgba(229, 83, 75, 0.5)' : 'rgba(6, 150, 215, 0.48)';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
 
-              // Forward predicted reticle
-              ctx.beginPath();
-              ctx.arc(px, py, 5, 0, Math.PI * 2);
-              ctx.strokeStyle = '#00e5ff';
-              ctx.lineWidth = 1.5;
-              ctx.stroke();
+        const coreColor = t.triggered ? '#E5534B' : '#0696D7';
 
-              ctx.beginPath();
-              ctx.arc(px, py, 2, 0, Math.PI * 2);
-              ctx.fillStyle = '#00e5ff';
-              ctx.fill();
-            }
+        ctx.beginPath();
+        ctx.arc(tx, ty, 20, 0, Math.PI * 2);
+        ctx.strokeStyle = coreColor;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Precision Crosshair (Fixed vertical axis bug!)
+        if (precisionCrosshair) {
+          ctx.strokeStyle = '#3FB950';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(tx - 16, ty);
+          ctx.lineTo(tx + 16, ty);
+          ctx.moveTo(tx, ty - 16);
+          ctx.lineTo(tx, ty + 16);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(tx, ty, 7, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(63, 185, 80, 0.75)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+
+        // Predicted dot
+        if (Number.isFinite(t.pred_norm_x) && Number.isFinite(t.pred_norm_y)) {
+          const px = activeLeft + t.pred_norm_x * activeW;
+          const py = activeTop + t.pred_norm_y * activeH;
+          if (Math.hypot(px - tx, py - ty) > 2) {
+            ctx.setLineDash([3, 3]);
+            ctx.strokeStyle = '#58BBE8';
+            ctx.beginPath();
+            ctx.moveTo(tx, ty);
+            ctx.lineTo(px, py);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            ctx.beginPath();
+            ctx.arc(px, py, 4, 0, Math.PI * 2);
+            ctx.strokeStyle = '#58BBE8';
+            ctx.stroke();
           }
+        }
 
-          // Debug Tag if enabled
-          if (showDebug) {
-            ctx.fillStyle = 'rgba(10, 15, 25, 0.85)';
-            ctx.strokeStyle = 'rgba(0, 255, 170, 0.5)';
-            ctx.lineWidth = 1;
-            const pxW = 140;
-            const pxH = 24;
-            ctx.fillRect(tx + 12, ty - 30, pxW, pxH);
-            ctx.strokeRect(tx + 12, ty - 30, pxW, pxH);
+        ctx.beginPath();
+        ctx.arc(tx, ty, 3, 0, Math.PI * 2);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fill();
 
-            ctx.fillStyle = '#00ffaa';
-            ctx.font = 'bold 11px "JetBrains Mono", monospace';
-            ctx.fillText(`${Math.round(tx)}px, ${Math.round(ty)}px`, tx + 20, ty - 14);
-          }
+        if (showDebug && !presentationMode) {
+          ctx.fillStyle = '#ECEFF4';
+          ctx.font = '600 11px "JetBrains Mono", monospace';
+          ctx.fillText(
+            `T${t.id} ${Math.round(t.mm_x)},${Math.round(t.mm_y)}mm`,
+            tx + 24,
+            ty - 4
+          );
         }
       }
 
-      // 5. High-Visibility Calibration Target Overlay (When Calibration is Active)
-      if (isCalibrating && calSession && calSession.points) {
-        const curIdx = calSession.current_index;
-        const curPt = curIdx < calSession.points.length ? calSession.points[curIdx] : null;
+      // Prune trails belonging to disappeared tracks
+      for (const id of normTrailsRef.current.keys()) {
+        if (!activeIds.has(id)) {
+          normTrailsRef.current.delete(id);
+        }
+      }
+
+      // 4. Calibration Targets Projected on Stage Output
+      if (isCalibrating && calSession) {
+        const curPt = calSession.points[calSession.current_index];
+        // Draw already captured points subtly
+        for (const p of calSession.points) {
+          const px = activeLeft + p.norm_x * activeW;
+          const py = activeTop + p.norm_y * activeH;
+          if (p.captured) {
+            ctx.strokeStyle = '#3FB950';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(px, py, 10, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
 
         if (curPt) {
           const targetX = activeLeft + curPt.norm_x * activeW;
           const targetY = activeTop + curPt.norm_y * activeH;
-          const progress = calSession.progress || 0.0;
+          const progress = calSession.progress || 0;
+          const pulse = 36 + Math.sin(Date.now() / 160) * 5;
 
-          const timeSec = Date.now() / 1000;
-          const pulseRadius = 38 + Math.sin(timeSec * 6) * 6;
-
-          // Target outer glowing beacon
-          const beaconGrad = ctx.createRadialGradient(targetX, targetY, 10, targetX, targetY, 90);
-          beaconGrad.addColorStop(0, 'rgba(0, 255, 170, 0.45)');
-          beaconGrad.addColorStop(1, 'rgba(0, 255, 170, 0.0)');
-          ctx.fillStyle = beaconGrad;
-          ctx.beginPath();
-          ctx.arc(targetX, targetY, 90, 0, Math.PI * 2);
-          ctx.fill();
-
-          // Target Outer Pulse Ring
-          ctx.beginPath();
-          ctx.arc(targetX, targetY, pulseRadius, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(0, 255, 170, 0.7)';
+          ctx.strokeStyle = 'rgba(6, 150, 215, 0.75)';
           ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(targetX, targetY, pulse, 0, Math.PI * 2);
           ctx.stroke();
 
-          // Target Crosshairs
-          ctx.strokeStyle = '#00ffaa';
+          ctx.strokeStyle = '#ECEFF4';
           ctx.lineWidth = 2.5;
           ctx.beginPath();
-          ctx.moveTo(targetX - 28, targetY); ctx.lineTo(targetX + 28, targetY);
-          ctx.moveTo(targetX, targetY - 28); ctx.lineTo(targetX, targetY + 28);
+          ctx.moveTo(targetX - 26, targetY);
+          ctx.lineTo(targetX + 26, targetY);
+          ctx.moveTo(targetX, targetY - 26);
+          ctx.lineTo(targetX, targetY + 26);
           ctx.stroke();
 
-          // Center target pip
+          ctx.fillStyle = '#0696D7';
           ctx.beginPath();
-          ctx.arc(targetX, targetY, 8, 0, Math.PI * 2);
-          ctx.fillStyle = '#ffffff';
+          ctx.arc(targetX, targetY, 7, 0, Math.PI * 2);
           ctx.fill();
 
-          // Progress Countdown Ring
           if (progress > 0) {
             ctx.beginPath();
-            ctx.arc(targetX, targetY, 48, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
-            ctx.strokeStyle = '#38bdf8';
-            ctx.lineWidth = 5;
+            ctx.arc(targetX, targetY, 46, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
+            ctx.strokeStyle = '#3FB950';
+            ctx.lineWidth = 4.5;
             ctx.stroke();
           }
 
-          // Target Label Card
-          ctx.fillStyle = 'rgba(8, 10, 15, 0.85)';
-          ctx.strokeStyle = '#00ffaa';
-          ctx.lineWidth = 1;
           const badgeW = 240;
-          const badgeH = 50;
+          const badgeH = 44;
           const bx = Math.max(activeLeft + 10, Math.min(activeLeft + activeW - badgeW - 10, targetX - badgeW / 2));
-          const by = targetY > activeTop + activeH / 2 ? targetY - 110 : targetY + 60;
-
+          const by = targetY > activeTop + activeH / 2 ? targetY - 100 : targetY + 56;
+          ctx.fillStyle = '#171A1F';
+          ctx.strokeStyle = '#0696D7';
+          ctx.lineWidth = 1.5;
           ctx.fillRect(bx, by, badgeW, badgeH);
           ctx.strokeRect(bx, by, badgeW, badgeH);
 
-          ctx.fillStyle = '#00ffaa';
-          ctx.font = 'bold 12px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#58BBE8';
+          ctx.font = '700 11px "JetBrains Mono", monospace';
           ctx.textAlign = 'center';
-          ctx.fillText(`TARGET ${curPt.id} OF ${calSession.total_points}`, bx + badgeW / 2, by + 20);
-
-          ctx.fillStyle = '#ffffff';
-          ctx.font = '11px "Plus Jakarta Sans", sans-serif';
-          ctx.fillText(curPt.name.toUpperCase(), bx + badgeW / 2, by + 38);
+          ctx.fillText(`TARGET ${curPt.id} / ${calSession.total_points}`, bx + badgeW / 2, by + 18);
+          ctx.fillStyle = '#ECEFF4';
+          ctx.font = '500 11px "Segoe UI", sans-serif';
+          ctx.fillText(curPt.name, bx + badgeW / 2, by + 35);
+          ctx.textAlign = 'left';
         }
       }
 
-      // 6. Manual Precision Grid 20-Target Overlay
-      const manualGrid = state?.manual_grid;
-      if (manualGrid && manualGrid.points && manualGrid.points.length === 20 && (manualGrid.live_test || showGrid)) {
-        const activePt = manualGrid.active_point;
-        const stabProgress = manualGrid.stability?.progress || 0;
-        manualGrid.points.forEach((pt) => {
-          const isAct = activePt?.id === pt.id;
-          const isCaptured = pt.captured;
+      // 5. Manual Precision Grid 20-Point Overlay
+      // Strictly never show during initial projective calibration, and ONLY show when Fine-Tuning Stage Projection (`live_test`) is active!
+      if (!isCalibrating && mg && mg.points && mg.points.length === 20 && mg.live_test) {
+        const activeId = mg.active_point_id;
+        const stabProgress = mg.stability?.progress || 0;
+        const dispWmm = Math.max(10, mg.display?.width_mm || 720);
+        const dispHmm = Math.max(10, mg.display?.height_mm || 400);
+
+        for (const pt of mg.points) {
+          const isAct = pt.id === activeId;
           const px = activeLeft + pt.target_norm_x * activeW;
           const py = activeTop + pt.target_norm_y * activeH;
+          const hasOffset = Math.abs(pt.dx_mm) > 0.05 || Math.abs(pt.dy_mm) > 0.05;
 
-          // Target circle color: Active=Cyan, Captured=Emerald, Default=Dim Slate
-          ctx.strokeStyle = isAct ? '#00e5ff' : isCaptured ? '#10b981' : 'rgba(255, 255, 255, 0.25)';
-          ctx.lineWidth = isAct ? 2.5 : isCaptured ? 2 : 1;
+          ctx.strokeStyle = isAct ? '#0696D7' : pt.captured ? '#3FB950' : 'rgba(255,255,255,0.28)';
+          ctx.lineWidth = isAct ? 2.5 : pt.captured ? 1.75 : 1;
           ctx.beginPath();
-          ctx.arc(px, py, isAct ? 22 : 14, 0, Math.PI * 2);
+          ctx.arc(px, py, isAct ? 20 : 12, 0, Math.PI * 2);
           ctx.stroke();
 
-          // Crosshair lines
+          const arm = isAct ? 14 : 8;
           ctx.beginPath();
-          ctx.moveTo(px - (isAct ? 16 : 10), py); ctx.lineTo(px + (isAct ? 16 : 10), py);
-          ctx.moveTo(px, py - (isAct ? 16 : 10)); ctx.lineTo(px, py + (isAct ? 16 : 10));
+          ctx.moveTo(px - arm, py);
+          ctx.lineTo(px + arm, py);
+          ctx.moveTo(px, py - arm);
+          ctx.lineTo(px, py + arm);
           ctx.stroke();
 
-          // Stability progress ring around active target
+          // Render Raw Sample (amber) -> Compensated Corrected Point (emerald) for captured or manually offset nodes
+          if (pt.captured || hasOffset) {
+            const sx = pt.captured ? pt.sample_norm_x : pt.target_norm_x;
+            const sy = pt.captured ? pt.sample_norm_y : pt.target_norm_y;
+            const rsx = activeLeft + sx * activeW;
+            const rsy = activeTop + sy * activeH;
+            const cnx = Math.max(0, Math.min(1, sx + pt.dx_mm / dispWmm));
+            const cny = Math.max(0, Math.min(1, sy - pt.dy_mm / dispHmm));
+            const cx = activeLeft + cnx * activeW;
+            const cy = activeTop + cny * activeH;
+
+            if (pt.captured && Math.hypot(rsx - px, rsy - py) > 2) {
+              ctx.fillStyle = '#D29922';
+              ctx.beginPath();
+              ctx.arc(rsx, rsy, isAct ? 4.5 : 3, 0, Math.PI * 2);
+              ctx.fill();
+
+              ctx.save();
+              ctx.setLineDash([3, 3]);
+              ctx.strokeStyle = 'rgba(210, 153, 34, 0.75)';
+              ctx.lineWidth = 1.2;
+              ctx.beginPath();
+              ctx.moveTo(rsx, rsy);
+              ctx.lineTo(cx, cy);
+              ctx.stroke();
+              ctx.restore();
+            }
+
+            if (isAct || hasOffset) {
+              ctx.strokeStyle = '#3FB950';
+              ctx.lineWidth = isAct ? 2 : 1.3;
+              ctx.beginPath();
+              ctx.arc(cx, cy, isAct ? 8 : 5, 0, Math.PI * 2);
+              ctx.moveTo(cx - (isAct ? 13 : 8), cy);
+              ctx.lineTo(cx + (isAct ? 13 : 8), cy);
+              ctx.moveTo(cx, cy - (isAct ? 13 : 8));
+              ctx.lineTo(cx, cy + (isAct ? 13 : 8));
+              ctx.stroke();
+            }
+          }
+
+          // Live touch indicator on active target even before capture/lock
+          if (
+            isAct &&
+            typeof mg.stability?.live_touch_norm_x === 'number' &&
+            typeof mg.stability?.live_touch_norm_y === 'number'
+          ) {
+            const lx = activeLeft + mg.stability.live_touch_norm_x * activeW;
+            const ly = activeTop + mg.stability.live_touch_norm_y * activeH;
+            ctx.fillStyle = '#D29922';
+            ctx.beginPath();
+            ctx.arc(lx, ly, 4.5, 0, Math.PI * 2);
+            ctx.fill();
+
+            const predCorrU = Math.max(0, Math.min(1, mg.stability.live_touch_norm_x + pt.dx_mm / dispWmm));
+            const predCorrV = Math.max(0, Math.min(1, mg.stability.live_touch_norm_y - pt.dy_mm / dispHmm));
+            const lcx = activeLeft + predCorrU * activeW;
+            const lcy = activeTop + predCorrV * activeH;
+            if (Math.hypot(lcx - lx, lcy - ly) > 1.5) {
+              ctx.strokeStyle = '#3FB950';
+              ctx.lineWidth = 1.8;
+              ctx.beginPath();
+              ctx.moveTo(lx, ly);
+              ctx.lineTo(lcx, lcy);
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.arc(lcx, lcy, 6, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+          }
+
           if (isAct && stabProgress > 0) {
             ctx.beginPath();
-            ctx.arc(px, py, 28, -Math.PI / 2, -Math.PI / 2 + stabProgress * Math.PI * 2);
-            ctx.strokeStyle = '#10b981';
-            ctx.lineWidth = 3.5;
+            ctx.arc(px, py, 26, -Math.PI / 2, -Math.PI / 2 + stabProgress * Math.PI * 2);
+            ctx.strokeStyle = '#3FB950';
+            ctx.lineWidth = 3;
             ctx.stroke();
           }
 
-          // Active target inner glowing dot
-          if (isAct) {
-            ctx.beginPath();
-            ctx.arc(px, py, 4, 0, Math.PI * 2);
-            ctx.fillStyle = '#00e5ff';
-            ctx.fill();
-          }
+          ctx.fillStyle = isAct ? '#ECEFF4' : '#707A88';
+          ctx.font = '600 10px "JetBrains Mono", monospace';
+          ctx.fillText(`${pt.id}`, px + 14, py - 8);
+        }
 
-          // Number & captured badge
-          ctx.font = isAct ? 'bold 12px sans-serif' : '10px sans-serif';
-          ctx.fillStyle = isAct ? '#00e5ff' : isCaptured ? '#10b981' : 'rgba(255, 255, 255, 0.5)';
+        const actPt = mg.points.find((p) => p.id === activeId);
+        if (actPt) {
+          const apx = activeLeft + actPt.target_norm_x * activeW;
+          const apy = activeTop + actPt.target_norm_y * activeH;
+          const badgeW = 248;
+          const badgeH = 42;
+          const bx = Math.max(activeLeft + 8, Math.min(activeLeft + activeW - badgeW - 8, apx - badgeW / 2));
+          const by = apy > activeTop + activeH / 2 ? apy - 84 : apy + 38;
+          ctx.fillStyle = 'rgba(23, 26, 31, 0.94)';
+          ctx.strokeStyle = '#0696D7';
+          ctx.lineWidth = 1.25;
+          ctx.fillRect(bx, by, badgeW, badgeH);
+          ctx.strokeRect(bx, by, badgeW, badgeH);
+
+          ctx.fillStyle = '#58BBE8';
+          ctx.font = '700 11px "JetBrains Mono", monospace';
           ctx.textAlign = 'center';
-          ctx.fillText(isCaptured ? `${pt.id} ✓` : `${pt.id}`, px, py - (isAct ? 30 : 18));
-        });
-      }
-
-      ctx.restore();
-      animationFrameId = requestAnimationFrame(render);
-    };
-
-    animationFrameId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animationFrameId);
-  }, [state, showGrid, showZone, showTrails, showDebug, backgroundColor, isCalibrating, calSession]);
-
-  // Fullscreen toggle on 'f' or double click in standalone display mode
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'f' || e.key === 'F') {
-        if (!document.fullscreenElement) {
-          document.documentElement.requestFullscreen().catch(() => {});
-        } else {
-          document.exitFullscreen().catch(() => {});
+          ctx.fillText(
+            `FINE-TUNE #${actPt.id} · H:${actPt.dx_mm >= 0 ? '+' : ''}${actPt.dx_mm} V:${actPt.dy_mm >= 0 ? '+' : ''}${actPt.dy_mm}mm`,
+            bx + badgeW / 2,
+            by + 16
+          );
+          ctx.fillStyle = actPt.captured ? '#6AD279' : '#ECEFF4';
+          ctx.font = '500 10.5px "Segoe UI", sans-serif';
+          ctx.fillText(
+            actPt.captured ? `Captured (ERR ${actPt.residual_error_mm.toFixed(1)}mm) · Tab/Arrows` : 'Hold touch on crosshair & press Space',
+            bx + badgeW / 2,
+            by + 33
+          );
+          ctx.textAlign = 'left';
         }
       }
+
+      if (isCalibrating || mg?.live_test) {
+        rafId = requestAnimationFrame(render);
+      }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+
+    render();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [
+    state,
+    size,
+    showGrid,
+    showZone,
+    showTrails,
+    showDebug,
+    precisionCrosshair,
+    backgroundColor,
+    standalone,
+    presentationMode,
+  ]);
 
   return (
-    <div
-      onDoubleClick={() => {
-        if (!document.fullscreenElement) {
-          document.documentElement.requestFullscreen().catch(() => {});
-        } else {
-          document.exitFullscreen().catch(() => {});
-        }
-      }}
-      style={{
-        position: 'relative',
-        width: '100%',
-        height: '100%',
-        overflow: 'hidden',
-        backgroundColor,
-        cursor: isCalibrating ? 'none' : 'default',
-      }}
-    >
-      <canvas
-        ref={canvasRef}
-        style={{
-          width: '100%',
-          height: '100%',
-          display: 'block',
-        }}
-      />
+    <div ref={containerRef} className="relative w-full h-full overflow-hidden bg-black">
+      <canvas ref={canvasRef} className="block w-full h-full" />
 
-      {/* Floating Minimal Controls (Hidden during clean fullscreen installations) */}
-      {!standalone && (
-        <div
-          style={{
-            position: 'absolute',
-            bottom: 20,
-            right: 20,
-            display: 'flex',
-            gap: 8,
-            backgroundColor: 'rgba(10, 12, 16, 0.85)',
-            backdropFilter: 'blur(8px)',
-            border: '1px solid var(--border-subtle)',
-            borderRadius: 8,
-            padding: '6px 12px',
-          }}
-        >
-          {state?.manual_grid?.enabled && (state?.manual_grid?.has_active_offsets || state?.manual_grid?.is_active_for_pipeline) && (
-            <div
-              title="Manual precision grid correction is active and applied to touch positions"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 5,
-                padding: '2px 8px',
-                borderRadius: 4,
-                backgroundColor: 'rgba(16, 185, 129, 0.15)',
-                border: '1px solid rgba(16, 185, 129, 0.4)',
-                color: '#10b981',
-                fontSize: 10,
-                fontWeight: 700,
-                letterSpacing: '0.04em',
-              }}
-            >
-              <div style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: '#10b981' }} />
-              FINE-TUNING ACTIVE
-            </div>
+      {!presentationMode && (
+        <div className="absolute bottom-3 right-3 flex items-center gap-1.5 bg-[#171A1F]/95 border border-[#2C313A] rounded-[3px] px-2 py-1">
+          {state?.manual_grid?.is_active_for_pipeline && (
+            <span className="cad-badge cad-badge-green mr-1">FINE-TUNING ACTIVE</span>
           )}
           <button
-            onClick={() => setShowGrid(!showGrid)}
-            title="Toggle Alignment Grid"
-            style={{
-              background: 'transparent',
-              color: showGrid ? '#38bdf8' : 'var(--text-tertiary)',
-              padding: 4,
-              fontSize: 11,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 4,
-            }}
+            type="button"
+            onClick={() => setBackgroundColor((c) => (c === '#000000' ? '#141619' : '#000000'))}
+            className="cad-btn h-6 px-2 text-[11px]"
+          >
+            {backgroundColor === '#000000' ? 'Pure Black' : 'CAD Slate'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowGrid((v) => !v)}
+            className={`cad-btn h-6 px-2 text-[11px] ${showGrid ? 'cad-btn-primary' : ''}`}
           >
             Grid
           </button>
           <button
-            onClick={() => setShowZone(!showZone)}
-            title="Toggle Zone Boundary"
-            style={{
-              background: 'transparent',
-              color: showZone ? '#00ffaa' : 'var(--text-tertiary)',
-              padding: 4,
-              fontSize: 11,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 4,
-            }}
+            type="button"
+            onClick={() => setShowZone((v) => !v)}
+            className={`cad-btn h-6 px-2 text-[11px] ${showZone ? 'cad-btn-primary' : ''}`}
           >
             Zone
           </button>
           <button
-            onClick={() => setShowTrails(!showTrails)}
-            title="Toggle Entity Trails"
-            style={{
-              background: 'transparent',
-              color: showTrails ? '#00ffaa' : 'var(--text-tertiary)',
-              padding: 4,
-              fontSize: 11,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 4,
-            }}
+            type="button"
+            onClick={() => setShowTrails((v) => !v)}
+            className={`cad-btn h-6 px-2 text-[11px] ${showTrails ? 'cad-btn-primary' : ''}`}
           >
             Trails
           </button>
           <button
-            onClick={() => setPrecisionCrosshair(!precisionCrosshair)}
-            title="Toggle Precision Touch Crosshair"
-            style={{
-              background: 'transparent',
-              color: precisionCrosshair ? '#00ffaa' : 'var(--text-tertiary)',
-              padding: 4,
-              fontSize: 11,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 4,
-              fontWeight: precisionCrosshair ? 700 : 400,
-            }}
+            type="button"
+            onClick={() => setPrecisionCrosshair((v) => !v)}
+            className={`cad-btn h-6 px-2 text-[11px] ${precisionCrosshair ? 'cad-btn-primary' : ''}`}
           >
             Crosshair
           </button>
           <button
-            onClick={() => setShowDebug(!showDebug)}
-            title="Toggle Coordinate Debug Tags"
-            style={{
-              background: 'transparent',
-              color: showDebug ? '#f59e0b' : 'var(--text-tertiary)',
-              padding: 4,
-              fontSize: 11,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 4,
-            }}
+            type="button"
+            onClick={() => setShowDebug((v) => !v)}
+            className={`cad-btn h-6 px-2 text-[11px] ${showDebug ? 'cad-btn-primary' : ''}`}
           >
-            Debug
+            Coords
           </button>
         </div>
       )}

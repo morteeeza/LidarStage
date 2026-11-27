@@ -401,11 +401,30 @@ class TrackerConfig:
     intensity_weighting: bool = False            # Weight points by return intensity
     min_tracking_confidence: float = 0.25        # Minimum confidence threshold
     # Filtration & Micro-jitter suppression
-    filter_type: str = "DEMA"                    # "DEMA", "EMA", "MEDIAN"
+    filter_type: str = "DEMA"                    # Legacy ("DEMA", "EMA", "MEDIAN")
+    filter_mode: str = "AUTO"                    # "AUTO" (C++: NIS Kalman+1-Euro, Py: DEMA/Kalman), or explicit mode
     filter_window: int = 5                       # Rolling window for median filter
     adaptive_deadzone_enabled: bool = True       # Velocity-adaptive micro-jitter deadzone
-    deadzone_base_m: float = 0.004               # Base deadzone at stationary rest (~4mm)
+    deadzone_base_m: float = 0.002               # Base deadzone at stationary rest (2mm)
     deadzone_velocity_scale: float = 0.5         # Deadzone decay factor with velocity
+    one_euro_min_cutoff: float = 1.6             # 1-Euro resting cutoff (Hz)
+    one_euro_beta: float = 0.06                  # 1-Euro velocity responsiveness slope
+    one_euro_d_cutoff: float = 1.0               # 1-Euro derivative cutoff (Hz)
+    nis_adaptive_q: bool = True                  # Dynamic Kalman Q boost on fast hand acceleration
+    kalman_fast_process_noise: float = 22.0      # Boosted sigma_a (m/s^2) during fast flicks
+    # Clustering & Large LED Wall Scaling
+    clustering_mode: str = "AUTO"                # "AUTO" (C++: ABD, Py: DBSCAN/BFS), or "ABD_POLAR_HYBRID", "DBSCAN_GRID", "BFS_GRID"
+    use_abd_clustering: bool = False             # Explicit Python ABD opt-in (C++ uses ABD by default)
+    abd_lambda_deg: float = 12.0                 # ABD incidence parameter (deg)
+    abd_sigma_r_m: float = 0.015                 # ABD range noise std (m)
+    abd_max_gap_m: float = 0.35                  # ABD max spatial gap cap (m)
+    far_single_point_enabled: bool = False       # Allow 1-pt confirmation beyond 4.5m on giant LED walls
+    confidence_instant_confirm: bool = False     # 1-frame touch_down for >=3 pt dense hands (enable in presets/UI)
+    # Low-Latency Sector Streaming & Kinematic Continuity
+    streaming_sector_mode: bool = True           # Process and emit immediately per angular sector
+    sector_flush_deg: float = 28.0               # Angular sweep slice width (deg)
+    kinematic_decay_rate: float = 4.0            # Velocity decay (1/s) during inter-sweep extrapolation
+    correction_blend_ms: float = 16.0            # Smooth correction residual blend time constant (ms)
     # Phase 3 Bounded Latency Predictor
     prediction_enabled: bool = False             # Bounded forward latency extrapolation
     prediction_horizon_ms: float = 30.0          # Extrapolation horizon in milliseconds
@@ -415,16 +434,17 @@ class TrackerConfig:
 
 @dataclass
 class OutputConfig:
-    # OSC
-    osc_enabled: bool = True
-    osc_host: str = "127.0.0.1"
-    osc_port: int = 8000
-    osc_prefix: str = "/lidarstage"
-    # UDP JSON
+    # Unified High-Speed UDP Output (TouchDesigner / Unity / Unreal Engine)
     udp_enabled: bool = True
     udp_host: str = "127.0.0.1"
     udp_port: int = 9000
-    udp_format: str = "JSON"
+    udp_format: str = "JSON"          # "JSON" or "BINARY" ("LSTP" v1 zero-GC)
+    udp_rate_hz: int = 120            # 60, 120, or 240 Hz output cadence
+    # Deprecated legacy OSC fields retained silently only for config backward compatibility
+    osc_enabled: bool = False
+    osc_host: str = "127.0.0.1"
+    osc_port: int = 8000
+    osc_prefix: str = "/lidarstage"
     # Mouse Control (Windows) - Delegated to PointerEngine
     mouse_enabled: bool = False       # Strictly false by default for safety!
     mouse_dry_run: bool = False       # Safe test / dry-run mode: logs moves without injecting into OS
@@ -439,16 +459,19 @@ class OutputConfig:
     mouse_max_jump_px: float = 600.0  # Configurable jump limit preventing hitching on fast waves
     mouse_min_confidence: float = 0.25# Suppress pointer injection below this confidence
     stale_timeout_sec: float = 0.40   # Bounded stale frame timeout aligned with lost_timeout_sec
+    allow_edge_clicks: bool = False
 
     def __init__(
         self,
-        osc_enabled: bool = True,
+        osc_enabled: bool = False,
         osc_host: str = "127.0.0.1",
         osc_port: int = 8000,
         osc_prefix: str = "/lidarstage",
         udp_enabled: bool = True,
         udp_host: str = "127.0.0.1",
         udp_port: int = 9000,
+        udp_format: str = "JSON",
+        udp_rate_hz: int = 120,
         mouse_enabled: bool = False,
         mouse_dry_run: bool = False,
         mouse_track_id: Optional[int] = None,
@@ -462,9 +485,9 @@ class OutputConfig:
         mouse_max_jump_px: float = 600.0,
         mouse_min_confidence: float = 0.25,
         stale_timeout_sec: float = 0.40,
+        allow_edge_clicks: bool = False,
         osc_ip: Optional[str] = None,
         udp_ip: Optional[str] = None,
-        udp_format: str = "JSON",
         dry_run: Optional[bool] = None
     ):
         if osc_ip is not None:
@@ -473,14 +496,15 @@ class OutputConfig:
             udp_host = udp_ip
         if dry_run is not None:
             mouse_dry_run = dry_run
-        self.osc_enabled = osc_enabled
+        self.osc_enabled = bool(osc_enabled)
         self.osc_host = osc_host
         self.osc_port = osc_port
         self.osc_prefix = osc_prefix
-        self.udp_enabled = udp_enabled
+        self.udp_enabled = bool(udp_enabled)
         self.udp_host = udp_host
-        self.udp_port = udp_port
-        self.udp_format = udp_format
+        self.udp_port = int(udp_port)
+        self.udp_format = str(udp_format or "JSON").upper()
+        self.udp_rate_hz = max(30, min(240, int(udp_rate_hz)))
         self.mouse_enabled = mouse_enabled
         self.mouse_dry_run = mouse_dry_run
         self.mouse_track_id = mouse_track_id
@@ -494,6 +518,7 @@ class OutputConfig:
         self.mouse_max_jump_px = mouse_max_jump_px
         self.mouse_min_confidence = mouse_min_confidence
         self.stale_timeout_sec = stale_timeout_sec
+        self.allow_edge_clicks = allow_edge_clicks
 
 
 @dataclass
@@ -620,8 +645,6 @@ class AppConfig:
         warnings.extend(zone_warns)
 
         # Outputs validation
-        if self.outputs.osc_enabled and not (1024 <= self.outputs.osc_port <= 65535):
-            warnings.append(f"OSC port {self.outputs.osc_port} out of range [1024, 65535]")
         if self.outputs.udp_enabled and not (1024 <= self.outputs.udp_port <= 65535):
             warnings.append(f"UDP port {self.outputs.udp_port} out of range [1024, 65535]")
 
@@ -649,7 +672,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "tracker": {"cluster_distance_m": 0.40, "min_cluster_points": 4, "max_cluster_radius_m": 0.8,
                     "smoothing_factor": 0.35, "max_missed_frames": 6, "dwell_time_trigger_sec": 1.5,
                     "lost_timeout_sec": 0.25, "jump_threshold_m": 0.15},
-        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+        "outputs": {"osc_enabled": False, "udp_enabled": True, "udp_port": 9000, "udp_format": "JSON", "udp_rate_hz": 120, "mouse_enabled": False}
     },
     "Interactive Floor": {
         "display": {
@@ -670,7 +693,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "tracker": {"cluster_distance_m": 0.30, "min_cluster_points": 3, "max_cluster_radius_m": 0.6,
                     "smoothing_factor": 0.45, "max_missed_frames": 4, "dwell_time_trigger_sec": 1.0,
                     "lost_timeout_sec": 0.25, "jump_threshold_m": 0.15},
-        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+        "outputs": {"osc_enabled": False, "udp_enabled": True, "udp_port": 9000, "udp_format": "JSON", "udp_rate_hz": 120, "mouse_enabled": False}
     },
     "Wall Projection": {
         "display": {
@@ -692,7 +715,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "tracker": {"cluster_distance_m": 0.25, "min_cluster_points": 3, "max_cluster_radius_m": 0.5,
                     "smoothing_factor": 0.5, "max_missed_frames": 4, "dwell_time_trigger_sec": 0.8,
                     "lost_timeout_sec": 0.25, "jump_threshold_m": 0.15},
-        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+        "outputs": {"osc_enabled": False, "udp_enabled": True, "udp_port": 9000, "udp_format": "JSON", "udp_rate_hz": 120, "mouse_enabled": False}
     },
     "TouchDesigner": {
         "display": {
@@ -710,7 +733,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "tracker": {"cluster_distance_m": 0.35, "min_cluster_points": 4, "max_cluster_radius_m": 0.8,
                     "smoothing_factor": 0.3, "max_missed_frames": 5, "dwell_time_trigger_sec": 1.0,
                     "lost_timeout_sec": 0.25, "jump_threshold_m": 0.15},
-        "outputs": {"osc_enabled": True, "osc_port": 9999, "udp_enabled": False, "udp_port": 9000, "mouse_enabled": False}
+        "outputs": {"osc_enabled": False, "udp_enabled": True, "udp_port": 9000, "udp_format": "BINARY", "udp_rate_hz": 120, "mouse_enabled": False}
     },
     "Monitor 72x40cm (Top Mount)": {
         "display": {
@@ -735,8 +758,8 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "filtering": {"min_distance_m": 0.10, "max_distance_m": 4.0, "min_intensity": 10, "near_noise_filter": True},
         "tracker": {"cluster_distance_m": 0.15, "min_cluster_points": 3, "max_cluster_radius_m": 0.3,
                     "smoothing_factor": 0.35, "max_missed_frames": 4, "dwell_time_trigger_sec": 0.8,
-                    "lost_timeout_sec": 0.15, "jump_threshold_m": 0.12},  # Snappier for close-range monitor touch
-        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+                    "lost_timeout_sec": 0.15, "jump_threshold_m": 0.12},
+        "outputs": {"osc_enabled": False, "udp_enabled": True, "udp_port": 9000, "udp_format": "JSON", "udp_rate_hz": 120, "mouse_enabled": False}
     },
     "Debug": {
         "calibration": {
@@ -750,7 +773,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "tracker": {"cluster_distance_m": 0.40, "min_cluster_points": 2, "max_cluster_radius_m": 1.2,
                     "smoothing_factor": 0.2, "max_missed_frames": 10, "dwell_time_trigger_sec": 2.0,
                     "lost_timeout_sec": 0.35, "jump_threshold_m": 0.20},
-        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+        "outputs": {"osc_enabled": False, "udp_enabled": True, "udp_port": 9000, "udp_format": "JSON", "udp_rate_hz": 120, "mouse_enabled": False}
     },
     "NovaStar 3360x672 (Touch Right 2184x672)": {
         "display": {
@@ -784,7 +807,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             "finger_cluster_distance_m": 0.08, "hand_cluster_merge_distance_m": 0.20,
             "max_hand_spread_m": 0.30
         },
-        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+        "outputs": {"osc_enabled": False, "udp_enabled": True, "udp_port": 9000, "udp_format": "JSON", "udp_rate_hz": 120, "mouse_enabled": False}
     },
     "NovaStar 3360x672 (Touch Left 2184x672)": {
         "display": {
@@ -818,7 +841,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             "finger_cluster_distance_m": 0.08, "hand_cluster_merge_distance_m": 0.20,
             "max_hand_spread_m": 0.30
         },
-        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+        "outputs": {"osc_enabled": False, "udp_enabled": True, "udp_port": 9000, "udp_format": "JSON", "udp_rate_hz": 120, "mouse_enabled": False}
     },
     "NovaStar 3360x672 (Touch Center 2184x672)": {
         "display": {
@@ -852,34 +875,81 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             "finger_cluster_distance_m": 0.08, "hand_cluster_merge_distance_m": 0.20,
             "max_hand_spread_m": 0.30
         },
-        "outputs": {"osc_enabled": True, "osc_port": 8000, "udp_enabled": True, "udp_port": 9000, "mouse_enabled": False}
+        "outputs": {"osc_enabled": False, "udp_enabled": True, "udp_port": 9000, "udp_format": "JSON", "udp_rate_hz": 120, "mouse_enabled": False}
     }
 }
 
 
 def apply_preset(cfg: AppConfig, preset_name: str) -> None:
-    if preset_name in PRESETS:
-        cfg.preset_name = preset_name
-        p = PRESETS[preset_name]
-        for key, val in p.items():
-            if key == "display":
-                for k, v in val.items():
-                    setattr(cfg.display, k, v)
-            elif key == "sensor":
-                for k, v in val.items():
-                    setattr(cfg.sensor, k, v)
-            elif key == "calibration":
-                for k, v in val.items():
-                    setattr(cfg.calibration, k, v)
-            elif key == "filtering":
-                for k, v in val.items():
-                    setattr(cfg.filtering, k, v)
-            elif key == "tracker":
-                for k, v in val.items():
-                    setattr(cfg.tracker, k, v)
-            elif key == "outputs":
-                for k, v in val.items():
-                    setattr(cfg.outputs, k, v)
+    if preset_name not in PRESETS:
+        return
+    cfg.preset_name = preset_name
+    p = PRESETS[preset_name]
+
+    # Preserve local serial & monitor routing while resetting domain configs cleanly
+    saved_serial = SerialConfig(**asdict(cfg.serial))
+    saved_monitor_id = cfg.display.output_monitor_id
+    saved_monitor_name = cfg.display.output_monitor_name
+
+    cfg.display = DisplayConfig()
+    cfg.display.output_monitor_id = saved_monitor_id
+    cfg.display.output_monitor_name = saved_monitor_name
+    cfg.sensor = SensorPlacementConfig()
+    cfg.calibration = CalibrationConfig()
+    cfg.filtering = FilterConfig()
+    cfg.tracker = TrackerConfig()
+    cfg.outputs = OutputConfig()
+    cfg.serial = saved_serial
+
+    section_map = {
+        "display": cfg.display,
+        "sensor": cfg.sensor,
+        "calibration": cfg.calibration,
+        "filtering": cfg.filtering,
+        "tracker": cfg.tracker,
+        "outputs": cfg.outputs,
+    }
+    for key, val in p.items():
+        target = section_map.get(key)
+        if target is not None and isinstance(val, dict):
+            for k, v in val.items():
+                if hasattr(target, k):
+                    setattr(target, k, v)
+
+    # Synchronize legacy SensorPlacementConfig aliases and flip flags
+    sensor_vals = p.get("sensor", {})
+    if "offset_x_m" in sensor_vals and "sensor_x_m" not in sensor_vals:
+        cfg.sensor.sensor_x_m = cfg.sensor.offset_x_m
+    elif "sensor_x_m" in sensor_vals:
+        cfg.sensor.offset_x_m = cfg.sensor.sensor_x_m
+
+    if "offset_y_m" in sensor_vals and "sensor_y_m" not in sensor_vals:
+        cfg.sensor.sensor_y_m = cfg.sensor.offset_y_m
+    elif "sensor_y_m" in sensor_vals:
+        cfg.sensor.offset_y_m = cfg.sensor.sensor_y_m
+
+    if "distance_from_plane_m" in sensor_vals and "sensor_z_m" not in sensor_vals:
+        cfg.sensor.sensor_z_m = cfg.sensor.distance_from_plane_m
+    elif "sensor_z_m" in sensor_vals:
+        cfg.sensor.distance_from_plane_m = cfg.sensor.sensor_z_m
+
+    if "rotation_deg" in sensor_vals and "sensor_yaw_deg" not in sensor_vals:
+        cfg.sensor.sensor_yaw_deg = cfg.sensor.rotation_deg
+    elif "sensor_yaw_deg" in sensor_vals:
+        cfg.sensor.rotation_deg = cfg.sensor.sensor_yaw_deg
+
+    # Ensure sensor and calibration flip flags agree (calibration preset value or sensor value)
+    if "flip_x" in p.get("calibration", {}) and "flip_x" not in sensor_vals:
+        cfg.sensor.flip_x = bool(cfg.calibration.flip_x)
+    else:
+        cfg.calibration.flip_x = bool(cfg.sensor.flip_x)
+
+    if "flip_y" in p.get("calibration", {}) and "flip_y" not in sensor_vals:
+        cfg.sensor.flip_y = bool(cfg.calibration.flip_y)
+    else:
+        cfg.calibration.flip_y = bool(cfg.sensor.flip_y)
+
+    cfg.sync_display_to_tracker()
 
 
 def load_config(path: str = CONFIG_FILE_PATH) -> AppConfig:

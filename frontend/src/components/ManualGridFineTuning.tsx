@@ -1,46 +1,33 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { LidarState, AppConfig, ManualGridPointData } from '../types';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import {
-  Grid,
-  CheckCircle2,
-  AlertTriangle,
-  RotateCcw,
+  Crosshair,
   Save,
-  X,
-  Play,
-  Pause,
-  ArrowRight,
-  ArrowLeft,
+  RotateCcw,
   ArrowUp,
   ArrowDown,
-  Sparkles,
+  ArrowLeft,
+  ArrowRight,
+  Zap,
   Eye,
   EyeOff,
-  Crosshair,
-  Sliders,
-  Check,
-  Power,
-  Layers,
-  HelpCircle,
-  Zap,
-  Compass,
-  ChevronDown,
-  ChevronUp,
-  RefreshCw,
-  Wand2,
+  CheckCircle2,
+  AlertTriangle,
   ExternalLink,
+  Power,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
+import { AppConfig, LidarState, ManualGridPointData } from '../types';
+import { NumericField, ToggleField, SectionPanel } from './ui/Controls';
+import { ParamTooltip } from './ui/Tooltip';
 
-interface ManualGridFineTuningProps {
+interface Props {
   state: LidarState | null;
-  config: AppConfig | null;
+  config: AppConfig;
   onSendCommand: (cmd: Record<string, any>) => void;
-  onProceedToStage?: () => void;
-  onOpenOutputWindow?: () => void;
 }
 
-// Gentle Web Audio feedback chime on smart record
-const playSuccessChime = () => {
+function playSuccessChime() {
   try {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     if (!AudioCtx) return;
@@ -48,1272 +35,926 @@ const playSuccessChime = () => {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(587.33, ctx.currentTime); // D5
-    osc.frequency.exponentialRampToValueAtTime(880.0, ctx.currentTime + 0.12); // A5
-    gain.gain.setValueAtTime(0.12, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
+    osc.frequency.setValueAtTime(680, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1020, ctx.currentTime + 0.08);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.14);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start();
-    osc.stop(ctx.currentTime + 0.28);
+    osc.stop(ctx.currentTime + 0.14);
   } catch {
-    // Audio playback not allowed or unavailable
+    // Ignore autoplay errors
   }
-};
+}
 
-export const ManualGridFineTuning: React.FC<ManualGridFineTuningProps> = ({
-  state,
-  config,
-  onSendCommand,
-  onProceedToStage,
-  onOpenOutputWindow,
-}) => {
-  const manualGrid = state?.manual_grid;
-  const activePt = manualGrid?.active_point;
-  const points = manualGrid?.points || [];
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+export const ManualGridFineTuning: React.FC<Props> = ({ state, config, onSendCommand }) => {
+  const mg = state?.manual_grid;
+  const points = mg?.points || [];
+  const activePoint: ManualGridPointData | null =
+    mg?.active_point || points.find((p) => p.id === mg?.active_point_id) || points[0] || null;
 
-  const [fineStep, setFineStep] = useState<number>(manualGrid?.step_fine_mm || 1.0);
-  const [coarseStep, setCoarseStep] = useState<number>(manualGrid?.step_coarse_mm || 10.0);
-  const [showHelp, setShowHelp] = useState<boolean>(false);
-  const [showManualDpad, setShowManualDpad] = useState<boolean>(false);
+  const [useCoarseStep, setUseCoarseStep] = useState(false);
+  const prevAutoRecIdRef = useRef<number | null>(mg?.last_auto_recorded_id ?? null);
+  const prevCapturedAtRef = useRef<number>(0);
+  const prevActiveIdRef = useRef<number>(mg?.active_point_id ?? 1);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const liveStateRef = useRef<{
+    state: LidarState | null;
+    activePoint: ManualGridPointData | null;
+    mg: LidarState['manual_grid'];
+    points: ManualGridPointData[];
+  }>({ state, activePoint, mg, points });
+  liveStateRef.current = { state, activePoint, mg, points };
 
-  // Smart Fine-Tuning Settings
-  const [autoRecordOnStable, setAutoRecordOnStable] = useState<boolean>(manualGrid?.auto_record_on_stable ?? false);
-  const [autoAdvance, setAutoAdvance] = useState<boolean>(manualGrid?.auto_advance ?? true);
-  const [autoSelectNearest, setAutoSelectNearest] = useState<boolean>(manualGrid?.auto_select_nearest ?? true);
-
-  // Sync step values and smart toggles from server
   useEffect(() => {
-    if (manualGrid) {
-      if (manualGrid.step_fine_mm) setFineStep(manualGrid.step_fine_mm);
-      if (manualGrid.step_coarse_mm) setCoarseStep(manualGrid.step_coarse_mm);
-      if (manualGrid.auto_record_on_stable !== undefined) setAutoRecordOnStable(manualGrid.auto_record_on_stable);
-      if (manualGrid.auto_advance !== undefined) setAutoAdvance(manualGrid.auto_advance);
-      if (manualGrid.auto_select_nearest !== undefined) setAutoSelectNearest(manualGrid.auto_select_nearest);
-    }
-  }, [
-    manualGrid?.step_fine_mm,
-    manualGrid?.step_coarse_mm,
-    manualGrid?.auto_record_on_stable,
-    manualGrid?.auto_advance,
-    manualGrid?.auto_select_nearest,
-  ]);
+    onSendCommand({ action: 'manual_grid_get_state' });
+    // Ensure fine-tuning output overlay turns off automatically if user exits this view
+    return () => {
+      onSendCommand({ action: 'manual_grid_toggle_live_test', enabled: false });
+    };
+  }, [onSendCommand]);
 
-  // Audio chime whenever background auto-record registers
-  const prevAutoRecordedRef = useRef<number | null | undefined>(manualGrid?.last_auto_recorded_id);
+  // Chime whenever backend confirms auto-record or manual smart-record capture / advance
   useEffect(() => {
-    if (manualGrid?.last_auto_recorded_id && manualGrid.last_auto_recorded_id !== prevAutoRecordedRef.current) {
+    const curId = mg?.last_auto_recorded_id ?? null;
+    const capTs = Math.max(0, ...points.map((p) => Number((p as any).captured_at || 0)));
+    const curActiveId = mg?.active_point_id ?? 1;
+    if (
+      (curId !== null && curId !== prevAutoRecIdRef.current) ||
+      (prevCapturedAtRef.current > 0 && capTs > prevCapturedAtRef.current)
+    ) {
       playSuccessChime();
     }
-    prevAutoRecordedRef.current = manualGrid?.last_auto_recorded_id;
-  }, [manualGrid?.last_auto_recorded_id]);
+    prevAutoRecIdRef.current = curId;
+    prevCapturedAtRef.current = capTs;
+    prevActiveIdRef.current = curActiveId;
+  }, [mg?.last_auto_recorded_id, mg?.active_point_id, points]);
 
-  const handleStepChange = (fine: number, coarse: number) => {
-    const f = Math.max(0.1, fine);
-    const c = Math.max(0.5, coarse);
-    setFineStep(f);
-    setCoarseStep(c);
-    onSendCommand({ action: 'manual_grid_set_steps', step_fine_mm: f, step_coarse_mm: c });
-  };
+  const stepMm = useCoarseStep ? mg?.step_coarse_mm ?? 10.0 : mg?.step_fine_mm ?? 1.0;
 
-  const handleSmartRecord = (pointId?: number, advance: boolean = autoAdvance) => {
-    const targetId = pointId || activePt?.id;
-    if (!targetId) return;
-    onSendCommand({ action: 'manual_grid_smart_record', point_id: targetId, advance });
-    playSuccessChime();
-  };
+  const nudge = useCallback(
+    (dxMm: number, dyMm: number) => {
+      const actPt = liveStateRef.current.activePoint;
+      if (!actPt) return;
+      onSendCommand({
+        action: 'manual_grid_adjust_offset',
+        point_id: actPt.id,
+        delta_x_mm: dxMm,
+        delta_y_mm: dyMm,
+      });
+    },
+    [onSendCommand]
+  );
 
-  const handleAutoAlignPoint = (pointId?: number) => {
-    const targetId = pointId || activePt?.id;
-    if (!targetId) return;
-    onSendCommand({ action: 'manual_grid_auto_align', point_id: targetId });
-    playSuccessChime();
-  };
+  const handleSmartRecord = useCallback(
+    (pointId?: number, advance?: boolean) => {
+      const curMg = liveStateRef.current.mg;
+      const actPt = liveStateRef.current.activePoint;
+      const targetId = pointId ?? actPt?.id;
+      if (!targetId) return;
+      const shouldAdvance = advance !== undefined ? advance : Boolean(curMg?.auto_advance ?? true);
+      onSendCommand({
+        action: 'manual_grid_smart_record',
+        point_id: targetId,
+        advance: shouldAdvance,
+      });
+    },
+    [onSendCommand]
+  );
 
-  const handleAutoAlignAll = () => {
-    onSendCommand({ action: 'manual_grid_auto_align_all' });
-    playSuccessChime();
-  };
+  const stepSelectPoint = useCallback(
+    (delta: number) => {
+      const { mg: curMg, activePoint: actPt, points: curPts } = liveStateRef.current;
+      const total = curMg?.total_points || curPts.length || 20;
+      const cur = actPt?.id || 1;
+      const next = ((cur - 1 + delta + total) % total) + 1;
+      onSendCommand({ action: 'manual_grid_select_point', point_id: next });
+    },
+    [onSendCommand]
+  );
 
-  const handleToggleSmartSetting = (key: 'auto_record_on_stable' | 'auto_advance' | 'auto_select_nearest', val: boolean) => {
-    if (key === 'auto_record_on_stable') setAutoRecordOnStable(val);
-    if (key === 'auto_advance') setAutoAdvance(val);
-    if (key === 'auto_select_nearest') setAutoSelectNearest(val);
-    onSendCommand({
-      action: 'manual_grid_configure_smart',
-      [key]: val,
-    });
-  };
-
-  // Keyboard navigation and offset steering
+  // Full ergonomic keyboard control (registered once cleanly in capture phase; blurs focused buttons so Space never double-clicks UI toggles)
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
 
-      const isShift = e.shiftKey;
-      const step = isShift ? coarseStep : fineStep;
+      const { activePoint: actPt, mg: curMg } = liveStateRef.current;
+      if (!actPt) return;
 
-      if (e.key === 'ArrowRight') {
+      if (e.code === 'Space' || e.key === 'Enter' || e.key === 'Tab') {
+        const focused = document.activeElement as HTMLElement | null;
+        if (focused && focused.tagName === 'BUTTON') focused.blur();
+      }
+
+      const s = e.shiftKey ? curMg?.step_coarse_mm ?? 10.0 : curMg?.step_fine_mm ?? 1.0;
+      if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        onSendCommand({ action: 'manual_grid_adjust_offset', point_id: activePt?.id, delta_x_mm: step, delta_y_mm: 0.0 });
-      } else if (e.key === 'ArrowLeft') {
+        nudge(-s, 0);
+      } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        onSendCommand({ action: 'manual_grid_adjust_offset', point_id: activePt?.id, delta_x_mm: -step, delta_y_mm: 0.0 });
+        nudge(s, 0);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        onSendCommand({ action: 'manual_grid_adjust_offset', point_id: activePt?.id, delta_x_mm: 0.0, delta_y_mm: step });
+        nudge(0, s);
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        onSendCommand({ action: 'manual_grid_adjust_offset', point_id: activePt?.id, delta_x_mm: 0.0, delta_y_mm: -step });
-      } else if (e.key === 'Enter') {
-        e.preventDefault();
-        if (activePt) {
-          handleSmartRecord(activePt.id, true);
-        } else {
-          const curId = activePt?.id || 1;
-          const nextId = curId >= (manualGrid?.total_points || 20) ? 1 : curId + 1;
-          onSendCommand({ action: 'manual_grid_select_point', point_id: nextId });
-        }
-      } else if (e.key === 'Tab') {
-        e.preventDefault();
-        const curId = activePt?.id || 1;
-        const total = manualGrid?.total_points || 20;
-        const nextId = isShift ? (curId <= 1 ? total : curId - 1) : (curId >= total ? 1 : curId + 1);
-        onSendCommand({ action: 'manual_grid_select_point', point_id: nextId });
+        nudge(0, -s);
       } else if (e.code === 'Space') {
         e.preventDefault();
-        if (activePt) {
-          handleSmartRecord(activePt.id, false);
-        }
-      } else if (e.key === 'e' || e.key === 'E') {
-        onSendCommand({ action: 'manual_grid_toggle_enable' });
-      } else if (e.key === 'b' || e.key === 'B') {
+        e.stopPropagation();
+        handleSmartRecord(actPt.id, Boolean(curMg?.auto_advance ?? true));
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleSmartRecord(actPt.id, true);
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        stepSelectPoint(e.shiftKey ? -1 : 1);
+      } else if (e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        onSendCommand({ action: 'manual_grid_reset_point', point_id: actPt.id });
+      } else if (e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        onSendCommand({ action: 'manual_grid_toggle_enable', enabled: !curMg?.enabled });
+      } else if (e.key.toLowerCase() === 'b') {
+        e.preventDefault();
         onSendCommand({ action: 'manual_grid_toggle_bypass' });
-      } else if (e.key === 'l' || e.key === 'L') {
-        onSendCommand({ action: 'manual_grid_toggle_live_test' });
+      } else if (e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        onSendCommand({ action: 'manual_grid_toggle_live_test', enabled: !curMg?.live_test });
       }
     };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [nudge, handleSmartRecord, stepSelectPoint, onSendCommand]);
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activePt, fineStep, coarseStep, manualGrid, autoAdvance, onSendCommand]);
+  const dispW_mm = mg?.display?.width_mm || config.display.physical_width * (config.display.unit === 'm' ? 1000 : config.display.unit === 'cm' ? 10 : 1) || 2000;
+  const dispH_mm = mg?.display?.height_mm || config.display.physical_height * (config.display.unit === 'm' ? 1000 : config.display.unit === 'cm' ? 10 : 1) || 1125;
+  const dispRef = useRef<{ w: number; h: number }>({ w: dispW_mm, h: dispH_mm });
+  dispRef.current = { w: dispW_mm, h: dispH_mm };
 
-  // Real-time canvas rendering for the 20-target grid, fixed targets, samples, and corrected reticles
+  // Smart animated CAD fine-tuning canvas (stable 60fps ref-driven loop: shows Raw Touch vs Corrected Output + Offset Vectors)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let animId: number;
-
+    let animId = 0;
     const render = () => {
+      const { state: curState, activePoint: actPt, mg: curMg, points: curPts } = liveStateRef.current;
+      const { w: curDispW, h: curDispH } = dispRef.current;
+
       const dpr = window.devicePixelRatio || 1;
       const rect = canvas.getBoundingClientRect();
-      if (canvas.width !== rect.width * dpr || canvas.height !== rect.height * dpr) {
-        canvas.width = rect.width * dpr;
-        canvas.height = rect.height * dpr;
+      const w = Math.max(240, rect.width);
+      const h = Math.max(120, rect.height);
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
       }
 
-      ctx.save();
-      ctx.scale(dpr, dpr);
-
-      const w = rect.width;
-      const h = rect.height;
-
-      // Dark background
-      ctx.fillStyle = '#080a10';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = '#0F1114';
       ctx.fillRect(0, 0, w, h);
 
-      // Display wall surface margins
-      const padX = 40;
-      const padY = 40;
-      const wallW = w - padX * 2;
-      const wallH = h - padY * 2;
-
-      // Draw subtle LED wall border & grid
-      ctx.strokeStyle = '#1e2433';
+      // Clean 5x4 structural grid guides
+      ctx.strokeStyle = 'rgba(255,255,255,0.045)';
       ctx.lineWidth = 1;
-      ctx.strokeRect(padX, padY, wallW, wallH);
-
-      // Wall division grid (5 cols, 4 rows cells)
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.03)';
       for (let c = 1; c < 5; c++) {
-        const gx = padX + (c / 5) * wallW;
-        ctx.beginPath(); ctx.moveTo(gx, padY); ctx.lineTo(gx, padY + wallH); ctx.stroke();
+        const x = (w * c) / 5;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
       }
       for (let r = 1; r < 4; r++) {
-        const gy = padY + (r / 4) * wallH;
-        ctx.beginPath(); ctx.moveTo(padX, gy); ctx.lineTo(padX + wallW, gy); ctx.stroke();
+        const y = (h * r) / 4;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
       }
 
-      // Draw all 20 target points
-      points.forEach((pt) => {
-        const isCurrent = activePt?.id === pt.id;
-        const tx = padX + pt.target_norm_x * wallW;
-        const ty = padY + pt.target_norm_y * wallH;
+      const now = Date.now() / 1000;
+      const stab = curMg?.stability;
 
+      // Render all 20 calibration targets
+      for (const pt of curPts) {
+        const tx = pt.target_norm_x * w;
+        const ty = pt.target_norm_y * h;
+        const isCurrent = pt.id === actPt?.id;
         const hasOffset = Math.abs(pt.dx_mm) > 0.05 || Math.abs(pt.dy_mm) > 0.05;
         const isAligned = pt.captured && (pt.residual_error_mm ?? 0) <= 1.0;
 
-        // 1. Fixed Target circle and crosshair on the wall
-        ctx.strokeStyle = isCurrent ? '#00e5ff' : isAligned ? '#10b981' : hasOffset ? '#2dd4bf' : 'rgba(255, 255, 255, 0.2)';
-        ctx.lineWidth = isCurrent ? 2.5 : isAligned ? 2 : 1;
-
-        // Crosshair lines
-        ctx.beginPath();
-        ctx.moveTo(tx - 12, ty); ctx.lineTo(tx + 12, ty);
-        ctx.moveTo(tx, ty - 12); ctx.lineTo(tx, ty + 12);
-        ctx.stroke();
-
-        // Target boundary ring
-        ctx.beginPath();
-        ctx.arc(tx, ty, isCurrent ? 16 : 10, 0, Math.PI * 2);
-        ctx.stroke();
-
+        // Subtle pulse ring on current active target
         if (isCurrent) {
-          ctx.fillStyle = 'rgba(0, 229, 255, 0.12)';
-          ctx.fill();
-
-          // Stability progress ring around active target
-          const prog = manualGrid?.stability?.progress || 0;
-          if (prog > 0) {
-            ctx.beginPath();
-            ctx.arc(tx, ty, 22, -Math.PI / 2, -Math.PI / 2 + prog * Math.PI * 2);
-            ctx.strokeStyle = '#10b981';
-            ctx.lineWidth = 3;
-            ctx.stroke();
-          }
+          const pulseR = 19 + Math.sin(now * 5) * 3;
+          ctx.strokeStyle = 'rgba(6, 150, 215, 0.45)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(tx, ty, pulseR, 0, Math.PI * 2);
+          ctx.stroke();
         }
 
-        // Target ID number badge
-        ctx.font = isCurrent ? 'bold 11px sans-serif' : '10px sans-serif';
-        ctx.fillStyle = isCurrent ? '#00e5ff' : isAligned ? '#10b981' : '#94a3b8';
+        // Fixed Target Ring & Crosshair
+        ctx.strokeStyle = isCurrent
+          ? '#0696D7'
+          : isAligned
+          ? '#3FB950'
+          : hasOffset
+          ? '#58BBE8'
+          : 'rgba(255,255,255,0.22)';
+        ctx.lineWidth = isCurrent ? 2.25 : isAligned ? 1.75 : 1;
+
+        const arm = isCurrent ? 14 : 9;
+        ctx.beginPath();
+        ctx.moveTo(tx - arm, ty);
+        ctx.lineTo(tx + arm, ty);
+        ctx.moveTo(tx, ty - arm);
+        ctx.lineTo(tx, ty + arm);
+        ctx.stroke();
+
+        ctx.fillStyle = isCurrent ? 'rgba(6, 150, 215, 0.14)' : 'rgba(20, 22, 25, 0.85)';
+        ctx.beginPath();
+        ctx.arc(tx, ty, isCurrent ? 14 : 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Stability Countdown Ring on active target
+        if (isCurrent && (stab?.progress || 0) > 0) {
+          ctx.beginPath();
+          ctx.arc(tx, ty, 24, -Math.PI / 2, -Math.PI / 2 + (stab?.progress || 0) * Math.PI * 2);
+          ctx.strokeStyle = '#3FB950';
+          ctx.lineWidth = 3;
+          ctx.stroke();
+        }
+
+        // Point Number Label above ring
+        ctx.font = isCurrent ? '700 10.5px "JetBrains Mono", monospace' : '600 9.5px "JetBrains Mono", monospace';
+        ctx.fillStyle = isCurrent ? '#ECEFF4' : isAligned ? '#6AD279' : '#8F99A8';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
-        ctx.fillText(isAligned ? `${pt.id} ✓` : `${pt.id}`, tx, ty - (isCurrent ? 24 : 14));
+        ctx.fillText(isAligned ? `${pt.id} ✓` : String(pt.id), tx, ty - (isCurrent ? 18 : 13));
 
-        // Offset label badge if non-zero
+        // Applied Offset Tag below ring
         if (hasOffset) {
-          ctx.font = '9px monospace';
-          ctx.fillStyle = isAligned ? '#10b981' : '#2dd4bf';
+          ctx.font = '500 9px "JetBrains Mono", monospace';
+          ctx.fillStyle = isAligned ? '#6AD279' : '#58BBE8';
           ctx.textBaseline = 'top';
-          const dxSign = pt.dx_mm >= 0 ? '+' : '';
-          const dySign = pt.dy_mm >= 0 ? '+' : '';
-          ctx.fillText(`${dxSign}${pt.dx_mm.toFixed(0)},${dySign}${pt.dy_mm.toFixed(0)}`, tx, ty + (isCurrent ? 22 : 14));
+          ctx.fillText(
+            `${pt.dx_mm >= 0 ? '+' : ''}${pt.dx_mm.toFixed(0)},${pt.dy_mm >= 0 ? '+' : ''}${pt.dy_mm.toFixed(0)}`,
+            tx,
+            ty + (isCurrent ? 18 : 13)
+          );
         }
 
-        // 2. For the Active Point: draw Pre-correction Sample and Corrected Marker
-        if (isCurrent) {
-          // Pre-correction sample position (Amber / Orange)
-          if (pt.captured) {
-            const sx = padX + pt.sample_norm_x * wallW;
-            const sy = padY + pt.sample_norm_y * wallH;
+        // Node compensation preview: show Raw Sample (Amber) -> Corrected Aim (Green) whenever captured OR offset exists
+        if (pt.captured || hasOffset) {
+          const baseNx = pt.captured ? pt.sample_norm_x : pt.target_norm_x;
+          const baseNy = pt.captured ? pt.sample_norm_y : pt.target_norm_y;
+          const sx = baseNx * w;
+          const sy = baseNy * h;
+          const cx = sx + (pt.dx_mm / Math.max(1, curDispW)) * w;
+          const cy = sy - (pt.dy_mm / Math.max(1, curDispH)) * h;
 
-            // Sample point
+          if (pt.captured && Math.hypot(sx - tx, sy - ty) > 1.5) {
             ctx.beginPath();
-            ctx.arc(sx, sy, 5, 0, Math.PI * 2);
-            ctx.fillStyle = '#f59e0b';
+            ctx.arc(sx, sy, isCurrent ? 4.5 : 3, 0, Math.PI * 2);
+            ctx.fillStyle = '#D29922';
             ctx.fill();
-            ctx.strokeStyle = '#ffffff';
+            ctx.strokeStyle = '#ECEFF4';
             ctx.lineWidth = 1;
             ctx.stroke();
 
-            // Label "Raw Touch"
-            ctx.font = '9px sans-serif';
-            ctx.fillStyle = '#f59e0b';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'top';
-            ctx.fillText('Raw Touch', sx, sy + 8);
+            if (isCurrent) {
+              ctx.font = '600 9px "JetBrains Mono", monospace';
+              ctx.fillStyle = '#E3B341';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'top';
+              ctx.fillText('Raw Sample', sx, sy + 7);
+            }
+          }
 
-            // 3. Corrected Marker (Emerald Green): sample + (dx, dy)
-            const cx = sx + (pt.dx_mm / (manualGrid?.display.width_mm || 2000.0)) * wallW;
-            const cy = sy - (pt.dy_mm / (manualGrid?.display.height_mm || 1125.0)) * wallH;
-
-            // Connection line between sample and corrected marker
+          if (Math.hypot(cx - sx, cy - sy) > 1.0 || isCurrent) {
             ctx.setLineDash([3, 3]);
-            ctx.strokeStyle = 'rgba(16, 185, 129, 0.6)';
-            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = isCurrent ? 'rgba(63, 185, 80, 0.8)' : 'rgba(63, 185, 80, 0.45)';
+            ctx.lineWidth = isCurrent ? 1.5 : 1;
             ctx.beginPath();
             ctx.moveTo(sx, sy);
             ctx.lineTo(cx, cy);
             ctx.stroke();
             ctx.setLineDash([]);
+          }
 
-            // Corrected marker reticle
-            ctx.strokeStyle = '#10b981';
-            ctx.lineWidth = 2.5;
+          if (isCurrent || hasOffset) {
+            ctx.strokeStyle = '#3FB950';
+            ctx.lineWidth = isCurrent ? 2 : 1.3;
             ctx.beginPath();
-            ctx.arc(cx, cy, 12, 0, Math.PI * 2);
+            ctx.arc(cx, cy, isCurrent ? 10 : 6, 0, Math.PI * 2);
+            ctx.stroke();
+            const cArm = isCurrent ? 14 : 8;
+            ctx.beginPath();
+            ctx.moveTo(cx - cArm, cy);
+            ctx.lineTo(cx + cArm, cy);
+            ctx.moveTo(cx, cy - cArm);
+            ctx.lineTo(cx, cy + cArm);
             ctx.stroke();
 
-            ctx.beginPath();
-            ctx.moveTo(cx - 16, cy); ctx.lineTo(cx + 16, cy);
-            ctx.moveTo(cx, cy - 16); ctx.lineTo(cx, cy + 16);
-            ctx.stroke();
-
-            ctx.fillStyle = 'rgba(16, 185, 129, 0.25)';
-            ctx.beginPath();
-            ctx.arc(cx, cy, 12, 0, Math.PI * 2);
-            ctx.fill();
-
-            // Label "Corrected"
-            ctx.font = 'bold 10px sans-serif';
-            ctx.fillStyle = '#10b981';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'bottom';
-            ctx.fillText(isAligned ? 'Corrected (0 mm error)' : 'Corrected', cx, cy - 18);
+            if (isCurrent) {
+              ctx.font = '700 9.5px "JetBrains Mono", monospace';
+              ctx.fillStyle = '#6AD279';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'bottom';
+              ctx.fillText(isAligned ? 'Corrected (0mm)' : 'Corrected', cx, cy - 13);
+            }
           }
         }
-      });
 
-      // 4. Live touch tracks (always visible with target crosshair, pulsating glow when live_test is active)
-      if (state?.touches && state.touches.length > 0) {
-        state.touches.forEach((touch) => {
-          const lx = padX + touch.norm_x * wallW;
-          const ly = padY + touch.norm_y * wallH;
-
-          // Outer reticle ring
-          ctx.strokeStyle = manualGrid?.live_test ? '#a855f7' : 'rgba(168, 85, 247, 0.75)';
-          ctx.lineWidth = manualGrid?.live_test ? 2.5 : 1.5;
+        // Pre-capture live aim vector: while finger is touching near active target BEFORE locking, preview Raw -> Corrected/Target vector!
+        if (
+          isCurrent &&
+          !pt.captured &&
+          typeof stab?.live_touch_norm_x === 'number' &&
+          typeof stab?.live_touch_norm_y === 'number'
+        ) {
+          const rx = stab.live_touch_norm_x * w;
+          const ry = stab.live_touch_norm_y * h;
           ctx.beginPath();
-          ctx.arc(lx, ly, manualGrid?.live_test ? 18 : 12, 0, Math.PI * 2);
-          ctx.stroke();
-
-          // Crosshairs
-          ctx.beginPath();
-          ctx.moveTo(lx - 8, ly); ctx.lineTo(lx + 8, ly);
-          ctx.moveTo(lx, ly - 8); ctx.lineTo(lx, ly + 8);
-          ctx.stroke();
-
-          ctx.fillStyle = manualGrid?.live_test ? 'rgba(168, 85, 247, 0.4)' : 'rgba(168, 85, 247, 0.2)';
-          ctx.beginPath();
-          ctx.arc(lx, ly, 5, 0, Math.PI * 2);
+          ctx.arc(rx, ry, 5, 0, Math.PI * 2);
+          ctx.fillStyle = '#D29922';
           ctx.fill();
 
-          ctx.font = '9px monospace';
-          ctx.fillStyle = manualGrid?.live_test ? '#c084fc' : '#a855f7';
-          ctx.textAlign = 'center';
-          ctx.fillText(`TOUCH #${touch.id}`, lx, ly - (manualGrid?.live_test ? 22 : 16));
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = '#3FB950';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(rx, ry);
+          ctx.lineTo(tx, ty);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+
+      // Live Finger / Touch Track Reticles (state.touches merged with non-LOST tracks so touch always shows even in NEW state)
+      const touches = curState?.touches || [];
+      const seenIds = new Set<number>();
+      const liveCursors: Array<{
+        id: number;
+        norm_x: number;
+        norm_y: number;
+        pre_x?: number;
+        pre_y?: number;
+        mm_x: number;
+        mm_y: number;
+      }> = [];
+
+      for (const t of touches) {
+        seenIds.add(t.id);
+        liveCursors.push({
+          id: t.id,
+          norm_x: t.norm_x,
+          norm_y: t.norm_y,
+          pre_x: t.pre_manual_norm_x,
+          pre_y: t.pre_manual_norm_y,
+          mm_x: t.mm_x,
+          mm_y: t.mm_y,
+        });
+      }
+      for (const tr of curState?.tracks || []) {
+        if (tr.state === 'LOST' || seenIds.has(tr.id)) continue;
+        liveCursors.push({
+          id: tr.id,
+          norm_x: tr.norm_x,
+          norm_y: tr.norm_y,
+          pre_x: tr.pre_manual_norm_x,
+          pre_y: tr.pre_manual_norm_y,
+          mm_x: tr.mm_x,
+          mm_y: tr.mm_y,
         });
       }
 
-      ctx.restore();
+      for (const c of liveCursors) {
+        const lx = c.norm_x * w;
+        const ly = c.norm_y * h;
+        const hasPre =
+          typeof c.pre_x === 'number' &&
+          typeof c.pre_y === 'number' &&
+          Math.hypot((c.pre_x - c.norm_x) * w, (c.pre_y - c.norm_y) * h) > 1.5;
+
+        if (hasPre && typeof c.pre_x === 'number' && typeof c.pre_y === 'number') {
+          const rx = c.pre_x * w;
+          const ry = c.pre_y * h;
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = '#D29922';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(rx, ry);
+          ctx.lineTo(lx, ly);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.strokeStyle = '#D29922';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(rx, ry, 7, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.fillStyle = '#E3B341';
+          ctx.font = '600 9px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.fillText('Raw', rx, ry + 9);
+        }
+
+        // Corrected Live Touch Reticle
+        ctx.strokeStyle = hasPre ? '#3FB950' : '#E3B341';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 12, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(lx - 8, ly);
+        ctx.lineTo(lx + 8, ly);
+        ctx.moveTo(lx, ly - 8);
+        ctx.lineTo(lx, ly + 8);
+        ctx.stroke();
+
+        ctx.fillStyle = hasPre ? '#6AD279' : '#ECEFF4';
+        ctx.font = '600 9.5px "JetBrains Mono", monospace';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(
+          `${hasPre ? 'CORRECTED' : 'TOUCH'} ${Math.round(c.mm_x)},${Math.round(c.mm_y)}mm`,
+          lx + 15,
+          ly
+        );
+      }
+
       animId = requestAnimationFrame(render);
     };
 
-    render();
+    animId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(animId);
-  }, [points, activePt, manualGrid, state?.touches]);
+  }, []);
 
-  // Canvas click to select target point or click active point to smart-record
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || points.length === 0) return;
     const rect = canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
-
-    const padX = 40;
-    const padY = 40;
-    const wallW = rect.width - padX * 2;
-    const wallH = rect.height - padY * 2;
-
-    let closestId = 1;
-    let minDist = 1e9;
-
-    points.forEach((pt) => {
-      const tx = padX + pt.target_norm_x * wallW;
-      const ty = padY + pt.target_norm_y * wallH;
-      const dist = Math.hypot(clickX - tx, clickY - ty);
-      if (dist < minDist) {
-        minDist = dist;
-        closestId = pt.id;
-      }
-    });
-
-    if (minDist < 60) {
-      if (closestId === activePt?.id) {
-        // Clicking active point triggers smart record if touch is present or captured
-        if (stability?.is_stable || (stability?.sample_count && stability.sample_count > 0) || activePt?.captured) {
-          handleSmartRecord(closestId, autoAdvance);
-        }
-      } else {
-        onSendCommand({ action: 'manual_grid_select_point', point_id: closestId });
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height);
+    let nearest = points[0];
+    let bestDist = Infinity;
+    for (const pt of points) {
+      const d = Math.hypot(pt.target_norm_x - nx, pt.target_norm_y - ny);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = pt;
       }
     }
+    onSendCommand({ action: 'manual_grid_select_point', point_id: nearest.id });
   };
 
-  const stability = manualGrid?.stability;
-  const isStable = stability?.is_stable;
-  const stabilityText = isStable
-    ? 'Stable'
-    : stability?.sample_count && stability.sample_count > 0
-    ? `Acquiring (${stability.sample_count})`
-    : 'Waiting for target touch...';
+  if (!mg) {
+    return (
+      <div className="cad-panel p-6 text-center text-[#A9B1BC]">
+        Loading 20-Point Precision Grid state...
+      </div>
+    );
+  }
 
-  const dxSign = (activePt?.dx_mm || 0) >= 0 ? '+' : '';
-  const dySign = (activePt?.dy_mm || 0) >= 0 ? '+' : '';
+  const stab = mg.stability;
+  const hasLiveTouch =
+    (typeof stab?.live_touch_norm_x === 'number' && typeof stab?.live_touch_norm_y === 'number') ||
+    (state?.tracks?.some((t) => t.state !== 'LOST') ?? false);
+  const canRecordNow = Boolean(
+    stab?.is_stable || (stab?.sample_count ?? 0) > 0 || hasLiveTouch || activePoint?.captured
+  );
+  const capturedTotal = points.filter((p) => p.captured).length;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 1280, margin: '0 auto', padding: '0 20px' }}>
-      {/* Top Banner / Invalidation Alert */}
-      {!manualGrid?.is_valid && (
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 12,
-            padding: '12px 16px',
-            backgroundColor: 'rgba(239, 68, 68, 0.12)',
-            border: '1px solid #ef4444',
-            borderRadius: 8,
-            color: '#fca5a5',
-            fontSize: 13,
-          }}
-        >
-          <AlertTriangle size={20} color="#ef4444" />
-          <div style={{ flex: 1 }}>
-            <span style={{ fontWeight: 700 }}>Manual grid requires review: </span>
-            {manualGrid?.invalidation_reason || 'Sensor placement or base calibration geometry has changed. Please review and save corrections.'}
+    <div className="grid grid-cols-12 gap-3 h-full min-h-0">
+      {/* Left Interactive 20-Point Canvas & Toolbar */}
+      <div className="col-span-12 lg:col-span-7 xl:col-span-8 flex flex-col gap-2.5 min-h-0">
+        {/* Status & Top Command Bar */}
+        <div className="cad-panel px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[12px] font-semibold text-[#ECEFF4]">
+              20-Point Fine Tuning ({capturedTotal}/20 Captured)
+            </span>
+            <span className={`cad-badge ${mg.is_active_for_pipeline ? 'cad-badge-green' : 'cad-badge-amber'}`}>
+              {mg.is_active_for_pipeline ? 'PIPELINE ACTIVE' : mg.is_bypassed ? 'BYPASSED' : 'DISABLED'}
+            </span>
+            {mg.has_unsaved_changes ? (
+              <span className="cad-badge cad-badge-amber">UNSAVED</span>
+            ) : (
+              <span className="cad-badge">SAVED</span>
+            )}
           </div>
-          <button
-            onClick={() => onSendCommand({ action: 'manual_grid_reset_all' })}
-            style={{
-              padding: '6px 12px',
-              backgroundColor: 'rgba(239, 68, 68, 0.25)',
-              border: '1px solid #ef4444',
-              borderRadius: 6,
-              color: '#fff',
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            Reset Grid
-          </button>
-        </div>
-      )}
 
-      {/* Main Header / Status Strip (Exactly as specified in user prompt) */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '14px 20px',
-          backgroundColor: 'var(--bg-surface)',
-          border: '1px solid var(--border-subtle)',
-          borderRadius: 10,
-          boxShadow: '0 4px 16px rgba(0, 0, 0, 0.25)',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 18 }}>
-          <div
-            style={{
-              width: 38,
-              height: 38,
-              borderRadius: 8,
-              backgroundColor: 'rgba(0, 229, 255, 0.1)',
-              border: '1px solid var(--accent-cyan)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <Grid size={20} color="var(--accent-cyan)" />
-          </div>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <h2 style={{ fontSize: 16, fontWeight: 800, color: '#fff', margin: 0 }}>
-                Point {activePt?.id || 1} of {manualGrid?.total_points || 20}
-              </h2>
-              <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>•</span>
-              <span style={{ fontSize: 14, fontWeight: 700, color: '#10b981' }}>
-                Horizontal: {dxSign}{activePt?.dx_mm.toFixed(0) || 0} mm
-              </span>
-              <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>•</span>
-              <span style={{ fontSize: 14, fontWeight: 700, color: '#00e5ff' }}>
-                Vertical: {dySign}{activePt?.dy_mm.toFixed(0) || 0} mm
-              </span>
-              {activePt?.captured && (
-                <>
-                  <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>•</span>
-                  <span
-                    style={{
-                      fontSize: 12,
-                      fontWeight: 700,
-                      color: (activePt.residual_error_mm ?? 0) <= 1.0 ? '#10b981' : '#f59e0b',
-                      backgroundColor: (activePt.residual_error_mm ?? 0) <= 1.0 ? 'rgba(16, 185, 129, 0.2)' : 'rgba(245, 158, 11, 0.2)',
-                      padding: '2px 8px',
-                      borderRadius: 4,
-                    }}
-                  >
-                    Error: {activePt.residual_error_mm ?? 0} mm
-                  </span>
-                </>
-              )}
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 4 }}>
-              <span style={{ fontSize: 12, color: isStable ? '#10b981' : '#f59e0b', fontWeight: 600 }}>
-                Sample: {stabilityText}
-              </span>
-              <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>—</span>
-              <span style={{ fontSize: 12, color: manualGrid?.has_unsaved_changes ? '#f59e0b' : '#94a3b8', fontWeight: 500 }}>
-                {manualGrid?.has_unsaved_changes ? 'Unsaved changes' : 'Saved'}
-              </span>
-              <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>—</span>
-              <span
-                style={{
-                  fontSize: 11,
-                  padding: '2px 8px',
-                  borderRadius: 4,
-                  fontWeight: 700,
-                  backgroundColor: manualGrid?.is_active_for_pipeline ? 'rgba(16, 185, 129, 0.2)' : 'rgba(239, 68, 68, 0.2)',
-                  color: manualGrid?.is_active_for_pipeline ? '#10b981' : '#f87171',
-                }}
-              >
-                {manualGrid?.is_active_for_pipeline ? 'Pipeline: Active on Pointer & UDP' : (manualGrid?.enabled ? 'Pipeline: No active offsets' : 'Pipeline: Disabled')}
-              </span>
-              {manualGrid?.is_bypassed && (
-                <span style={{ fontSize: 11, backgroundColor: 'rgba(244, 63, 94, 0.2)', color: '#f43f5e', padding: '2px 8px', borderRadius: 4, fontWeight: 700 }}>
-                  Compare (Bypassed)
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Global Save / Cancel / Compare / Enable Actions */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          {/* Smart Auto-Align All Button */}
-          <button
-            onClick={handleAutoAlignAll}
-            title="Auto-calculate offset for all points with captured touch samples"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '7px 12px',
-              backgroundColor: 'rgba(0, 229, 255, 0.12)',
-              border: '1px solid var(--accent-cyan)',
-              borderRadius: 6,
-              color: 'var(--accent-cyan)',
-              fontSize: 12,
-              fontWeight: 700,
-              cursor: 'pointer',
-            }}
-          >
-            <Sparkles size={14} />
-            Auto-Align All
-          </button>
-          {/* Global Enable / Disable Toggle */}
-          <button
-            onClick={() => onSendCommand({ action: 'manual_grid_toggle_enable', enabled: !manualGrid?.enabled })}
-            title={manualGrid?.enabled ? 'Manual grid is ENABLED — click to bypass temporarily (Key: E)' : 'Manual grid is DISABLED — click to enable and apply to output (Key: E)'}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '7px 12px',
-              backgroundColor: manualGrid?.enabled ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-              border: `1px solid ${manualGrid?.enabled ? '#10b981' : '#ef4444'}`,
-              borderRadius: 6,
-              color: manualGrid?.enabled ? '#10b981' : '#f87171',
-              fontSize: 12,
-              fontWeight: 700,
-              cursor: 'pointer',
-            }}
-          >
-            <Power size={14} />
-            {manualGrid?.enabled ? 'Correction: ON' : 'Correction: OFF'}
-          </button>
-          {/* Compare Before/After Toggle */}
-          <button
-            onClick={() => onSendCommand({ action: 'manual_grid_toggle_bypass' })}
-            title="Toggle correction bypass to compare before/after (Key: B)"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '7px 12px',
-              backgroundColor: manualGrid?.is_bypassed ? '#f43f5e' : 'rgba(255, 255, 255, 0.06)',
-              border: `1px solid ${manualGrid?.is_bypassed ? '#f43f5e' : 'var(--border-subtle)'}`,
-              borderRadius: 6,
-              color: '#fff',
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            {manualGrid?.is_bypassed ? <EyeOff size={14} /> : <Eye size={14} />}
-            Compare Before/After
-          </button>
-
-          {/* Live Test Toggle */}
-          <button
-            onClick={() => onSendCommand({ action: 'manual_grid_toggle_live_test', enabled: !manualGrid?.live_test })}
-            title="Live test with real-time sensor touches"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '7px 12px',
-              backgroundColor: manualGrid?.live_test ? '#a855f7' : 'rgba(255, 255, 255, 0.06)',
-              border: `1px solid ${manualGrid?.live_test ? '#a855f7' : 'var(--border-subtle)'}`,
-              borderRadius: 6,
-              color: '#fff',
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            <Sparkles size={14} />
-            {manualGrid?.live_test ? 'Live Test: ON' : 'Live Test'}
-          </button>
-
-          {/* Open Wall Target Window Button */}
-          {onOpenOutputWindow && (
-            <button
-              onClick={onOpenOutputWindow}
-              title="Open Target Window on selected display output"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '7px 12px',
-                backgroundColor: 'rgba(56, 189, 248, 0.12)',
-                border: '1px solid #38bdf8',
-                borderRadius: 6,
-                color: '#38bdf8',
-                fontSize: 12,
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <ParamTooltip
+              title="Enable Grid in Output Pipeline (Key: E)"
+              description="Activates saved 20-point warp offsets on live Pointer & UDP outputs."
             >
-              <ExternalLink size={14} />
-              Open Target Window
+              <button
+                type="button"
+                onClick={() => onSendCommand({ action: 'manual_grid_toggle_enable', enabled: !mg.enabled })}
+                className={`cad-btn h-7 text-[11px] ${mg.enabled ? 'cad-btn-success' : ''}`}
+              >
+                <Power className="w-3.5 h-3.5" />
+                <span>{mg.enabled ? 'Enabled' : 'Disabled'}</span>
+              </button>
+            </ParamTooltip>
+
+            <ParamTooltip
+              title="Bypass A/B Comparison (Key: B)"
+              description="Temporarily bypasses local warp offsets so you can verify base vs fine-tuned alignment."
+            >
+              <button
+                type="button"
+                onClick={() => onSendCommand({ action: 'manual_grid_toggle_bypass' })}
+                className={`cad-btn h-7 text-[11px] ${mg.is_bypassed ? 'cad-btn-warning' : ''}`}
+              >
+                {mg.is_bypassed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>{mg.is_bypassed ? 'Bypassing' : 'Bypass Compare'}</span>
+              </button>
+            </ParamTooltip>
+
+            <ParamTooltip
+              title="Project 20-Point Targets on Output Display (Key: L)"
+              description="Projects all 20 target crosshairs live on your Target Output Window while tuning. Automatically hides when leaving Fine Tuning."
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  onSendCommand({ action: 'manual_grid_toggle_live_test', enabled: !mg.live_test })
+                }
+                className={`cad-btn h-7 text-[11px] ${mg.live_test ? 'cad-btn-primary' : ''}`}
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>{mg.live_test ? 'Stage Grid: ON' : 'Show on Stage (L)'}</span>
+              </button>
+            </ParamTooltip>
+
+            <button
+              type="button"
+              onClick={() =>
+                onSendCommand({
+                  action: 'launch_target_window',
+                  monitor_id: config.display.output_monitor_id,
+                  url: `${window.location.origin}/?mode=output`,
+                })
+              }
+              className="cad-btn h-7 text-[11px]"
+              title="Launch Target Output Window"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-[#0696D7]" />
             </button>
-          )}
 
-          {/* Reset Point Button */}
-          <button
-            onClick={() => onSendCommand({ action: 'manual_grid_reset_point', point_id: activePt?.id })}
-            title="Reset offset for this point to zero"
+            <button
+              type="button"
+              disabled={!mg.has_unsaved_changes}
+              onClick={() => onSendCommand({ action: 'manual_grid_cancel' })}
+              className="cad-btn h-7 text-[11px]"
+            >
+              Cancel
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSendCommand({ action: 'manual_grid_save' })}
+              className={`cad-btn h-7 text-[11px] ${mg.has_unsaved_changes ? 'cad-btn-primary' : ''}`}
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>Save Grid</span>
+            </button>
+          </div>
+        </div>
+
+        {!mg.is_valid && (
+          <div className="cad-panel border-[#D29922]/50 bg-[#D29922]/10 px-3 py-2 flex items-center gap-2 text-[11.5px] text-[#E3B341] shrink-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{mg.invalidation_reason || 'Base homography changed — verify or capture fine-tuning nodes.'}</span>
+          </div>
+        )}
+
+        {/* Aspect-Locked Interactive Stage Surface */}
+        <div className="flex-1 min-h-[260px] cad-panel flex flex-col items-center justify-center p-3 bg-[#141619]">
+          <div
+            className="border border-[#39404B] overflow-hidden rounded-[3px] w-full"
             style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '7px 12px',
-              backgroundColor: 'rgba(255, 255, 255, 0.06)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 6,
-              color: 'var(--text-secondary)',
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: 'pointer',
+              aspectRatio: `${dispW_mm} / ${dispH_mm}`,
+              maxHeight: '100%',
+              maxWidth: '100%',
             }}
           >
-            <RotateCcw size={14} />
-            Reset Point
-          </button>
+            <canvas
+              ref={canvasRef}
+              onClick={handleCanvasClick}
+              className="w-full h-full block cursor-crosshair"
+            />
+          </div>
+        </div>
 
-          {/* Cancel Button */}
-          <button
-            onClick={() => onSendCommand({ action: 'manual_grid_cancel' })}
-            disabled={!manualGrid?.has_unsaved_changes}
-            title="Discard unsaved changes and reload persisted corrections"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '7px 14px',
-              backgroundColor: 'transparent',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 6,
-              color: manualGrid?.has_unsaved_changes ? '#fca5a5' : 'var(--text-tertiary)',
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: manualGrid?.has_unsaved_changes ? 'pointer' : 'not-allowed',
-              opacity: manualGrid?.has_unsaved_changes ? 1 : 0.5,
-            }}
-          >
-            <X size={14} />
-            Cancel
-          </button>
-
-          {/* Save Button */}
-          <button
-            onClick={() => onSendCommand({ action: 'manual_grid_save' })}
-            disabled={!manualGrid?.has_unsaved_changes}
-            title="Save corrections permanently to file"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '7px 18px',
-              backgroundColor: manualGrid?.has_unsaved_changes ? '#10b981' : 'rgba(16, 185, 129, 0.2)',
-              border: '1px solid #10b981',
-              borderRadius: 6,
-              color: '#fff',
-              fontSize: 12,
-              fontWeight: 700,
-              cursor: manualGrid?.has_unsaved_changes ? 'pointer' : 'default',
-              boxShadow: manualGrid?.has_unsaved_changes ? '0 0 12px rgba(16, 185, 129, 0.4)' : 'none',
-            }}
-          >
-            <Save size={14} />
-            Save
-          </button>
+        {/* Bottom Legend & Keyboard Bar */}
+        <div className="cad-panel px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono text-[#A9B1BC] shrink-0">
+          <div className="flex items-center gap-3">
+            <span className="flex items-center gap-1">
+              <span className="w-2 h-2 rounded-full bg-[#D29922] inline-block" /> Raw Touch
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="w-2 h-2 rounded-full bg-[#3FB950] inline-block" /> Corrected Aim
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="w-2 h-2 rounded-full bg-[#0696D7] inline-block" /> Active Target
+            </span>
+          </div>
+          <span>Space/Enter = Capture & Next · Tab = Step Target · Arrows/Shift+Arrows = Nudge · R = Zero · L = Stage Overlay</span>
         </div>
       </div>
 
-      {/* Main Interactive Workspace Area: Canvas + Control Deck */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 340px', gap: 16 }}>
-        {/* Left: 20-Target Wall Canvas */}
-        <div
-          style={{
-            position: 'relative',
-            backgroundColor: '#080a10',
-            border: '1px solid var(--border-subtle)',
-            borderRadius: 10,
-            overflow: 'hidden',
-            aspectRatio: `${manualGrid?.display.width_mm || 2000} / ${manualGrid?.display.height_mm || 1125}`,
-            minHeight: 460,
-          }}
-        >
-          <canvas
-            ref={canvasRef}
-            onClick={handleCanvasClick}
-            style={{ width: '100%', height: '100%', display: 'block', cursor: 'crosshair' }}
-          />
-
-          {/* Color Legend Overlay */}
-          <div
-            style={{
-              position: 'absolute',
-              bottom: 12,
-              left: 12,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 16,
-              padding: '6px 14px',
-              backgroundColor: 'rgba(8, 10, 16, 0.88)',
-              backdropFilter: 'blur(8px)',
-              border: '1px solid rgba(255, 255, 255, 0.1)',
-              borderRadius: 6,
-              fontSize: 11,
-              fontWeight: 600,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <div style={{ width: 10, height: 10, borderRadius: '50%', border: '2px solid #00e5ff' }} />
-              <span style={{ color: '#00e5ff' }}>Target</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <div style={{ width: 8, height: 8, borderRadius: '50%', backgroundColor: '#f59e0b' }} />
-              <span style={{ color: '#f59e0b' }}>Sample (Pre)</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <div style={{ width: 10, height: 10, borderRadius: '50%', border: '2px solid #10b981', backgroundColor: 'rgba(16, 185, 129, 0.3)' }} />
-              <span style={{ color: '#10b981' }}>Corrected</span>
-            </div>
-          </div>
-
-          {/* Quick Target Step Bar Overlay (Top-Right) */}
-          <div
-            style={{
-              position: 'absolute',
-              top: 12,
-              right: 12,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '4px 8px',
-              backgroundColor: 'rgba(8, 10, 16, 0.85)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 6,
-            }}
-          >
-            <button
-              onClick={() => {
-                const cur = activePt?.id || 1;
-                const prev = cur <= 1 ? (manualGrid?.total_points || 20) : cur - 1;
-                onSendCommand({ action: 'manual_grid_select_point', point_id: prev });
-              }}
-              style={{ padding: '4px 8px', backgroundColor: 'transparent', color: 'var(--text-secondary)', cursor: 'pointer' }}
-              title="Previous point (Shift + Tab)"
-            >
-              <ArrowLeft size={14} />
-            </button>
-            <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', minWidth: 60, textAlign: 'center' }}>
-              {activePt?.id || 1} / {manualGrid?.total_points || 20}
-            </span>
-            <button
-              onClick={() => {
-                const cur = activePt?.id || 1;
-                const next = cur >= (manualGrid?.total_points || 20) ? 1 : cur + 1;
-                onSendCommand({ action: 'manual_grid_select_point', point_id: next });
-              }}
-              style={{ padding: '4px 8px', backgroundColor: 'transparent', color: 'var(--text-secondary)', cursor: 'pointer' }}
-              title="Next point (Tab / Enter)"
-            >
-              <ArrowRight size={14} />
-            </button>
-          </div>
-        </div>
-
-        {/* Right: Point Control Deck & Step Adjusters */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {/* Card 1: Smart Auto-Record Offset (Primary Action Card) */}
-          <div
-            style={{
-              padding: 16,
-              backgroundColor: 'var(--bg-surface)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 8,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 12,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Sparkles size={16} color="var(--accent-cyan)" />
-                <span style={{ fontSize: 13, fontWeight: 700, color: '#fff' }}>Smart Offset Calibration (Smart Record)</span>
-              </div>
-              <span
-                style={{
-                  fontSize: 10,
-                  fontWeight: 700,
-                  padding: '2px 8px',
-                  borderRadius: 4,
-                  backgroundColor: activePt?.captured ? 'rgba(16, 185, 129, 0.2)' : 'rgba(245, 158, 11, 0.2)',
-                  color: activePt?.captured ? '#10b981' : '#f59e0b',
-                }}
+      {/* Right Control Deck: 5x4 Target Matrix + Selected Point Inspector */}
+      <div className="col-span-12 lg:col-span-5 xl:col-span-4 flex flex-col gap-2.5 min-h-0 overflow-y-auto pr-1">
+        {/* 5x4 Quick Matrix Selector */}
+        <SectionPanel
+          title="Target Grid Matrix (1–20)"
+          rightSlot={
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => stepSelectPoint(-1)}
+                className="cad-btn h-6 w-6 p-0"
+                title="Previous Point (Shift+Tab)"
               >
-                {activePt?.captured ? ((activePt.residual_error_mm ?? 0) <= 1.0 ? 'Aligned (0mm error)' : 'Captured') : 'Awaiting Touch'}
-              </span>
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => stepSelectPoint(1)}
+                className="cad-btn h-6 w-6 p-0"
+                title="Next Point (Tab)"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
             </div>
-
-            <div style={{ fontSize: 11, color: 'var(--text-secondary)', display: 'flex', justifyContent: 'space-between', padding: '6px 10px', backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-              <span>Target Coordinates:</span>
-              <span style={{ color: '#fff', fontWeight: 600 }}>X: {activePt?.target_mm_x.toFixed(0)} mm | Y: {activePt?.target_mm_y.toFixed(0)} mm</span>
-            </div>
-
-            {/* Stability & Live Detected Offset Box */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', backgroundColor: 'var(--bg-base)', borderRadius: 6, border: '1px solid rgba(255, 255, 255, 0.05)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: 'var(--text-secondary)' }}>
-                <span>Touch Status:</span>
-                <span style={{ fontWeight: 600, color: isStable ? '#10b981' : (stability?.sample_count ? '#f59e0b' : 'var(--text-tertiary)') }}>
-                  {stabilityText}
-                </span>
-              </div>
-
-              {/* Stability Progress Bar */}
-              <div style={{ height: 6, backgroundColor: 'rgba(255, 255, 255, 0.06)', borderRadius: 3, overflow: 'hidden' }}>
-                <div
-                  style={{
-                    height: '100%',
-                    width: `${Math.min(100, Math.round((stability?.progress || 0) * 100))}%`,
-                    backgroundColor: stability?.is_stable ? '#10b981' : '#f59e0b',
-                    transition: 'width 0.15s ease',
-                  }}
-                />
-              </div>
-
-              {/* Live Preview Offset if touch active */}
-              {(stability?.sample_count ?? 0) > 0 && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4, paddingTop: 6, borderTop: '1px solid rgba(255, 255, 255, 0.06)', fontSize: 11 }}>
-                  <span style={{ color: 'var(--text-secondary)' }}>Detected Offset:</span>
-                  <span style={{ color: 'var(--accent-cyan)', fontWeight: 700, fontFamily: 'monospace' }}>
-                    ΔX: {manualGrid?.stability?.live_offset_dx_mm !== undefined ? (manualGrid.stability.live_offset_dx_mm >= 0 ? '+' : '') + manualGrid.stability.live_offset_dx_mm : 0} mm, 
-                    ΔY: {manualGrid?.stability?.live_offset_dy_mm !== undefined ? (manualGrid.stability.live_offset_dy_mm >= 0 ? '+' : '') + manualGrid.stability.live_offset_dy_mm : 0} mm
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {/* BIG PRIMARY SMART RECORD BUTTON */}
-            {(() => {
-              const canRecord = Boolean(isStable || (stability?.sample_count && stability.sample_count > 0) || activePt?.captured);
+          }
+        >
+          <div className="grid grid-cols-5 gap-1">
+            {points.map((pt) => {
+              const isAct = pt.id === activePoint?.id;
+              const isAligned = pt.captured && (pt.residual_error_mm ?? 0) <= 1.0;
               return (
                 <button
-                  onClick={() => handleSmartRecord(activePt?.id, autoAdvance)}
-                  disabled={!canRecord}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                    padding: '12px 16px',
-                    backgroundColor: canRecord ? '#10b981' : 'rgba(255, 255, 255, 0.06)',
-                    color: canRecord ? '#fff' : 'var(--text-tertiary)',
-                    border: canRecord ? '1px solid #10b981' : '1px solid var(--border-subtle)',
-                    borderRadius: 6,
-                    fontSize: 13,
-                    fontWeight: 800,
-                    cursor: canRecord ? 'pointer' : 'not-allowed',
-                    boxShadow: canRecord ? '0 0 16px rgba(16, 185, 129, 0.35)' : 'none',
-                    transition: 'all 0.15s ease',
-                  }}
+                  key={pt.id}
+                  type="button"
+                  onClick={() =>
+                    onSendCommand({ action: 'manual_grid_select_point', point_id: pt.id })
+                  }
+                  className={`h-8 rounded-[2px] border text-[11px] font-mono flex flex-col items-center justify-center leading-none cursor-pointer transition-colors ${
+                    isAct
+                      ? 'bg-[#0696D7] border-[#18A8E8] text-white font-bold'
+                      : isAligned
+                      ? 'bg-[#17281E] border-[#3FB950]/55 text-[#6AD279]'
+                      : pt.captured
+                      ? 'bg-[#1B2832] border-[#265D7A] text-[#58BBE8]'
+                      : 'bg-[#171A1E] border-[#2C313A] text-[#8F99A8] hover:border-[#464F5E]'
+                  }`}
                 >
-                  <Sparkles size={16} />
-                  {activePt?.captured ? 'Re-record & Auto-Align Offset (Space)' : 'Smart Record Offset (Space / Enter)'}
+                  <span>{pt.id}</span>
+                  {pt.captured && (
+                    <span className="text-[8.5px] opacity-85">{pt.residual_error_mm.toFixed(0)}mm</span>
+                  )}
                 </button>
               );
-            })()}
+            })}
+          </div>
+        </SectionPanel>
 
-            {/* Quick Actions Row */}
-            <div style={{ display: 'flex', gap: 6 }}>
-              {activePt?.captured && (
-                <button
-                  onClick={() => handleAutoAlignPoint(activePt?.id)}
-                  title="Recalculate exact offset from previous sample"
-                  style={{
-                    flex: 1,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                    padding: '7px 10px',
-                    backgroundColor: 'rgba(0, 229, 255, 0.08)',
-                    border: '1px solid rgba(0, 229, 255, 0.3)',
-                    borderRadius: 6,
-                    color: 'var(--accent-cyan)',
-                    fontSize: 11,
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <RefreshCw size={12} />
-                  Recalculate Offset
-                </button>
-              )}
+        {/* Active Target Acquisition & Offset Nudge */}
+        {activePoint && (
+          <SectionPanel
+            title={`Node #${activePoint.id}: ${activePoint.name}`}
+            subtitle={`Nominal (${activePoint.target_mm_x.toFixed(0)}, ${activePoint.target_mm_y.toFixed(0)} mm) · H: ${activePoint.dx_mm >= 0 ? '+' : ''}${activePoint.dx_mm}mm  V: ${activePoint.dy_mm >= 0 ? '+' : ''}${activePoint.dy_mm}mm`}
+            rightSlot={
+              <span className={`cad-badge ${activePoint.captured ? 'cad-badge-green' : ''}`}>
+                {activePoint.captured ? `ERR ${activePoint.residual_error_mm}mm` : 'PENDING'}
+              </span>
+            }
+          >
+            {/* Stability + Live Detected Delta */}
+            <div className="cad-inset p-2 space-y-1.5">
+              <div className="flex justify-between text-[11px] font-mono">
+                <span className="text-[#A9B1BC]">HOLD STABILITY: {stab.phase}</span>
+                <span className="text-[#58BBE8]">
+                  {stab.sample_count} samples ({stab.dispersion_mm.toFixed(1)} mm)
+                </span>
+              </div>
+              <div className="h-1.5 bg-[#23272E] rounded-sm overflow-hidden">
+                <div
+                  className="h-full bg-[#3FB950] transition-all duration-100"
+                  style={{ width: `${Math.min(100, (stab.progress || 0) * 100)}%` }}
+                />
+              </div>
+              {(stab.sample_count ?? 0) > 0 || typeof stab.live_touch_norm_x === 'number' ? (
+                <div className="flex justify-between text-[10.5px] font-mono text-[#A9B1BC] pt-1 border-t border-[#23272E]">
+                  <span>Detected Error Vector:</span>
+                  <span className="text-[#E3B341]">
+                    ΔX {(stab.live_offset_dx_mm ?? 0) >= 0 ? '+' : ''}{(stab.live_offset_dx_mm ?? 0).toFixed(1)}mm, ΔY {(stab.live_offset_dy_mm ?? 0) >= 0 ? '+' : ''}{(stab.live_offset_dy_mm ?? 0).toFixed(1)}mm
+                  </span>
+                </div>
+              ) : null}
+            </div>
 
+            {/* Big Smart Record Action */}
+            <div className="grid grid-cols-2 gap-2">
               <button
-                onClick={() => {
-                  const cur = activePt?.id || 1;
-                  const next = cur >= (manualGrid?.total_points || 20) ? 1 : cur + 1;
-                  onSendCommand({ action: 'manual_grid_select_point', point_id: next });
-                }}
-                style={{
-                  flex: 1,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 6,
-                  padding: '7px 10px',
-                  backgroundColor: 'rgba(255, 255, 255, 0.06)',
-                  border: '1px solid var(--border-subtle)',
-                  borderRadius: 6,
-                  color: '#fff',
-                  fontSize: 11,
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
+                type="button"
+                disabled={!canRecordNow}
+                onClick={() => handleSmartRecord(activePoint.id, Boolean(mg.auto_advance))}
+                className={`cad-btn ${canRecordNow ? 'cad-btn-success' : ''}`}
+                title="Measure touched spot and compute exact compensating offset (Space / Enter)"
               >
-                Next Point (Enter)
-                <ArrowRight size={13} />
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Smart Record (Space)</span>
+              </button>
+              <button
+                type="button"
+                disabled={!activePoint.captured}
+                onClick={() => {
+                  onSendCommand({ action: 'manual_grid_auto_align', point_id: activePoint.id });
+                  playSuccessChime();
+                }}
+                className="cad-btn"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>Re-Center Sample</span>
               </button>
             </div>
 
-            {/* Smart Automation Toggles Box */}
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                padding: '10px 12px',
-                backgroundColor: 'rgba(255, 255, 255, 0.02)',
-                border: '1px solid var(--border-subtle)',
-                borderRadius: 6,
-                marginTop: 2,
+            {/* Manual Millimeter Entry */}
+            <div className="grid grid-cols-2 gap-2">
+              <NumericField
+                label="Offset X (Horiz)"
+                unit="mm"
+                value={activePoint.dx_mm}
+                min={-300}
+                max={300}
+                step={0.5}
+                decimals={1}
+                onCommit={(v) =>
+                  onSendCommand({
+                    action: 'manual_grid_set_offset',
+                    point_id: activePoint.id,
+                    dx_mm: v,
+                    dy_mm: activePoint.dy_mm,
+                  })
+                }
+              />
+              <NumericField
+                label="Offset Y (Vert)"
+                unit="mm"
+                value={activePoint.dy_mm}
+                min={-300}
+                max={300}
+                step={0.5}
+                decimals={1}
+                onCommit={(v) =>
+                  onSendCommand({
+                    action: 'manual_grid_set_offset',
+                    point_id: activePoint.id,
+                    dx_mm: activePoint.dx_mm,
+                    dy_mm: v,
+                  })
+                }
+              />
+            </div>
+
+            {/* Directional Nudge D-Pad */}
+            <div className="cad-inset p-2 flex items-center justify-between gap-2.5">
+              <div className="grid grid-cols-3 gap-1 w-28 shrink-0">
+                <div />
+                <button type="button" onClick={() => nudge(0, stepMm)} className="cad-btn p-0" title="+Y Up">
+                  <ArrowUp className="w-3.5 h-3.5" />
+                </button>
+                <div />
+                <button type="button" onClick={() => nudge(-stepMm, 0)} className="cad-btn p-0" title="-X Left">
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSendCommand({ action: 'manual_grid_reset_point', point_id: activePoint.id })
+                  }
+                  className="cad-btn p-0 text-[10px] font-mono"
+                  title="Zero Node Offset (R)"
+                >
+                  0
+                </button>
+                <button type="button" onClick={() => nudge(stepMm, 0)} className="cad-btn p-0" title="+X Right">
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+                <div />
+                <button type="button" onClick={() => nudge(0, -stepMm)} className="cad-btn p-0" title="-Y Down">
+                  <ArrowDown className="w-3.5 h-3.5" />
+                </button>
+                <div />
+              </div>
+
+              <div className="flex-1 space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => setUseCoarseStep((v) => !v)}
+                  className={`cad-btn h-6 w-full text-[10.5px] font-mono ${
+                    useCoarseStep ? 'cad-btn-warning' : 'cad-btn-primary'
+                  }`}
+                >
+                  Step: {useCoarseStep ? `Coarse (${mg.step_coarse_mm}mm)` : `Fine (${mg.step_fine_mm}mm)`}
+                </button>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <NumericField
+                    specKey="manual_grid.step_mm"
+                    label="Fine"
+                    unit="mm"
+                    value={mg.step_fine_mm}
+                    min={0.5}
+                    max={25}
+                    step={0.5}
+                    decimals={1}
+                    onCommit={(v) =>
+                      onSendCommand({ action: 'manual_grid_set_steps', step_fine_mm: v })
+                    }
+                  />
+                  <NumericField
+                    specKey="manual_grid.step_mm"
+                    label="Coarse"
+                    unit="mm"
+                    value={mg.step_coarse_mm}
+                    min={1}
+                    max={100}
+                    step={1}
+                    decimals={0}
+                    onCommit={(v) =>
+                      onSendCommand({ action: 'manual_grid_set_steps', step_coarse_mm: v })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          </SectionPanel>
+        )}
+
+        <SectionPanel title="Smart Automation & Batch Operations">
+          <div className="space-y-1.5">
+            <ToggleField
+              specKey="manual_grid.auto_record"
+              checked={mg.auto_record_on_stable}
+              onChange={(v) =>
+                onSendCommand({ action: 'manual_grid_configure_smart', auto_record_on_stable: v })
+              }
+            />
+            <ToggleField
+              specKey="manual_grid.auto_advance"
+              checked={mg.auto_advance}
+              onChange={(v) =>
+                onSendCommand({ action: 'manual_grid_configure_smart', auto_advance: v })
+              }
+            />
+            <ToggleField
+              specKey="manual_grid.auto_select_nearest"
+              checked={mg.auto_select_nearest}
+              onChange={(v) =>
+                onSendCommand({ action: 'manual_grid_configure_smart', auto_select_nearest: v })
+              }
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 pt-1 border-t border-[#2C313A]">
+            <button
+              type="button"
+              onClick={() => {
+                onSendCommand({ action: 'manual_grid_auto_align_all' });
+                playSuccessChime();
               }}
+              className="cad-btn"
             >
-              <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-secondary)', marginBottom: 2 }}>
-                Smart Options:
-              </div>
-
-              {/* Toggle 1: Auto-Record on Stability */}
-              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', fontSize: 11, color: '#fff' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Zap size={13} color={autoRecordOnStable ? '#10b981' : 'var(--text-tertiary)'} />
-                  <span>Auto-record upon stability (no click)</span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={autoRecordOnStable}
-                  onChange={(e) => handleToggleSmartSetting('auto_record_on_stable', e.target.checked)}
-                  style={{ cursor: 'pointer', accentColor: '#10b981' }}
-                />
-              </label>
-
-              {/* Toggle 2: Auto-Select Nearest Target */}
-              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', fontSize: 11, color: '#fff' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Compass size={13} color={autoSelectNearest ? 'var(--accent-cyan)' : 'var(--text-tertiary)'} />
-                  <span>Auto-detect nearest target point</span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={autoSelectNearest}
-                  onChange={(e) => handleToggleSmartSetting('auto_select_nearest', e.target.checked)}
-                  style={{ cursor: 'pointer', accentColor: 'var(--accent-cyan)' }}
-                />
-              </label>
-
-              {/* Toggle 3: Auto-Advance */}
-              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', fontSize: 11, color: '#fff' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <ArrowRight size={13} color={autoAdvance ? '#a855f7' : 'var(--text-tertiary)'} />
-                  <span>Auto-advance to next point after record</span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={autoAdvance}
-                  onChange={(e) => handleToggleSmartSetting('auto_advance', e.target.checked)}
-                  style={{ cursor: 'pointer', accentColor: '#a855f7' }}
-                />
-              </label>
-            </div>
-          </div>
-
-          {/* Card 2: Manual Micro-Adjustment (Collapsible Accordion) */}
-          <div
-            style={{
-              padding: 12,
-              backgroundColor: 'var(--bg-surface)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 8,
-              fontSize: 11,
-              color: 'var(--text-secondary)',
-            }}
-          >
-            <div
-              onClick={() => setShowManualDpad(!showManualDpad)}
-              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', fontWeight: 600, color: '#fff' }}
+              <Zap className="w-3.5 h-3.5" />
+              <span>Auto-Align All</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSendCommand({ action: 'manual_grid_reset_all' })}
+              className="cad-btn cad-btn-danger"
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Sliders size={14} color="var(--accent-cyan)" />
-                Manual Micro-Adjustment (Optional)
-              </div>
-              <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>{showManualDpad ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</span>
-            </div>
-
-            {showManualDpad && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 12 }}>
-                <p style={{ fontSize: 10, color: 'var(--text-tertiary)', margin: 0, lineHeight: 1.4 }}>
-                  The system has automatically aligned the offset. For millimeter-level micro-adjustments, you can use the arrow keys or buttons below:
-                </p>
-
-                {/* D-Pad Buttons */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6, margin: '4px auto', width: 160 }}>
-                  <div />
-                  <button
-                    onClick={() => onSendCommand({ action: 'manual_grid_adjust_offset', point_id: activePt?.id, delta_x_mm: 0.0, delta_y_mm: fineStep })}
-                    style={{ height: 38, backgroundColor: 'var(--bg-base)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
-                    title="Up (Up Arrow)"
-                  >
-                    <ArrowUp size={16} />
-                  </button>
-                  <div />
-                  <button
-                    onClick={() => onSendCommand({ action: 'manual_grid_adjust_offset', point_id: activePt?.id, delta_x_mm: -fineStep, delta_y_mm: 0.0 })}
-                    style={{ height: 38, backgroundColor: 'var(--bg-base)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
-                    title="Left (Left Arrow)"
-                  >
-                    <ArrowLeft size={16} />
-                  </button>
-                  <button
-                    onClick={() => onSendCommand({ action: 'manual_grid_reset_point', point_id: activePt?.id })}
-                    style={{ height: 38, backgroundColor: 'rgba(255, 255, 255, 0.04)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: 'var(--text-tertiary)', fontSize: 10, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
-                    title="Reset (0,0)"
-                  >
-                    0,0
-                  </button>
-                  <button
-                    onClick={() => onSendCommand({ action: 'manual_grid_adjust_offset', point_id: activePt?.id, delta_x_mm: fineStep, delta_y_mm: 0.0 })}
-                    style={{ height: 38, backgroundColor: 'var(--bg-base)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
-                    title="Right (Right Arrow)"
-                  >
-                    <ArrowRight size={16} />
-                  </button>
-                  <div />
-                  <button
-                    onClick={() => onSendCommand({ action: 'manual_grid_adjust_offset', point_id: activePt?.id, delta_x_mm: 0.0, delta_y_mm: -fineStep })}
-                    style={{ height: 38, backgroundColor: 'var(--bg-base)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
-                    title="Down (Down Arrow)"
-                  >
-                    <ArrowDown size={16} />
-                  </button>
-                  <div />
-                </div>
-
-                {/* Step Size Configuration */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 2 }}>
-                  <div>
-                    <label style={{ fontSize: 10, color: 'var(--text-secondary)', display: 'block', marginBottom: 2 }}>
-                      Normal Step (Arrow)
-                    </label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                      <input
-                        type="number"
-                        min="0.1"
-                        max="20"
-                        step="0.5"
-                        value={fineStep}
-                        onChange={(e) => handleStepChange(parseFloat(e.target.value) || 1.0, coarseStep)}
-                        style={{
-                          width: '100%',
-                          padding: '4px 6px',
-                          backgroundColor: 'var(--bg-base)',
-                          border: '1px solid var(--border-subtle)',
-                          borderRadius: 4,
-                          color: '#fff',
-                          fontSize: 11,
-                          fontWeight: 600,
-                        }}
-                      />
-                      <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>mm</span>
-                    </div>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 10, color: 'var(--text-secondary)', display: 'block', marginBottom: 2 }}>
-                      Coarse Step (Shift+Arrow)
-                    </label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                      <input
-                        type="number"
-                        min="1"
-                        max="100"
-                        step="1"
-                        value={coarseStep}
-                        onChange={(e) => handleStepChange(fineStep, parseFloat(e.target.value) || 10.0)}
-                        style={{
-                          width: '100%',
-                          padding: '4px 6px',
-                          backgroundColor: 'var(--bg-base)',
-                          border: '1px solid var(--border-subtle)',
-                          borderRadius: 4,
-                          color: '#fff',
-                          fontSize: 11,
-                          fontWeight: 600,
-                        }}
-                      />
-                      <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>mm</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset All 20</span>
+            </button>
           </div>
-
-          {/* Quick Help / Shortcuts Accordion */}
-          <div
-            style={{
-              padding: 12,
-              backgroundColor: 'var(--bg-surface)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 8,
-              fontSize: 11,
-              color: 'var(--text-secondary)',
-            }}
-          >
-            <div
-              onClick={() => setShowHelp(!showHelp)}
-              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', fontWeight: 600, color: '#fff' }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <HelpCircle size={14} color="var(--accent-cyan)" />
-                Keyboard Shortcuts & Workflow Guide
-              </div>
-              <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>{showHelp ? 'Hide ▲' : 'Show ▼'}</span>
-            </div>
-            {showHelp && (
-              <ul style={{ margin: '8px 0 0 0', paddingLeft: 18, paddingRight: 0, lineHeight: 1.6, fontSize: 11 }}>
-                <li><b>🎯 Space / Smart Record:</b> Instantly record active point offset and zero residual error without manual tuning</li>
-                <li><b>⏩ Enter Key:</b> Smart record offset and jump automatically to the next point</li>
-                <li><b>⚡ Auto-Record on Stability:</b> When enabled, hold your touch steady on any point for 0.8s to capture automatically</li>
-                <li><b>🧭 Auto-Detect Nearest Point:</b> Touching near any point on the wall selects that target point</li>
-                <li><b>Click Canvas Target Point:</b> Clicking on the active target triggers smart record</li>
-                <li><b>Arrow Keys (Optional):</b> Millimeter manual offset fine-tuning</li>
-                <li><b>Tab / Shift+Tab:</b> Cycle through all 20 target points</li>
-              </ul>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Bottom Grid Overview Matrix (20 Targets Summary Table) */}
-      <div
-        style={{
-          padding: 16,
-          backgroundColor: 'var(--bg-surface)',
-          border: '1px solid var(--border-subtle)',
-          borderRadius: 8,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-          <h3 style={{ fontSize: 13, fontWeight: 700, color: '#fff', margin: 0 }}>
-            20-Point Grid Layout (5 Columns × 4 Rows)
-          </h3>
-          <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-            Aligned: {points.filter((p) => p.captured && (p.residual_error_mm ?? 0) <= 1.0).length} of 20 points | Adjusted: {points.filter((p) => Math.abs(p.dx_mm) > 0.05 || Math.abs(p.dy_mm) > 0.05).length} of 20
-          </span>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 8 }}>
-          {points.map((p) => {
-            const isSel = p.id === activePt?.id;
-            const hasOff = Math.abs(p.dx_mm) > 0.05 || Math.abs(p.dy_mm) > 0.05;
-            const isAligned = p.captured && (p.residual_error_mm ?? 0) <= 1.0;
-            return (
-              <div
-                key={p.id}
-                onClick={() => onSendCommand({ action: 'manual_grid_select_point', point_id: p.id })}
-                style={{
-                  padding: '8px 10px',
-                  backgroundColor: isSel ? 'rgba(0, 229, 255, 0.12)' : 'var(--bg-base)',
-                  border: `1px solid ${isSel ? 'var(--accent-cyan)' : isAligned ? '#10b981' : hasOff ? '#2dd4bf' : 'var(--border-subtle)'}`,
-                  borderRadius: 6,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  transition: 'all 0.15s ease',
-                }}
-              >
-                <div>
-                  <div style={{ fontSize: 11, fontWeight: isSel ? 700 : 600, color: isSel ? '#00e5ff' : '#fff' }}>
-                    {p.name}
-                  </div>
-                  <div style={{ fontSize: 10, color: isAligned ? '#10b981' : hasOff ? '#2dd4bf' : 'var(--text-tertiary)', fontFamily: 'monospace', marginTop: 2 }}>
-                    {hasOff ? `dx:${p.dx_mm >= 0 ? '+' : ''}${p.dx_mm.toFixed(0)} dy:${p.dy_mm >= 0 ? '+' : ''}${p.dy_mm.toFixed(0)}` : 'Zero offset'}
-                  </div>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                  {p.captured && (
-                    <span
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 700,
-                        color: isAligned ? '#10b981' : '#f59e0b',
-                        backgroundColor: isAligned ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)',
-                        padding: '1px 5px',
-                        borderRadius: 3,
-                      }}
-                      title={isAligned ? 'Aligned (0 mm residual error)' : 'Captured'}
-                    >
-                      {isAligned ? '✓ 0mm' : '✓'}
-                    </span>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        </SectionPanel>
       </div>
     </div>
   );

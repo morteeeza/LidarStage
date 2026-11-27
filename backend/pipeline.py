@@ -38,7 +38,7 @@ from backend.background import BackgroundModel
 logger = logging.getLogger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class StagePoint:
     # Sensor-local coordinate space (meters, optical center origin)
     raw_x: float
@@ -169,6 +169,9 @@ class StagePipeline:
 
         # 2. Tier 4: Check if homography is present
         self.has_homography = False
+        self.h00, self.h01, self.h02 = 1.0, 0.0, 0.0
+        self.h10, self.h11, self.h12 = 0.0, 1.0, 0.0
+        self.h20, self.h21, self.h22 = 0.0, 0.0, 1.0
         if self.cal.homography_matrix and len(self.cal.homography_matrix) == 9:
             self.h00, self.h01, self.h02 = self.cal.homography_matrix[0:3]
             self.h10, self.h11, self.h12 = self.cal.homography_matrix[3:6]
@@ -248,6 +251,31 @@ class StagePipeline:
             self.zone_w = max(0.001, 2.0 * r)
             self.zone_h = max(0.001, 2.0 * r)
 
+    def project_stage_to_pre_manual_norm(self, stage_x: float, stage_y: float) -> Tuple[float, float]:
+        """Projects stage coordinates (meters) to base normalized [0, 1] before ManualGrid offsets."""
+        if self.has_homography:
+            w = self.h20 * stage_x + self.h21 * stage_y + self.h22
+            if w > 1e-7:
+                u = (self.h00 * stage_x + self.h01 * stage_y + self.h02) / w
+                v = (self.h10 * stage_x + self.h11 * stage_y + self.h12) / w
+                if self.local_warp is not None and self.local_warp.points:
+                    u, v = self.local_warp.apply(u, v)
+            else:
+                u, v = 0.5, 0.5
+        else:
+            if self.cal.zone_shape == "RECTANGLE":
+                min_zx = min(self.cal.rect_min_x, self.cal.rect_max_x)
+                max_zy = max(self.cal.rect_min_y, self.cal.rect_max_y)
+                u = (stage_x - min_zx) / max(0.001, self.zone_w)
+                v = (max_zy - stage_y) / max(0.001, self.zone_h)
+            else:
+                r = max(0.001, self.cal.circle_radius)
+                u = (stage_x - (self.cal.circle_center_x - r)) / (2.0 * r)
+                v = ((self.cal.circle_center_y + r) - stage_y) / (2.0 * r)
+        nx = 0.0 if u < 0.0 else (1.0 if u > 1.0 else float(u))
+        ny = 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+        return nx, ny
+
     def process_frame(
         self,
         raw_points: List[RawPoint],
@@ -262,18 +290,32 @@ class StagePipeline:
         Strictly enforces the interaction zone geometry for noise and obstacle rejection.
         """
         stage_points: List[StagePoint] = []
-        now_t = arrival_mono if arrival_mono is not None else time.monotonic()
+        now_t = arrival_mono if arrival_mono is not None else time.perf_counter()
 
         min_dist_mm = int(self.flt.min_distance_m * 1000)
         max_dist_mm = int(self.flt.max_distance_m * 1000)
         min_int = self.flt.min_intensity
+        near_noise = getattr(self.flt, "near_noise_filter", True)
+        use_roi = getattr(self.flt, "enable_angular_roi", False)
+        amin = getattr(self.flt, "angle_min_deg", 0.0) % 360.0
+        amax = getattr(self.flt, "angle_max_deg", 360.0) % 360.0
+        use_cont = getattr(self.flt, "enable_distance_continuity_filter", False)
+        max_jump = getattr(self.flt, "max_distance_jump_m", 0.5)
+
+        sm = self.sensor_master
+        range_scale_val = getattr(sm, "range_scale_factor", 1.0)
+        ang_offset = getattr(sm, "angle_offset_deg", 0.0)
+        is_ccw = getattr(sm, "scan_direction", "CLOCKWISE").upper() == "COUNTER_CLOCKWISE"
+        flip_x = getattr(sm, "flip_x", False)
+        flip_y = getattr(sm, "flip_y", False)
+        deg2rad = math.pi / 180.0
 
         # Check if background model is currently capturing
         if self.background_model and self.background_model.is_capturing:
             raw_polar = []
             for pt in raw_points:
                 if pt.distance > 0:
-                    dist_m, cal_angle = self.sensor_master.apply_polar(pt.distance, pt.angle)
+                    dist_m, cal_angle = sm.apply_polar(pt.distance, pt.angle)
                     raw_polar.append((dist_m, cal_angle, pt.intensity))
             self.background_model.feed_scan(raw_polar)
 
@@ -281,91 +323,109 @@ class StagePipeline:
         max_zx = max(self.cal.rect_min_x, self.cal.rect_max_x)
         min_zy = min(self.cal.rect_min_y, self.cal.rect_max_y)
         max_zy = max(self.cal.rect_min_y, self.cal.rect_max_y)
+        is_rect = (self.cal.zone_shape == "RECTANGLE")
         circle_cx = self.cal.circle_center_x
         circle_cy = self.cal.circle_center_y
-        circle_r_sq = max(0.001, self.cal.circle_radius) ** 2
+        circle_r = self.cal.circle_radius
+        circle_r_sq = max(0.001, circle_r) ** 2
 
         use_homography = self.has_homography and not is_calibrating
+        bg_model = self.background_model if (self.background_model and self.background_model.is_calibrated) else None
+        local_warp = self.local_warp
+        manual_grid_active = (
+            self.manual_grid is not None
+            and getattr(self.manual_grid, "is_active_for_pipeline", lambda: False)()
+        )
+        manual_apply = (
+            getattr(self.manual_grid, "apply_fast", None) or getattr(self.manual_grid, "apply", None)
+        ) if (manual_grid_active and not is_calibrating) else None
 
-        stats = {
-            "raw_count": len(raw_points),
-            "rejected_invalid": 0,
-            "rejected_distance": 0,
-            "rejected_intensity": 0,
-            "rejected_near_noise": 0,
-            "rejected_angular_roi": 0,
-            "rejected_continuity": 0,
-            "rejected_background": 0,
-            "rejected_outside_zone": 0,
-            "valid_count": 0,
-        }
+        rej_invalid = 0
+        rej_distance = 0
+        rej_intensity = 0
+        rej_near_noise = 0
+        rej_angular_roi = 0
+        rej_continuity = 0
+        rej_background = 0
+        rej_outside_zone = 0
+        valid_count = 0
 
         cal_off_x_norm = getattr(self.cal, "calibration_offset_x_mm", 0.0) / self.disp_w_mm
         cal_off_y_norm = getattr(self.cal, "calibration_offset_y_mm", 0.0) / self.disp_h_mm
+        has_cal_offset = (cal_off_x_norm != 0.0 or cal_off_y_norm != 0.0)
 
         last_valid_dist_m: Optional[float] = None
+        h00, h01, h02 = self.h00, self.h01, self.h02
+        h10, h11, h12 = self.h10, self.h11, self.h12
+        h20, h21, h22 = self.h20, self.h21, self.h22
+        r00, r01, r10, r11, r20, r21 = self.r00, self.r01, self.r10, self.r11, self.r20, self.r21
+        mx, my, mz = self.sensor_mount_x, self.sensor_mount_y, self.sensor_mount_z
+        flat_z = (r20 == 0.0 and r21 == 0.0)
+        disp_w_mm, disp_h_mm = self.disp_w_mm, self.disp_h_mm
+        res_wm1, res_hm1 = max(1, self.res_w - 1), max(1, self.res_h - 1)
+        zone_w, zone_h = self.zone_w, self.zone_h
+        fallback_x0 = circle_cx - circle_r
+        fallback_y0 = circle_cy + circle_r
+        inv_zone_w = 1.0 / zone_w
+        inv_zone_h = 1.0 / zone_h
+        mm_to_m_scale = 0.001 * range_scale_val
+
+        append_pt = stage_points.append
+        cos_fn, sin_fn = math.cos, math.sin
 
         for pt in raw_points:
-            # ----------------------------------------------------------------
-            # Tier 1: Raw Polar Filter
-            # ----------------------------------------------------------------
-            if pt.distance <= 0:
-                stats["rejected_invalid"] += 1
+            d_mm = pt.distance
+            if d_mm <= 0:
+                rej_invalid += 1
                 continue
-            if pt.distance < min_dist_mm or pt.distance > max_dist_mm:
-                stats["rejected_distance"] += 1
+            if d_mm < min_dist_mm or d_mm > max_dist_mm:
+                rej_distance += 1
                 continue
             if pt.intensity < min_int:
-                stats["rejected_intensity"] += 1
+                rej_intensity += 1
                 continue
-            if getattr(self.flt, "near_noise_filter", True) and pt.distance < 30:
-                stats["rejected_near_noise"] += 1
+            if near_noise and d_mm < 30:
+                rej_near_noise += 1
                 continue
 
-            # Optional Angular ROI filtering
-            if getattr(self.flt, "enable_angular_roi", False):
-                amin = getattr(self.flt, "angle_min_deg", 0.0) % 360.0
-                amax = getattr(self.flt, "angle_max_deg", 360.0) % 360.0
+            if use_roi:
                 ang = pt.angle % 360.0
                 in_roi = (amin <= ang <= amax) if amin <= amax else (ang >= amin or ang <= amax)
                 if not in_roi:
-                    stats["rejected_angular_roi"] += 1
+                    rej_angular_roi += 1
                     continue
 
-            # ----------------------------------------------------------------
-            # Tier 2: Intrinsic Sensor Master Calibration
-            # ----------------------------------------------------------------
-            dist_m, cal_angle = self.sensor_master.apply_polar(pt.distance, pt.angle)
-            raw_x, raw_y = self.sensor_master.to_cartesian(dist_m, cal_angle)
+            dist_m = d_mm * mm_to_m_scale
+            cal_angle = (pt.angle + ang_offset) % 360.0
+            if is_ccw:
+                cal_angle = (360.0 - cal_angle) % 360.0
+            rad = cal_angle * deg2rad
+            raw_x = dist_m * cos_fn(rad)
+            raw_y = dist_m * sin_fn(rad)
+            if flip_x:
+                raw_x = -raw_x
+            if flip_y:
+                raw_y = -raw_y
 
-            # Optional Distance Continuity Filter
-            if getattr(self.flt, "enable_distance_continuity_filter", False) and last_valid_dist_m is not None:
-                max_jump = getattr(self.flt, "max_distance_jump_m", 0.5)
+            if use_cont and last_valid_dist_m is not None:
                 if abs(dist_m - last_valid_dist_m) > max_jump:
-                    stats["rejected_continuity"] += 1
+                    rej_continuity += 1
                     continue
             last_valid_dist_m = dist_m
 
-            # ----------------------------------------------------------------
-            # Tier 3: Mount Transform -> Physical Stage XYZ (meters)
-            # ----------------------------------------------------------------
-            stage_x = raw_x * self.r00 + raw_y * self.r01 + self.sensor_mount_x
-            stage_y = raw_x * self.r10 + raw_y * self.r11 + self.sensor_mount_y
-            stage_z = raw_x * self.r20 + raw_y * self.r21 + self.sensor_mount_z
+            stage_x = raw_x * r00 + raw_y * r01 + mx
+            stage_y = raw_x * r10 + raw_y * r11 + my
+            stage_z = mz if flat_z else (raw_x * r20 + raw_y * r21 + mz)
 
-            # Check static background model
-            is_bg = False
-            if self.background_model and self.background_model.is_calibrated:
-                is_bg = self.background_model.is_static(dist_m, cal_angle)
-            if is_bg:
-                stats["rejected_background"] += 1
+            if bg_model is not None and bg_model.is_static(dist_m, cal_angle):
+                rej_background += 1
                 if drop_background and not is_calibrating:
                     continue
+                is_bg = True
+            else:
+                is_bg = False
 
-            # ----------------------------------------------------------------
-            # Precision Interaction Zone Geometric Evaluation (Zero-Feather)
-            # ----------------------------------------------------------------
-            if self.cal.zone_shape == "RECTANGLE":
+            if is_rect:
                 in_physical_zone = (min_zx <= stage_x <= max_zx and min_zy <= stage_y <= max_zy)
             else:
                 dx = stage_x - circle_cx
@@ -373,100 +433,82 @@ class StagePipeline:
                 in_physical_zone = ((dx * dx + dy * dy) <= circle_r_sq)
 
             if not in_physical_zone:
-                stats["rejected_outside_zone"] += 1
+                rej_outside_zone += 1
 
-            # ----------------------------------------------------------------
-            # Tier 4: Homography & Projection -> Normalized [0..1], mm, Pixels
-            # ----------------------------------------------------------------
             inside = in_physical_zone
-            norm_x = 0.5
-            norm_y = 0.5
-
             if use_homography:
-                # Direct projective mapping from Stage XY (meters) to Normalized [0..1]
-                w = self.h20 * stage_x + self.h21 * stage_y + self.h22
-                if abs(w) > 1e-7 and w > 0:
-                    u = (self.h00 * stage_x + self.h01 * stage_y + self.h02) / w
-                    v = (self.h10 * stage_x + self.h11 * stage_y + self.h12) / w
-
-                    # Apply optional local grid warp residual
-                    if self.local_warp is not None:
-                        u, v = self.local_warp.apply(u, v)
-
+                w = h20 * stage_x + h21 * stage_y + h22
+                if w > 1e-7:
+                    u = (h00 * stage_x + h01 * stage_y + h02) / w
+                    v = (h10 * stage_x + h11 * stage_y + h12) / w
+                    if local_warp is not None:
+                        u, v = local_warp.apply(u, v)
                     pre_u, pre_v = u, v
-
-                    # Apply continuous manual precision grid correction
-                    if self.manual_grid is not None and getattr(self.manual_grid, "is_active_for_pipeline", lambda: False)():
-                        u, v = self.manual_grid.apply(u, v, self.disp_w_mm, self.disp_h_mm)
-
-                    # Apply explicit physical calibration offsets if present
-                    u += cal_off_x_norm
-                    v += cal_off_y_norm
-
-                    norm_x = max(0.0, min(1.0, u))
-                    norm_y = max(0.0, min(1.0, v))
-                    pre_manual_norm_x = max(0.0, min(1.0, pre_u))
-                    pre_manual_norm_y = max(0.0, min(1.0, pre_v))
+                    if manual_apply is not None:
+                        u, v = manual_apply(u, v, disp_w_mm, disp_h_mm)
+                    if has_cal_offset:
+                        u += cal_off_x_norm
+                        v += cal_off_y_norm
+                    norm_x = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
+                    norm_y = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+                    if manual_apply is not None or has_cal_offset:
+                        pre_manual_norm_x = 0.0 if pre_u < 0.0 else (1.0 if pre_u > 1.0 else pre_u)
+                        pre_manual_norm_y = 0.0 if pre_v < 0.0 else (1.0 if pre_v > 1.0 else pre_v)
+                    else:
+                        pre_manual_norm_x = norm_x
+                        pre_manual_norm_y = norm_y
                 else:
                     norm_x = 0.5
                     norm_y = 0.5
                     pre_manual_norm_x = 0.5
                     pre_manual_norm_y = 0.5
             else:
-                # Fallback to display surface / zone when uncalibrated or calibrating
-                inside = in_physical_zone
-                if self.cal.zone_shape == "RECTANGLE":
-                    u = (stage_x - min_zx) / self.zone_w
-                    v = (max_zy - stage_y) / self.zone_h
+                if is_rect:
+                    u = (stage_x - min_zx) * inv_zone_w
+                    v = (max_zy - stage_y) * inv_zone_h
                 else:
-                    u = (stage_x - (circle_cx - self.cal.circle_radius)) / self.zone_w
-                    v = (circle_cy + self.cal.circle_radius - stage_y) / self.zone_h
-
+                    u = (stage_x - fallback_x0) * inv_zone_w
+                    v = (fallback_y0 - stage_y) * inv_zone_h
                 pre_u, pre_v = u, v
-
-                if not is_calibrating and self.manual_grid is not None and getattr(self.manual_grid, "is_active_for_pipeline", lambda: False)():
-                    u, v = self.manual_grid.apply(u, v, self.disp_w_mm, self.disp_h_mm)
-
-                u += cal_off_x_norm
-                v += cal_off_y_norm
-
-                norm_x = max(0.0, min(1.0, u))
-                norm_y = max(0.0, min(1.0, v))
-                pre_manual_norm_x = max(0.0, min(1.0, pre_u))
-                pre_manual_norm_y = max(0.0, min(1.0, pre_v))
+                if manual_apply is not None:
+                    u, v = manual_apply(u, v, disp_w_mm, disp_h_mm)
+                if has_cal_offset:
+                    u += cal_off_x_norm
+                    v += cal_off_y_norm
+                norm_x = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
+                norm_y = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+                if manual_apply is not None or has_cal_offset:
+                    pre_manual_norm_x = 0.0 if pre_u < 0.0 else (1.0 if pre_u > 1.0 else pre_u)
+                    pre_manual_norm_y = 0.0 if pre_v < 0.0 else (1.0 if pre_v > 1.0 else pre_v)
+                else:
+                    pre_manual_norm_x = norm_x
+                    pre_manual_norm_y = norm_y
 
             if inside and not is_bg:
-                stats["valid_count"] += 1
+                valid_count += 1
 
-            # Wall physical mm & screen pixel coordinates
-            mm_x = round(norm_x * self.disp_w_mm, 2)
-            mm_y = round(norm_y * self.disp_h_mm, 2)
-            px_x = int(round(norm_x * (self.res_w - 1)))
-            px_y = int(round(norm_y * (self.res_h - 1)))
+            mm_x = norm_x * disp_w_mm
+            mm_y = norm_y * disp_h_mm
+            px_x = int(norm_x * res_wm1 + 0.5)
+            px_y = int(norm_y * res_hm1 + 0.5)
 
-            stage_points.append(StagePoint(
-                raw_x=round(raw_x, 4),
-                raw_y=round(raw_y, 4),
-                x=round(stage_x, 4),
-                y=round(stage_y, 4),
-                stage_x=round(stage_x, 4),
-                stage_y=round(stage_y, 4),
-                norm_x=round(norm_x, 4),
-                norm_y=round(norm_y, 4),
-                mm_x=mm_x,
-                mm_y=mm_y,
-                pixel_x=px_x,
-                pixel_y=px_y,
-                angle_deg=pt.angle,
-                distance_m=round(dist_m, 4),
-                intensity=pt.intensity,
-                inside_zone=inside,
-                is_background=is_bg,
-                z=round(stage_z, 4),
-                timestamp=now_t,
-                pre_manual_norm_x=round(pre_manual_norm_x, 4),
-                pre_manual_norm_y=round(pre_manual_norm_y, 4)
+            append_pt(StagePoint(
+                raw_x, raw_y, stage_x, stage_y, norm_x, norm_y,
+                pt.angle, dist_m, pt.intensity, inside,
+                stage_x, stage_y, mm_x, mm_y, px_x, px_y,
+                is_bg, stage_z, now_t, pre_manual_norm_x, pre_manual_norm_y,
             ))
 
-        self.last_filter_stats = stats
+        self.last_filter_stats = {
+            "raw_count": len(raw_points),
+            "rejected_invalid": rej_invalid,
+            "rejected_distance": rej_distance,
+            "rejected_intensity": rej_intensity,
+            "rejected_near_noise": rej_near_noise,
+            "rejected_angular_roi": rej_angular_roi,
+            "rejected_continuity": rej_continuity,
+            "rejected_background": rej_background,
+            "rejected_outside_zone": rej_outside_zone,
+            "valid_count": valid_count,
+        }
         return stage_points

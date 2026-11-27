@@ -1,1728 +1,1226 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { LidarState, CalibrationSessionState, ProfileSummary, AppConfig, MonitorInfo } from '../types';
-import { TargetDisplayRouter } from './TargetDisplayRouter';
 import {
   Crosshair,
+  Play,
+  Square,
   CheckCircle2,
   AlertTriangle,
-  XCircle,
-  RotateCcw,
   Save,
+  Trash2,
   FolderOpen,
-  Sliders,
-  Check,
-  Play,
-  X,
+  RotateCcw,
+  Monitor,
+  SlidersHorizontal,
   Target,
-  FileText,
-  HelpCircle,
-  Award,
-  Sparkles,
-  MousePointer,
-  Grid,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
+import {
+  AppConfig,
+  LidarState,
+  MonitorInfo,
+  ProfileSummary,
+  CalibrationMode,
+} from '../types';
+import { SelectField, ToggleField, SectionPanel } from './ui/Controls';
+import { ParamTooltip } from './ui/Tooltip';
+import { TargetDisplayRouter } from './TargetDisplayRouter';
+import { ManualGridFineTuning } from './ManualGridFineTuning';
 
-interface CalibrationViewProps {
+interface Props {
+  config: AppConfig;
   state: LidarState | null;
-  config: AppConfig | null;
+  monitors: MonitorInfo[];
   profiles: ProfileSummary[];
-  monitors?: MonitorInfo[];
+  profileWarnings: string[];
+  onClearProfileWarnings: () => void;
+  onUpdateConfig: (newConfig: AppConfig) => void;
   onSendCommand: (cmd: Record<string, any>) => void;
-  onUpdateConfig?: (cfg: any) => void;
-  onOpenOutputWindow?: (monitorId?: number) => void;
-  onProceedToManualTuning?: () => void;
 }
 
-export const CalibrationView: React.FC<CalibrationViewProps> = ({
-  state,
+type CalibrateSubView = 'projective' | 'finetune' | 'verify' | 'profiles';
+
+function playTone(freq: number, durationMs = 95, type: OscillatorType = 'sine') {
+  try {
+    const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + durationMs / 1000);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + durationMs / 1000);
+  } catch {
+    // Ignore autoplay blocks
+  }
+}
+
+export const CalibrationView: React.FC<Props> = ({
   config,
+  state,
+  monitors,
   profiles,
-  monitors = [],
-  onSendCommand,
+  profileWarnings,
+  onClearProfileWarnings,
   onUpdateConfig,
-  onOpenOutputWindow,
-  onProceedToManualTuning,
+  onSendCommand,
 }) => {
+  const [subView, setSubView] = useState<CalibrateSubView>('projective');
+  const [calMode, setCalMode] = useState<CalibrationMode>(
+    (config.calibration.calibration_mode as CalibrationMode) || '4_POINT'
+  );
+  const [profileNameInput, setProfileNameInput] = useState(
+    config.calibration.calibration_profile_name || 'Default Setup'
+  );
+  const [showRouterBar, setShowRouterBar] = useState(false);
+
+  const [verifyTarget, setVerifyTarget] = useState<{ nx: number; ny: number }>({
+    nx: 0.5,
+    ny: 0.5,
+  });
+
+  const calCanvasRef = useRef<HTMLCanvasElement>(null);
+  const verifyCanvasRef = useRef<HTMLCanvasElement>(null);
+
   const session = state?.calibration_session;
-  const [selectedMode, setSelectedMode] = useState<string>('9_POINT');
-  const [profileNameInput, setProfileNameInput] = useState<string>('Main LED Wall');
-  const [showSaveModal, setShowSaveModal] = useState<boolean>(false);
-  const [selectedProfileToLoad, setSelectedProfileToLoad] = useState<string>('');
-  const [setupWarnings, setSetupWarnings] = useState<string[]>([]);
-  const [rightTab, setRightTab] = useState<'test' | 'profiles'>('test');
-  const calCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const testCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const lastSessionIdRef = useRef<string | null>(null);
+  const capturedCount = session?.points?.filter((p) => p.captured).length ?? 0;
+  const prevCapturedRef = useRef(0);
+  const prevCompletedRef = useRef(false);
 
-  const dispWidthM = config ? (
-    config.display.unit === 'mm' ? config.display.physical_width / 1000 :
-    config.display.unit === 'cm' ? config.display.physical_width / 100 :
-    config.display.physical_width
-  ) : 0.72;
+  // Guarantee Fine-Tuning Stage Projection turns off whenever switching outside 'finetune'
+  const handleSelectSubView = (nextView: CalibrateSubView) => {
+    if (subView === 'finetune' && nextView !== 'finetune' && state?.manual_grid?.live_test) {
+      onSendCommand({ action: 'manual_grid_toggle_live_test', enabled: false });
+    }
+    setSubView(nextView);
+  };
 
-  const dispHeightM = config ? (
-    config.display.unit === 'mm' ? config.display.physical_height / 1000 :
-    config.display.unit === 'cm' ? config.display.physical_height / 100 :
-    config.display.physical_height
-  ) : 0.40;
-
-  // Keyboard shortcut listener during active calibration
+  // Acoustic confirmation beep on point capture & matrix completion
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+    if (session?.active && capturedCount > prevCapturedRef.current) {
+      playTone(880, 90, 'triangle');
+    }
+    prevCapturedRef.current = capturedCount;
+  }, [capturedCount, session?.active]);
 
-      if (session?.active) {
-        if (e.code === 'Space' || e.key === 'Enter') {
-          e.preventDefault();
+  useEffect(() => {
+    if (session?.completed && !prevCompletedRef.current && session.metrics?.passed) {
+      playTone(1046.5, 160, 'sine');
+    }
+    prevCompletedRef.current = Boolean(session?.completed);
+  }, [session?.completed, session?.metrics?.passed]);
+
+  // Keyboard shortcuts during projective calibration: Space = Capture, Enter = Capture or Compute if all points captured, R/Backspace = Retry, Esc = Cancel
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (subView !== 'projective' || !session?.active) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        onSendCommand({ action: 'cal_feed_point' });
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (session.points && capturedCount >= session.points.length && capturedCount >= 4) {
+          onSendCommand({ action: 'cal_compute' });
+        } else {
           onSendCommand({ action: 'cal_feed_point' });
-        } else if (e.key === 'Backspace' || e.key === 'r' || e.key === 'R') {
-          e.preventDefault();
-          onSendCommand({ action: 'cal_retry_point' });
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          onSendCommand({ action: 'cal_cancel' });
         }
+      } else if (e.key.toLowerCase() === 'r' || e.key === 'Backspace') {
+        e.preventDefault();
+        onSendCommand({ action: 'cal_retry_point', index: session.current_index });
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        onSendCommand({ action: 'cal_cancel' });
       }
     };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [subView, session, capturedCount, onSendCommand]);
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [session?.active, onSendCommand]);
+  const dispW_mm =
+    config.display.unit === 'mm'
+      ? config.display.physical_width
+      : config.display.unit === 'cm'
+      ? config.display.physical_width * 10
+      : config.display.physical_width * 1000;
+  const dispH_mm =
+    config.display.unit === 'mm'
+      ? config.display.physical_height
+      : config.display.unit === 'cm'
+      ? config.display.physical_height * 10
+      : config.display.physical_height * 1000;
+  const dispWidthM = Math.max(0.1, dispW_mm / 1000);
+  const dispHeightM = Math.max(0.1, dispH_mm / 1000);
 
-  // Real-time Canvas Rendering for Target Calibration & Hand Reticle
+  // Rich animated Projective Calibration Canvas (Mount Puck + Point Cloud + Hand Cluster + Recent Samples + Palm + Candidate Tether + Error Vectors)
   useEffect(() => {
-    if (!session?.active) {
-      const canvas = calCanvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-        }
-      }
-      return;
-    }
+    if (subView !== 'projective') return;
+    const canvas = calCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-    if (session?.session_id && session.session_id !== lastSessionIdRef.current) {
-      lastSessionIdRef.current = session.session_id;
-      const canvas = calCanvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-        }
-      }
-    }
-    let animId: number;
-
+    let animId = 0;
     const render = () => {
-      const canvas = calCanvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
       const dpr = window.devicePixelRatio || 1;
       const rect = canvas.getBoundingClientRect();
-      if (canvas.width !== rect.width * dpr || canvas.height !== rect.height * dpr) {
-        canvas.width = rect.width * dpr;
-        canvas.height = rect.height * dpr;
+      const w = Math.max(220, rect.width);
+      const h = Math.max(140, rect.height);
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
       }
 
-      ctx.save();
-      ctx.scale(dpr, dpr);
-
-      const w = rect.width;
-      const h = rect.height;
-
-      // 1. Fill canvas background
-      ctx.fillStyle = '#06080d';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = '#0F1114';
       ctx.fillRect(0, 0, w, h);
 
-      // Display area layout with top margin for LiDAR sensor representation
-      const padX = 30;
-      const padTop = 38;
-      const padBottom = 26;
-      const screenW = w - padX * 2;
-      const screenH = h - padTop - padBottom;
+      const padX = 24;
+      const padTop = 26;
+      const padBottom = 18;
+      const screenW = Math.max(60, w - padX * 2);
+      const screenH = Math.max(40, h - padTop - padBottom);
 
-      // Subtle grid
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
-      const step = 40;
-      for (let x = padX; x <= padX + screenW; x += step) {
-        ctx.beginPath(); ctx.moveTo(x, padTop); ctx.lineTo(x, padTop + screenH); ctx.stroke();
-      }
-      for (let y = padTop; y <= padTop + screenH; y += step) {
-        ctx.beginPath(); ctx.moveTo(padX, y); ctx.lineTo(padX + screenW, y); ctx.stroke();
-      }
-
-      // Draw physical screen boundary
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.05)';
+      // Display frame inside outer workspace margin
+      ctx.fillStyle = 'rgba(6, 150, 215, 0.04)';
       ctx.fillRect(padX, padTop, screenW, screenH);
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#0696D7';
+      ctx.lineWidth = 1.25;
       ctx.strokeRect(padX, padTop, screenW, screenH);
 
-      // Draw screen dimension text
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
-      ctx.font = '10px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(
-        `MONITOR: ${(dispWidthM * 100).toFixed(0)} × ${(dispHeightM * 100).toFixed(0)} cm (${config?.display.resolution_width || 1920}×${config?.display.resolution_height || 1080})`,
-        padX + screenW / 2,
-        padTop - 14
-      );
-
-      // Draw LiDAR Mount Puck Indicator dynamically according to sensor mount position
-      const mountPos = config?.sensor?.mount_position || 'TOP';
-      let puckX = padX + screenW / 2;
-      let puckY = padTop - 18;
-      let puckLabel = `LiDAR Mount (${mountPos})`;
-      let labelAlign: CanvasTextAlign = 'left';
-      let labelX = puckX + 10;
-      let labelY = puckY + 3;
-
-      if (mountPos === 'BOTTOM') {
-        puckX = padX + screenW / 2;
-        puckY = padTop + screenH + 18;
-        labelX = puckX + 10;
-        labelY = puckY + 3;
-      } else if (mountPos === 'LEFT') {
-        puckX = padX - 18;
-        puckY = padTop + screenH / 2;
-        labelAlign = 'center';
-        labelX = puckX;
-        labelY = puckY - 10;
-      } else if (mountPos === 'RIGHT') {
-        puckX = padX + screenW + 18;
-        puckY = padTop + screenH / 2;
-        labelAlign = 'center';
-        labelX = puckX;
-        labelY = puckY - 10;
+      // Subtle quadrant/6x4 reference grid
+      ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+      ctx.lineWidth = 1;
+      for (let i = 1; i < 6; i++) {
+        ctx.beginPath();
+        ctx.moveTo(padX + (screenW * i) / 6, padTop);
+        ctx.lineTo(padX + (screenW * i) / 6, padTop + screenH);
+        ctx.stroke();
+      }
+      for (let j = 1; j < 4; j++) {
+        ctx.beginPath();
+        ctx.moveTo(padX, padTop + (screenH * j) / 4);
+        ctx.lineTo(padX + screenW, padTop + (screenH * j) / 4);
+        ctx.stroke();
       }
 
+      // 1. Sensor Mount Edge Indicator
+      const mountPos = config.sensor.mount_position || 'TOP';
+      let puckX = padX + screenW / 2;
+      let puckY = padTop - 12;
+      if (mountPos === 'BOTTOM') {
+        puckX = padX + screenW / 2;
+        puckY = padTop + screenH + 10;
+      } else if (mountPos === 'LEFT') {
+        puckX = padX - 12;
+        puckY = padTop + screenH / 2;
+      } else if (mountPos === 'RIGHT') {
+        puckX = padX + screenW + 12;
+        puckY = padTop + screenH / 2;
+      } else if (mountPos === 'CENTER') {
+        puckX = padX + screenW / 2;
+        puckY = padTop + screenH / 2;
+      }
+      ctx.fillStyle = '#0696D7';
       ctx.beginPath();
-      ctx.arc(puckX, puckY, 6, 0, Math.PI * 2);
-      ctx.fillStyle = '#00ffaa';
-      ctx.shadowColor = '#00ffaa';
-      ctx.shadowBlur = 8;
+      ctx.arc(puckX, puckY, 4.5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#A9B1BC';
+      ctx.font = '600 9px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(`LIDAR (${mountPos})`, padX, padTop - 7);
 
-      ctx.font = 'bold 9px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#00ffaa';
-      ctx.textAlign = labelAlign;
-      ctx.fillText(puckLabel, labelX, labelY);
-
-      // Draw raw / stage point cloud overlay
+      // 2. Live Stage Point Cloud Projected onto Display Box
       if (state?.points && state.points.length > 0) {
-        for (let i = 0; i < state.points.length; i++) {
-          const pt = state.points[i];
-          const u = (pt[0] + dispWidthM / 2) / dispWidthM;
-          const v = (dispHeightM / 2 - pt[1]) / dispHeightM;
+        for (const pt of state.points) {
+          const sx = Array.isArray(pt) ? pt[0] : pt.x;
+          const sy = Array.isArray(pt) ? pt[1] : pt.y;
+          const u = (sx + dispWidthM / 2) / dispWidthM;
+          const v = (dispHeightM / 2 - sy) / dispHeightM;
           const px = padX + u * screenW;
           const py = padTop + v * screenH;
-          if (px >= padX - 10 && px <= padX + screenW + 10 && py >= padTop - 10 && py <= padTop + screenH + 10) {
-            ctx.beginPath();
-            ctx.arc(px, py, 1.8, 0, Math.PI * 2);
-            ctx.fillStyle = 'rgba(0, 255, 170, 0.45)';
-            ctx.fill();
+          if (px >= padX - 8 && px <= padX + screenW + 8 && py >= padTop - 8 && py <= padTop + screenH + 8) {
+            ctx.fillStyle = 'rgba(106, 210, 121, 0.45)';
+            ctx.fillRect(px - 1.5, py - 1.5, 3, 3);
           }
         }
       }
 
-      // Draw Targets
+      // 3. Calibration Targets
       const now = Date.now() / 1000;
+      const pts = session?.points || [];
+      const activeIdx = session?.current_index ?? 0;
       let activeTargetPx: [number, number] | null = null;
 
-      if (session.points && session.points.length > 0) {
-        session.points.forEach((pt, idx) => {
-          const tx = padX + pt.norm_x * screenW;
-          const ty = padTop + pt.norm_y * screenH;
-          const isActive = idx === session.current_index;
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        const px = padX + p.norm_x * screenW;
+        const py = padTop + p.norm_y * screenH;
+        const isAct = Boolean(session?.active && i === activeIdx);
 
-          if (isActive) {
-            activeTargetPx = [tx, ty];
-            // Pulsing target ring
-            const pulse = (Math.sin(now * 5) + 1) * 0.5;
-            const r = 18 + pulse * 8;
+        if (isAct) {
+          activeTargetPx = [px, py];
+          const pulseR = 16 + ((Math.sin(now * 5) + 1) * 0.5) * 6;
+          ctx.strokeStyle = 'rgba(6, 150, 215, 0.8)';
+          ctx.lineWidth = 1.75;
+          ctx.beginPath();
+          ctx.arc(px, py, pulseR, 0, Math.PI * 2);
+          ctx.stroke();
 
+          ctx.strokeStyle = '#58BBE8';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(px - 13, py);
+          ctx.lineTo(px + 13, py);
+          ctx.moveTo(px, py - 13);
+          ctx.lineTo(px, py + 13);
+          ctx.stroke();
+
+          ctx.fillStyle = '#ECEFF4';
+          ctx.beginPath();
+          ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (session && session.progress > 0) {
             ctx.beginPath();
-            ctx.arc(tx, ty, r, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(0, 255, 170, 0.85)';
-            ctx.lineWidth = 2;
+            ctx.arc(px, py, 22, -Math.PI / 2, -Math.PI / 2 + session.progress * Math.PI * 2);
+            ctx.strokeStyle = '#3FB950';
+            ctx.lineWidth = 3;
             ctx.stroke();
-
-            // Target Crosshairs
-            ctx.beginPath();
-            ctx.moveTo(tx - 14, ty); ctx.lineTo(tx + 14, ty);
-            ctx.moveTo(tx, ty - 14); ctx.lineTo(tx, ty + 14);
-            ctx.strokeStyle = '#00ffaa';
-            ctx.lineWidth = 2;
-            ctx.stroke();
-
-            // Center target dot
-            ctx.beginPath();
-            ctx.arc(tx, ty, 4, 0, Math.PI * 2);
-            ctx.fillStyle = '#ffffff';
-            ctx.fill();
-
-            // Active Target Label Card
-            ctx.fillStyle = '#00ffaa';
-            ctx.font = 'bold 11px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            const labelY = ty > padTop + screenH / 2 ? ty - 22 : ty + 28;
-            ctx.fillText(`Target #${idx + 1}: ${pt.name}`, tx, labelY);
-          } else if (pt.captured) {
-            // Captured target: green check
-            ctx.beginPath();
-            ctx.arc(tx, ty, 9, 0, Math.PI * 2);
-            ctx.fillStyle = '#10b981';
-            ctx.fill();
-
-            ctx.beginPath();
-            ctx.arc(tx, ty, 11, 0, Math.PI * 2);
-            ctx.strokeStyle = '#10b981';
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
-
-            ctx.fillStyle = '#ffffff';
-            ctx.font = 'bold 9px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            ctx.fillText('✓', tx, ty + 3);
-          } else {
-            // Pending target
-            ctx.beginPath();
-            ctx.arc(tx, ty, 7, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
-            ctx.lineWidth = 1;
-            ctx.setLineDash([3, 3]);
-            ctx.stroke();
-            ctx.setLineDash([]);
-
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
-            ctx.font = '9px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            ctx.fillText(`${idx + 1}`, tx, ty + 3);
           }
-        });
+
+          ctx.fillStyle = '#58BBE8';
+          ctx.font = '700 10.5px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          const lblY = py > padTop + screenH / 2 ? py - 24 : py + 28;
+          ctx.fillText(`Target #${p.id}: ${p.name}`, px, lblY);
+        } else if (p.captured) {
+          ctx.fillStyle = p.is_validation ? '#D29922' : '#3FB950';
+          ctx.beginPath();
+          ctx.arc(px, py, 8, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = '#111316';
+          ctx.font = '700 9.5px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('✓', px, py);
+
+          if (p.physical_error_mm > 0.1) {
+            ctx.fillStyle = '#A9B1BC';
+            ctx.font = '500 8.5px "JetBrains Mono", monospace';
+            ctx.textBaseline = 'top';
+            ctx.fillText(`${p.physical_error_mm.toFixed(1)}mm`, px, py + 11);
+          }
+        } else {
+          ctx.strokeStyle = p.is_validation ? 'rgba(210,153,34,0.5)' : 'rgba(255,255,255,0.28)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.arc(px, py, 7, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = '#8F99A8';
+          ctx.font = '600 9px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(p.is_validation ? `V${p.id}` : String(p.id), px, py);
+        }
       }
 
-      // Draw Aggregated Hand Cluster Points (Multi-finger aggregation)
-      const handPoints = session.hand_cluster_points || state?.hand_observation?.projected_points || (state?.hand_observation?.merged_points?.map(p => [p[0], p[1]]));
-      if (handPoints && handPoints.length > 0) {
-        ctx.fillStyle = 'rgba(236, 72, 153, 0.75)'; // vibrant fuchsia for hand cluster points
-        for (const hp of handPoints) {
+      // 4. Aggregated Hand Cluster Points & Recent Stability Samples
+      const handPts =
+        session?.hand_cluster_points?.length
+          ? session.hand_cluster_points
+          : state?.hand_observation?.projected_points ||
+            state?.hand_observation?.merged_points?.map((mp) => [mp[0], mp[1]]) ||
+            [];
+      if (handPts.length > 0) {
+        ctx.fillStyle = 'rgba(229, 83, 75, 0.7)';
+        for (const hp of handPts) {
           const hu = Math.max(0, Math.min(1, (hp[0] + dispWidthM / 2) / dispWidthM));
           const hv = Math.max(0, Math.min(1, (dispHeightM / 2 - hp[1]) / dispHeightM));
-          const hpx = padX + hu * screenW;
-          const hpy = padTop + hv * screenH;
           ctx.beginPath();
-          ctx.arc(hpx, hpy, 3.2, 0, Math.PI * 2);
+          ctx.arc(padX + hu * screenW, padTop + hv * screenH, 2.8, 0, Math.PI * 2);
           ctx.fill();
         }
       }
 
-      // Draw Multi-Frame Sample Cloud around active target / hand
-      if (session.recent_samples && session.recent_samples.length > 0) {
-        ctx.fillStyle = session.phase === 'STABLE_LOCKED' ? 'rgba(0, 255, 170, 0.65)' : 'rgba(56, 189, 248, 0.55)';
+      if (session?.recent_samples && session.recent_samples.length > 0) {
+        ctx.fillStyle =
+          session.phase === 'STABLE_LOCKED' ? 'rgba(63, 185, 80, 0.8)' : 'rgba(88, 187, 232, 0.6)';
         for (const s of session.recent_samples) {
           const su = Math.max(0, Math.min(1, (s[0] + dispWidthM / 2) / dispWidthM));
           const sv = Math.max(0, Math.min(1, (dispHeightM / 2 - s[1]) / dispHeightM));
-          const sx = padX + su * screenW;
-          const sy = padTop + sv * screenH;
           ctx.beginPath();
-          ctx.arc(sx, sy, 2.5, 0, Math.PI * 2);
+          ctx.arc(padX + su * screenW, padTop + sv * screenH, 2.2, 0, Math.PI * 2);
           ctx.fill();
         }
       }
 
-      // Draw Hand Centroid if available and separate from touch point
+      // 5. Palm Centroid Marker
       if (state?.hand_observation?.centroid) {
-        const [cx, cy] = state.hand_observation.centroid;
-        const cu = Math.max(0, Math.min(1, (cx + dispWidthM / 2) / dispWidthM));
-        const cv = Math.max(0, Math.min(1, (dispHeightM / 2 - cy) / dispHeightM));
+        const [cxM, cyM] = state.hand_observation.centroid;
+        const cu = Math.max(0, Math.min(1, (cxM + dispWidthM / 2) / dispWidthM));
+        const cv = Math.max(0, Math.min(1, (dispHeightM / 2 - cyM) / dispHeightM));
         const cpx = padX + cu * screenW;
         const cpy = padTop + cv * screenH;
-
-        ctx.beginPath();
-        ctx.arc(cpx, cpy, 5, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(236, 72, 153, 0.5)';
-        ctx.fill();
-        ctx.strokeStyle = '#ec4899';
+        ctx.strokeStyle = '#E3B341';
         ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(cpx, cpy, 4.5, 0, Math.PI * 2);
         ctx.stroke();
-
-        ctx.fillStyle = '#ec4899';
-        ctx.font = '8px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#E3B341';
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
         ctx.textAlign = 'center';
-        ctx.fillText('Palm', cpx, cpy + 12);
+        ctx.textBaseline = 'top';
+        ctx.fillText('Palm', cpx, cpy + 7);
       }
 
-      // Draw Live Candidate Hand Reticle (Fingertip / Touch Point)
-      if (session.live_candidate) {
+      // 6. Live Candidate Hand Reticle & Tether to Target
+      if (session?.live_candidate) {
         const [candX, candY] = session.live_candidate;
-        // Transform stage coordinates (meters, center origin) directly into monitor display normalized [0..1]
         const u = Math.max(0, Math.min(1, (candX + dispWidthM / 2) / dispWidthM));
         const v = Math.max(0, Math.min(1, (dispHeightM / 2 - candY) / dispHeightM));
         const hx = padX + u * screenW;
         const hy = padTop + v * screenH;
-
         const isLocked = session.phase === 'STABLE_LOCKED';
         const isReady = session.can_capture !== false;
-        const handColor = isLocked ? '#00ffaa' : isReady ? '#38bdf8' : '#f59e0b';
+        const handCol = isLocked ? '#3FB950' : isReady ? '#58BBE8' : '#D29922';
 
-        // Connecting dashed line to active target
         if (activeTargetPx) {
-          ctx.beginPath();
           ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = handCol;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
           ctx.moveTo(hx, hy);
           ctx.lineTo(activeTargetPx[0], activeTargetPx[1]);
-          ctx.strokeStyle = isLocked ? 'rgba(0, 255, 170, 0.85)' : isReady ? 'rgba(56, 189, 248, 0.7)' : 'rgba(245, 158, 11, 0.7)';
-          ctx.lineWidth = isLocked ? 2 : 1.5;
           ctx.stroke();
           ctx.setLineDash([]);
         }
 
-        // Outer glow circle
+        ctx.strokeStyle = handCol;
+        ctx.lineWidth = 2.25;
         ctx.beginPath();
-        ctx.arc(hx, hy, isLocked ? 16 : 14, 0, Math.PI * 2);
-        ctx.strokeStyle = handColor;
-        ctx.lineWidth = isLocked ? 3 : 2.5;
-        ctx.shadowColor = handColor;
-        ctx.shadowBlur = isLocked ? 14 : 8;
+        ctx.arc(hx, hy, isLocked ? 14 : 11, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.shadowBlur = 0;
-
-        // Inner pip
+        ctx.fillStyle = '#ECEFF4';
         ctx.beginPath();
-        ctx.arc(hx, hy, 4, 0, Math.PI * 2);
-        ctx.fillStyle = handColor;
+        ctx.arc(hx, hy, 3, 0, Math.PI * 2);
         ctx.fill();
-
-        // Label above touch point
-        ctx.fillStyle = handColor;
-        ctx.font = 'bold 10px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        const labelText = isLocked
-          ? `LOCKED (±${session.dispersion_mm ?? 0}mm)`
-          : isReady
-          ? `SAMPLING (${session.sample_count ?? 0}/${session.target_samples ?? 15})`
-          : 'MOVE TO TARGET';
-        ctx.fillText(labelText, hx, hy - 18);
       }
 
-      // Draw Live Status & Rejection Reason HUD Banner on Canvas
-      const reasonCode = session.rejection_reason || 'WAITING_FOR_HAND';
-      let hudColor = '#94a3b8';
-      let hudBg = 'rgba(15, 23, 42, 0.88)';
-      let hudText = reasonCode;
-
-      if (reasonCode === 'STABLE_LOCKED') {
-        hudColor = '#00ffaa';
-        hudBg = 'rgba(0, 40, 20, 0.9)';
-        hudText = `TARGET LOCKED (±${session.dispersion_mm ?? 0}mm) - READY`;
-      } else if (reasonCode === 'ACCUMULATING') {
-        hudColor = '#38bdf8';
-        hudBg = 'rgba(12, 38, 60, 0.9)';
-        hudText = `ACCUMULATING (${session.sample_count ?? 0}/${session.target_samples ?? 15}) - HOLD STEADY`;
-      } else if (reasonCode === 'DUPLICATE_POINT') {
-        hudColor = '#f59e0b';
-        hudBg = 'rgba(50, 30, 10, 0.9)';
-        hudText = `TARGET TOO CLOSE TO PREVIOUS POINT (< ${(session.min_separation_m ?? 0.06) * 100}cm)`;
-      } else if (reasonCode === 'SPREAD_TOO_LARGE') {
-        hudColor = '#f43f5e';
-        hudBg = 'rgba(60, 15, 25, 0.9)';
-        hudText = `HAND JITTER TOO HIGH (±${session.dispersion_mm ?? 0}mm > 20mm)`;
-      } else if (reasonCode === 'NO_HAND_CLUSTER') {
-        hudColor = '#eab308';
-        hudBg = 'rgba(40, 35, 10, 0.9)';
-        hudText = 'NO HAND DETECTED NEAR TARGET';
-      } else if (reasonCode === 'NO_POINTS') {
-        hudColor = '#64748b';
-        hudBg = 'rgba(20, 25, 35, 0.9)';
-        hudText = 'NO LIDAR RETURNS IN INTERACTION ZONE';
-      } else if (reasonCode === 'TOO_MANY_CLUSTERS') {
-        hudColor = '#fb923c';
-        hudBg = 'rgba(55, 25, 10, 0.9)';
-        hudText = 'MULTIPLE OBJECTS DETECTED - USE ONE HAND';
-      } else if (reasonCode === 'LOW_CONFIDENCE') {
-        hudColor = '#f59e0b';
-        hudBg = 'rgba(50, 30, 10, 0.9)';
-        hudText = 'RAPID HAND MOVEMENT DETECTED - HOLD STEADY';
+      // 7. Live Track Fallback when Session Idle
+      if (!session?.active && state?.tracks) {
+        for (const t of state.tracks) {
+          if (t.state === 'LOST') continue;
+          const tx = padX + t.norm_x * screenW;
+          const ty = padTop + t.norm_y * screenH;
+          ctx.strokeStyle = '#58BBE8';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(tx, ty, 8, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
 
-      ctx.save();
-      const badgeWidth = Math.min(420, screenW);
-      const badgeX = padX + (screenW - badgeWidth) / 2;
-      const badgeY = padTop + screenH + 4;
-      ctx.fillStyle = hudBg;
-      ctx.strokeStyle = hudColor;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.rect(badgeX, badgeY, badgeWidth, 18);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = hudColor;
-      ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(`STATUS: ${hudText}`, badgeX + badgeWidth / 2, badgeY + 13);
-      ctx.restore();
-
-      ctx.restore();
       animId = requestAnimationFrame(render);
     };
 
     animId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(animId);
-  }, [
-    session?.session_id,
-    session?.active,
-    session?.current_index,
-    session?.points,
-    session?.live_candidate,
-    session?.can_capture,
-    session?.rejection_reason,
-    session?.hand_cluster_points,
-    session?.sample_count,
-    session?.target_samples,
-    session?.dispersion_mm,
-    session?.phase,
-    session?.recent_samples,
-    state?.points,
-    state?.hand_observation,
-    dispWidthM,
-    dispHeightM,
-  ]);
+  }, [subView, session, state?.points, state?.hand_observation, state?.tracks, config.sensor.mount_position, dispWidthM, dispHeightM]);
 
-  // Real-time canvas rendering for Live Touch Alignment Verification
-  useEffect(() => {
-    if (session?.active || rightTab !== 'test') return;
-    let animId: number;
-
-    const renderTest = () => {
-      const canvas = testCanvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
-      const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      if (canvas.width !== rect.width * dpr || canvas.height !== rect.height * dpr) {
-        canvas.width = rect.width * dpr;
-        canvas.height = rect.height * dpr;
-      }
-
-      ctx.save();
-      ctx.scale(dpr, dpr);
-
-      const w = rect.width;
-      const h = rect.height;
-
-      // Clear background
-      ctx.fillStyle = '#06080d';
-      ctx.fillRect(0, 0, w, h);
-
-      const padX = 24;
-      const padTop = 32;
-      const padBottom = 24;
-      const screenW = w - padX * 2;
-      const screenH = h - padTop - padBottom;
-
-      // Draw screen boundary
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.04)';
-      ctx.fillRect(padX, padTop, screenW, screenH);
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(padX, padTop, screenW, screenH);
-
-      // Grid lines
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
-      const step = 40;
-      for (let x = padX; x <= padX + screenW; x += step) {
-        ctx.beginPath(); ctx.moveTo(x, padTop); ctx.lineTo(x, padTop + screenH); ctx.stroke();
-      }
-      for (let y = padTop; y <= padTop + screenH; y += step) {
-        ctx.beginPath(); ctx.moveTo(padX, y); ctx.lineTo(padX + screenW, y); ctx.stroke();
-      }
-
-      // Verification Target Crosshairs: TL, TR, Center, BL, BR
-      const targets = [
-        { name: 'Top-Left', nx: 0.06, ny: 0.06 },
-        { name: 'Top-Right', nx: 0.94, ny: 0.06 },
-        { name: 'Center', nx: 0.50, ny: 0.50 },
-        { name: 'Bottom-Left', nx: 0.06, ny: 0.94 },
-        { name: 'Bottom-Right', nx: 0.94, ny: 0.94 },
-      ];
-
-      const activeTrack = state?.tracks && state.tracks.length > 0 ? state.tracks[0] : null;
-
-      // Draw targets
-      for (const tgt of targets) {
-        const tx = padX + tgt.nx * screenW;
-        const ty = padTop + tgt.ny * screenH;
-
-        let isTouched = false;
-        let distMm = 999;
-        if (activeTrack) {
-          const dX_mm = (activeTrack.norm_x - tgt.nx) * dispWidthM * 1000;
-          const dY_mm = (activeTrack.norm_y - tgt.ny) * dispHeightM * 1000;
-          distMm = Math.hypot(dX_mm, dY_mm);
-          if (distMm < 30) isTouched = true;
-        }
-
-        const col = isTouched ? '#00ffaa' : 'rgba(255, 255, 255, 0.35)';
-        ctx.strokeStyle = col;
-        ctx.lineWidth = isTouched ? 2 : 1;
-        ctx.beginPath();
-        ctx.arc(tx, ty, isTouched ? 16 : 10, 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(tx - 6, ty); ctx.lineTo(tx + 6, ty);
-        ctx.moveTo(tx, ty - 6); ctx.lineTo(tx, ty + 6);
-        ctx.stroke();
-
-        ctx.fillStyle = col;
-        ctx.font = 'bold 9px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(isTouched ? `${tgt.name}: ${distMm.toFixed(1)}mm ✓` : tgt.name, tx, ty - 12);
-      }
-
-      // Draw active tracked touch point
-      if (activeTrack) {
-        const hx = padX + activeTrack.norm_x * screenW;
-        const hy = padTop + activeTrack.norm_y * screenH;
-
-        // Precision crosshairs
-        ctx.strokeStyle = '#00ffaa';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(hx - 22, hy); ctx.lineTo(hx + 22, hy);
-        ctx.moveTo(hx, hy - 22); ctx.lineTo(hx, hy + 22);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(hx, hy, 12, 0, Math.PI * 2);
-        ctx.strokeStyle = '#00ffaa';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-
-        // Label tag
-        const pxX = Math.round(activeTrack.norm_x * (config?.display.resolution_width || 1920));
-        const pxY = Math.round(activeTrack.norm_y * (config?.display.resolution_height || 1080));
-        const mmX = Math.round(activeTrack.norm_x * dispWidthM * 1000);
-        const mmY = Math.round(activeTrack.norm_y * dispHeightM * 1000);
-
-        ctx.fillStyle = 'rgba(10, 15, 25, 0.92)';
-        ctx.strokeStyle = '#00ffaa';
-        ctx.lineWidth = 1;
-        const tagW = 200;
-        const tagH = 34;
-        const tagX = Math.max(padX, Math.min(padX + screenW - tagW, hx - tagW / 2));
-        const tagY = hy > padTop + screenH / 2 ? hy - 46 : hy + 18;
-
-        ctx.fillRect(tagX, tagY, tagW, tagH);
-        ctx.strokeRect(tagX, tagY, tagW, tagH);
-
-        ctx.fillStyle = '#00ffaa';
-        ctx.font = 'bold 10px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(`TOUCH: ${pxX}px, ${pxY}px`, tagX + tagW / 2, tagY + 14);
-
-        ctx.fillStyle = '#94a3b8';
-        ctx.font = '9px "JetBrains Mono", monospace';
-        ctx.fillText(`Wall: ${mmX}mm, ${mmY}mm [1:1 Precision]`, tagX + tagW / 2, tagY + 27);
-      } else {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
-        ctx.font = '12px "Plus Jakarta Sans", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('Touch your monitor with your finger to test 1:1 touch alignment', padX + screenW / 2, padTop + screenH / 2);
-      }
-
-      ctx.restore();
-      animId = requestAnimationFrame(renderTest);
-    };
-
-    animId = requestAnimationFrame(renderTest);
-    return () => cancelAnimationFrame(animId);
-  }, [rightTab, session?.active, state?.tracks, dispWidthM, dispHeightM, config?.display]);
-
-  const handleToggleTouchAnchorMode = () => {
-    if (!config) return;
-    const currentMode = config.tracker.touch_anchor_mode || 'FINGERTIP';
-    const nextMode = currentMode === 'FINGERTIP' ? 'WRIST_CENTROID' : 'FINGERTIP';
-    onSendCommand({
-      action: 'update_config',
-      config: {
-        ...config,
-        tracker: {
-          ...config.tracker,
-          touch_anchor_mode: nextMode,
-        },
-      },
-    });
-  };
-
-  const handleApplyMonitorPreset = () => {
-    if (!config) return;
-    onSendCommand({
-      action: 'update_config',
-      config: {
-        ...config,
-        preset_name: 'Monitor 72x40cm (Top Mount)',
-        display: {
-          ...config.display,
-          display_type: 'MONITOR',
-          physical_width: 72.0,
-          physical_height: 40.0,
-          unit: 'cm',
-          resolution_width: 1920,
-          resolution_height: 1080,
-          aspect_ratio: '16:9',
-        },
-        sensor: {
-          ...config.sensor,
-          mount_position: 'TOP',
-          sensor_x_m: 0.0,
-          sensor_y_m: 0.25,
-          offset_x_m: 0.0,
-          offset_y_m: 0.25,
-          distance_from_plane_m: 0.05,
-          sensor_yaw_deg: -90.0,
-          rotation_deg: -90.0,
-          scan_direction: 'COUNTER_CLOCKWISE',
-          flip_x: false,
-          flip_y: false,
-        },
-        calibration: {
-          ...config.calibration,
-          zone_shape: 'RECTANGLE',
-          rect_min_x: -0.36,
-          rect_max_x: 0.36,
-          rect_min_y: -0.20,
-          rect_max_y: 0.20,
-          rotation_deg: 0.0,
-          homography_matrix: null,
-        },
-      },
-    });
-  };
-
-  const handleStartCalibration = () => {
-    if (!config) return;
-    lastSessionIdRef.current = null;
-    const canvas = calCanvasRef.current;
-    if (canvas) {
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-      }
-    }
-    onSendCommand({
-      action: 'cal_start',
-      mode: selectedMode,
-      res_width: config.display.resolution_width,
-      res_height: config.display.resolution_height,
-      display_width_mm: config.display.physical_width * (config.display.unit === 'm' ? 1000 : config.display.unit === 'cm' ? 10 : 1),
-      display_height_mm: config.display.physical_height * (config.display.unit === 'm' ? 1000 : config.display.unit === 'cm' ? 10 : 1),
-    });
-  };
-
-  const handleManualCapture = () => {
-    onSendCommand({ action: 'cal_feed_point' });
-  };
-
-  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  // Manual click-to-capture inside Projective Calibration canvas
+  const handleCalCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!session?.active) return;
     const canvas = calCanvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
+    const padX = 24;
+    const padTop = 26;
+    const padBottom = 18;
+    const screenW = Math.max(60, rect.width - padX * 2);
+    const screenH = Math.max(40, rect.height - padTop - padBottom);
+    const u = Math.max(0, Math.min(1, (e.clientX - rect.left - padX) / screenW));
+    const v = Math.max(0, Math.min(1, (e.clientY - rect.top - padTop) / screenH));
+    const sensorX = Number(((u - 0.5) * dispWidthM).toFixed(4));
+    const sensorY = Number(((0.5 - v) * dispHeightM).toFixed(4));
+    onSendCommand({ action: 'cal_feed_point', sensor_x: sensorX, sensor_y: sensorY });
+  };
 
-    const padX = 30;
-    const padTop = 38;
-    const padBottom = 26;
-    const screenW = rect.width - padX * 2;
-    const screenH = rect.height - padTop - padBottom;
+  // Draw 1:1 Accuracy Verification Canvas (5 Standard Reference Targets + Clickable Custom Probe + Coordinate Tag)
+  const activeTrack = state?.tracks?.find((t) => t.state === 'ACTIVE') || state?.tracks?.[0] || null;
+  const errX_mm = activeTrack ? (activeTrack.norm_x - verifyTarget.nx) * dispW_mm : 0;
+  const errY_mm = activeTrack ? (activeTrack.norm_y - verifyTarget.ny) * dispH_mm : 0;
+  const errDist_mm = activeTrack ? Math.hypot(errX_mm, errY_mm) : null;
+  const errGrade =
+    errDist_mm === null
+      ? 'WAITING'
+      : errDist_mm <= 5
+      ? 'EXCELLENT'
+      : errDist_mm <= 15
+      ? 'GOOD'
+      : errDist_mm <= 30
+      ? 'FAIR'
+      : 'DRIFT';
 
-    if (screenW <= 0 || screenH <= 0) return;
+  useEffect(() => {
+    if (subView !== 'verify') return;
+    const canvas = verifyCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-    const u = Math.max(0, Math.min(1, (clickX - padX) / screenW));
-    const v = Math.max(0, Math.min(1, (clickY - padTop) / screenH));
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(200, rect.width);
+    const h = Math.max(120, rect.height);
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
 
-    // Convert normalized click to stage coordinate (meters) relative to screen center
-    const sensorX = (u - 0.5) * dispWidthM;
-    const sensorY = (0.5 - v) * dispHeightM;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0F1114';
+    ctx.fillRect(0, 0, w, h);
 
+    ctx.strokeStyle = 'rgba(255,255,255,0.055)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 4; i++) {
+      ctx.beginPath();
+      ctx.moveTo((w * i) / 4, 0);
+      ctx.lineTo((w * i) / 4, h);
+      ctx.moveTo(0, (h * i) / 4);
+      ctx.lineTo(w, (h * i) / 4);
+      ctx.stroke();
+    }
+
+    // Standard 5 Check Benchmarks
+    const stdTargets = [
+      { name: 'TL', nx: 0.06, ny: 0.06 },
+      { name: 'TR', nx: 0.94, ny: 0.06 },
+      { name: 'Center', nx: 0.5, ny: 0.5 },
+      { name: 'BL', nx: 0.06, ny: 0.94 },
+      { name: 'BR', nx: 0.94, ny: 0.94 },
+    ];
+    for (const st of stdTargets) {
+      const sx = st.nx * w;
+      const sy = st.ny * h;
+      const dMm = activeTrack
+        ? Math.hypot((activeTrack.norm_x - st.nx) * dispW_mm, (activeTrack.norm_y - st.ny) * dispH_mm)
+        : 999;
+      const hit = dMm < 30;
+      ctx.strokeStyle = hit ? '#3FB950' : 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = hit ? 2 : 1;
+      ctx.beginPath();
+      ctx.arc(sx, sy, hit ? 14 : 9, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = hit ? '#6AD279' : '#707A88';
+      ctx.font = '600 9.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(hit ? `${st.name} ${dMm.toFixed(1)}mm ✓` : st.name, sx, sy - 14);
+    }
+
+    // Selected Probe Crosshair
+    const tx = verifyTarget.nx * w;
+    const ty = verifyTarget.ny * h;
+    ctx.strokeStyle = '#0696D7';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(tx - 16, ty);
+    ctx.lineTo(tx + 16, ty);
+    ctx.moveTo(tx, ty - 16);
+    ctx.lineTo(tx, ty + 16);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(tx, ty, 11, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Live Track Crosshair + Tag
+    if (activeTrack) {
+      const ax = activeTrack.norm_x * w;
+      const ay = activeTrack.norm_y * h;
+      const col =
+        errDist_mm !== null && errDist_mm <= 5
+          ? '#3FB950'
+          : errDist_mm !== null && errDist_mm <= 15
+          ? '#58BBE8'
+          : errDist_mm !== null && errDist_mm <= 30
+          ? '#D29922'
+          : '#E5534B';
+
+      ctx.strokeStyle = col;
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(ax, ay);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2.25;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 9, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = '#ECEFF4';
+      ctx.beginPath();
+      ctx.arc(ax, ay, 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      const pxX = Math.round(activeTrack.norm_x * config.display.resolution_width);
+      const pxY = Math.round(activeTrack.norm_y * config.display.resolution_height);
+      ctx.fillStyle = '#171A1F';
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1;
+      const bw = 180;
+      const bx = Math.max(6, Math.min(w - bw - 6, ax - bw / 2));
+      const by = ay > h / 2 ? ay - 44 : ay + 16;
+      ctx.fillRect(bx, by, bw, 28);
+      ctx.strokeRect(bx, by, bw, 28);
+      ctx.fillStyle = '#ECEFF4';
+      ctx.font = '600 9.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${pxX},${pxY}px | ${Math.round(activeTrack.mm_x)},${Math.round(activeTrack.mm_y)}mm`, bx + bw / 2, by + 17);
+    }
+  }, [subView, verifyTarget, activeTrack, errDist_mm, dispW_mm, dispH_mm, config.display.resolution_width, config.display.resolution_height]);
+
+  const startSession = () => {
     onSendCommand({
-      action: 'cal_feed_point',
-      sensor_x: parseFloat(sensorX.toFixed(4)),
-      sensor_y: parseFloat(sensorY.toFixed(4)),
+      action: 'cal_start',
+      mode: calMode,
+      res_width: config.display.resolution_width,
+      res_height: config.display.resolution_height,
+      display_width_mm: dispW_mm,
+      display_height_mm: dispH_mm,
+      monitor_id: config.display.output_monitor_id,
+      monitor_name: config.display.output_monitor_name,
     });
   };
 
-  const handleRetryPoint = (index?: number) => {
-    onSendCommand({ action: 'cal_retry_point', index });
-  };
-
-  const handleCancelCalibration = () => {
-    lastSessionIdRef.current = null;
-    const canvas = calCanvasRef.current;
-    if (canvas) {
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-      }
-    }
-    onSendCommand({ action: 'cal_cancel' });
-  };
-
-  const handleAcceptCalibration = () => {
-    onSendCommand({
-      action: 'cal_accept',
-      profile_name: profileNameInput.trim() || 'Active Calibration',
-    });
-  };
-
-  const handleSaveProfile = () => {
-    if (!profileNameInput.trim()) return;
-    onSendCommand({ action: 'profile_save', name: profileNameInput.trim() });
-    setShowSaveModal(false);
-  };
-
-  const handleLoadProfile = (name: string) => {
-    setSelectedProfileToLoad(name);
-    onSendCommand({ action: 'profile_load', name });
-  };
-
-  const handleDeleteProfile = (name: string) => {
-    if (confirm(`Delete calibration profile "${name}"?`)) {
-      onSendCommand({ action: 'profile_delete', name });
-    }
-  };
-
-  const currentPoint = session?.points && session.current_index < session.points.length
-    ? session.points[session.current_index]
-    : null;
-
-  const qualityColor = (q?: string) => {
-    switch (q) {
-      case 'EXCELLENT': return '#00ffaa';
-      case 'GOOD': return '#10b981';
-      case 'NEEDS_REVIEW': return '#f59e0b';
-      case 'FAILED': return '#f43f5e';
-      default: return 'var(--text-tertiary)';
-    }
-  };
+  const getMonId = (m: MonitorInfo) => m.monitor_id ?? m.id ?? 0;
+  const targetMon = monitors.find((m) => getMonId(m) === config.display.output_monitor_id) || monitors[0];
 
   return (
-    <div style={{ maxWidth: 1080, margin: '0 auto', padding: '0 24px' }}>
-      {/* Top Header Card */}
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          backgroundColor: 'var(--bg-surface)',
-          padding: '18px 24px',
-          borderRadius: 12,
-          border: '1px solid var(--border-subtle)',
-          marginBottom: 24,
-        }}
-      >
-        <div>
-          <h2 style={{ fontSize: 18, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Crosshair size={20} color="var(--accent-cyan)" />
-            Multi-Point Visual Touch Calibration
-          </h2>
-          <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>
-            Projective Homography mapping between LiDAR spatial coordinates and exhibition display pixels.
-          </p>
-        </div>
-
-        <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-          {onOpenOutputWindow && (
-            <button
-              onClick={onOpenOutputWindow}
-              style={{
-                padding: '8px 14px',
-                borderRadius: 8,
-                fontSize: 12,
-                fontWeight: 600,
-                backgroundColor: 'var(--bg-surface-active)',
-                color: '#38bdf8',
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-              }}
-            >
-              <Target size={14} /> Open Target Window (F11)
-            </button>
-          )}
-
-          {!session?.active && (
-            <button
-              onClick={handleApplyMonitorPreset}
-              style={{
-                padding: '8px 14px',
-                borderRadius: 8,
-                fontSize: 12,
-                fontWeight: 700,
-                backgroundColor: 'rgba(0, 255, 170, 0.12)',
-                color: '#00ffaa',
-                border: '1px solid #00ffaa',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                cursor: 'pointer',
-              }}
-              title="Apply 72×40 cm Monitor with 5cm Top Mount Sensor"
-            >
-              <Sparkles size={14} /> 72×40 cm Preset
-            </button>
-          )}
-
-          {!session?.active ? (
-            <button
-              onClick={handleStartCalibration}
-              style={{
-                padding: '10px 22px',
-                borderRadius: 8,
-                fontSize: 13,
-                fontWeight: 700,
-                backgroundColor: 'var(--accent-cyan)',
-                color: '#000',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-              }}
-            >
-              <Play size={16} /> Start Calibration
-            </button>
-          ) : (
-            <button
-              onClick={handleCancelCalibration}
-              style={{
-                padding: '10px 20px',
-                borderRadius: 8,
-                fontSize: 13,
-                fontWeight: 600,
-                backgroundColor: 'rgba(244, 63, 94, 0.15)',
-                color: '#f43f5e',
-                border: '1px solid #f43f5e',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-              }}
-            >
-              <X size={16} /> Cancel Session
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Target Display Router & Sub-Region Routing Section */}
-      <div style={{ marginBottom: 24 }}>
-        <TargetDisplayRouter
-          monitors={monitors}
-          config={config}
-          onRefreshMonitors={() => onSendCommand({ action: 'list_monitors' })}
-          onUpdateConfig={onUpdateConfig || ((cfg) => onSendCommand({ action: 'update_config', config: cfg }))}
-          onLaunchWindow={onOpenOutputWindow || (() => {})}
-          onSendCommand={onSendCommand}
-        />
-      </div>
-
-      {/* Main Grid: Active Calibration Flow or Profile Inspector */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: 24 }}>
-        {/* Left Column: Live Target Guidance / Active Session */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          {session?.active ? (
-            /* Active Live Calibration View */
-            <div
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                padding: 24,
-                borderRadius: 12,
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 20,
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <span style={{ fontSize: 11, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                    ACTIVE TARGET ({session.current_index + 1} OF {session.total_points})
-                  </span>
-                  <h3 style={{ fontSize: 22, fontWeight: 800, color: 'var(--accent-cyan)', marginTop: 2 }}>
-                    {currentPoint?.name || 'Processing...'}
-                  </h3>
-                </div>
-
-                {/* Circular Stability Progress Indicator */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                  <div style={{ textAlign: 'right' }}>
-                    <span style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block' }}>STABILITY</span>
-                    <span className="mono" style={{ fontSize: 14, fontWeight: 700, color: session.progress >= 1.0 ? '#00ffaa' : '#38bdf8' }}>
-                      {Math.round(session.progress * 100)}%
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      width: 42,
-                      height: 42,
-                      borderRadius: '50%',
-                      background: `conic-gradient(#00ffaa ${session.progress * 360}deg, var(--bg-surface-active) 0deg)`,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <div style={{ width: 34, height: 34, borderRadius: '50%', backgroundColor: 'var(--bg-surface)' }} />
-                  </div>
-                </div>
-              </div>
-
-              {/* Operator Guidance & Sampling Telemetry Box */}
-              <div
-                style={{
-                  padding: 16,
-                  backgroundColor: 'var(--bg-base)',
-                  borderRadius: 8,
-                  border: `1px solid ${session.phase === 'STABLE_LOCKED' ? '#00ffaa' : 'var(--border-subtle)'}`,
-                  fontSize: 13,
-                  lineHeight: 1.6,
-                  color: 'var(--text-secondary)',
-                }}
+    <div className="h-full flex flex-col gap-2.5 min-h-0">
+      {/* Workspace Navigation + Target Display Strip */}
+      <div className="cad-panel px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {[
+            { id: 'projective' as const, label: '1. Projective Calibration', icon: Crosshair },
+            { id: 'finetune' as const, label: '2. 20-Point Fine Tuning', icon: SlidersHorizontal },
+            { id: 'verify' as const, label: '3. 1:1 Accuracy Test', icon: Target },
+            { id: 'profiles' as const, label: `4. Saved Profiles (${profiles.length})`, icon: FolderOpen },
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const active = subView === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => handleSelectSubView(tab.id)}
+                className={`cad-btn h-7 text-[11.5px] ${active ? 'cad-btn-primary' : ''}`}
               >
-                {session.phase === 'STABLE_LOCKED' ? (
-                  <div style={{ color: '#00ffaa', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <CheckCircle2 size={18} color="#00ffaa" />
-                    <span>TARGET LOCKED! Hand is steady (Dispersion ±{session.dispersion_mm ?? 0}mm). Press [SPACE] or Capture below.</span>
-                  </div>
-                ) : session.phase === 'ACCUMULATING' ? (
-                  <div style={{ color: '#38bdf8', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Sparkles size={18} color="#38bdf8" />
-                    <span>Accumulating multi-frame burst ({session.sample_count ?? 0} / {session.target_samples ?? 15} frames). Hold steady...</span>
-                  </div>
-                ) : (
-                  <div>
-                    <div style={{ color: '#fff', fontWeight: 600, marginBottom: 4 }}>
-                      1. Physically touch or point your fingertip directly at glowing Target #{session.current_index + 1}: {currentPoint?.name}.
-                    </div>
-                    <div>
-                      2. Hold still for multi-frame lock (10-15 frames, ±20mm threshold), then press <strong>[SPACE]</strong> or Capture.
-                    </div>
-                  </div>
-                )}
+                <Icon className="w-3.5 h-3.5" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
 
-                {/* Live Rejection / Diagnostic Status Notice */}
-                {session.rejection_reason && session.rejection_reason !== 'STABLE_LOCKED' && session.rejection_reason !== 'ACCUMULATING' && (
-                  <div style={{ marginTop: 8, padding: '6px 10px', borderRadius: 4, backgroundColor: 'rgba(244,63,94,0.12)', border: '1px solid rgba(244,63,94,0.4)', color: '#f43f5e', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <AlertTriangle size={14} color="#f43f5e" />
-                    <span>Status: <strong>{session.rejection_reason}</strong> — {
-                      session.rejection_reason === 'DUPLICATE_POINT' ? 'Hand position is too close to an already captured target. Move to the new target.' :
-                      session.rejection_reason === 'SPREAD_TOO_LARGE' ? 'Hand movement or dispersion exceeds threshold. Hold hand still.' :
-                      session.rejection_reason === 'NO_HAND_CLUSTER' ? 'No clear hand cluster detected. Extend your hand towards the screen.' :
-                      session.rejection_reason === 'TOO_MANY_CLUSTERS' ? 'Multiple objects detected. Ensure only one hand is in the interaction zone.' :
-                      'Awaiting steady hand touch near the target.'
-                    }</span>
-                  </div>
-                )}
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-mono text-[#A9B1BC]">
+            Target: Monitor {(targetMon ? getMonId(targetMon) : config.display.output_monitor_id ?? 0) + 1} ({config.display.resolution_width}×{config.display.resolution_height})
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              onSendCommand({
+                action: 'launch_target_window',
+                monitor_id: config.display.output_monitor_id,
+                url: `${window.location.origin}/?mode=output`,
+              })
+            }
+            className="cad-btn h-7 text-[11px]"
+          >
+            <Monitor className="w-3.5 h-3.5 text-[#0696D7]" />
+            <span>Launch Output</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowRouterBar((v) => !v)}
+            className="cad-btn h-7 px-2 text-[11px]"
+            title="Monitor Routing Options"
+          >
+            {showRouterBar ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+      </div>
 
-                {/* Live Sample Progress Bar & Hand Dispersion */}
-                <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid rgba(255,255,255,0.07)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ flex: 1, marginRight: 16 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 4 }} className="mono">
-                      <span>BURST SAMPLES: {session.sample_count ?? 0} / {session.target_samples ?? 15}</span>
-                      <span style={{ color: session.sample_count && session.sample_count >= (session.target_samples ?? 15) ? '#00ffaa' : '#38bdf8' }}>
-                        {Math.round(((session.sample_count ?? 0) / (session.target_samples ?? 15)) * 100)}%
-                      </span>
-                    </div>
-                    <div style={{ height: 6, borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}>
-                      <div
-                        style={{
-                          height: '100%',
-                          width: `${Math.min(100, Math.round(((session.sample_count ?? 0) / (session.target_samples ?? 15)) * 100))}%`,
-                          backgroundColor: session.phase === 'STABLE_LOCKED' ? '#00ffaa' : '#38bdf8',
-                          transition: 'width 0.1s ease',
-                        }}
-                      />
-                    </div>
-                  </div>
+      {showRouterBar && (
+        <div className="cad-panel p-3 shrink-0">
+          <TargetDisplayRouter
+            config={config}
+            monitors={monitors}
+            onUpdateDisplay={(partial) =>
+              onUpdateConfig({ ...config, display: { ...config.display, ...partial } })
+            }
+            onSendCommand={onSendCommand}
+          />
+        </div>
+      )}
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>DISPERSION:</span>
-                    <span
-                      className="mono"
-                      style={{
-                        fontSize: 11,
-                        fontWeight: 700,
-                        padding: '2px 8px',
-                        borderRadius: 4,
-                        backgroundColor: session.dispersion_quality === 'EXCELLENT' ? 'rgba(0,255,170,0.15)' : session.dispersion_quality === 'GOOD' ? 'rgba(16,185,129,0.15)' : 'rgba(245,158,11,0.15)',
-                        color: session.dispersion_quality === 'EXCELLENT' ? '#00ffaa' : session.dispersion_quality === 'GOOD' ? '#10b981' : '#f59e0b',
-                        border: `1px solid ${session.dispersion_quality === 'EXCELLENT' ? '#00ffaa' : session.dispersion_quality === 'GOOD' ? '#10b981' : '#f59e0b'}`,
-                      }}
-                    >
-                      ±{session.dispersion_mm ?? 0} mm ({session.dispersion_quality || 'UNSTABLE'})
-                    </span>
-                  </div>
-                </div>
+      {profileWarnings.length > 0 && (
+        <div className="cad-panel border-[#D29922]/60 bg-[#D29922]/10 px-3 py-2 flex items-start justify-between gap-3 text-[11.5px] text-[#E3B341] shrink-0">
+          <div className="space-y-0.5">
+            {profileWarnings.map((w, idx) => (
+              <div key={idx} className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>{w}</span>
               </div>
+            ))}
+          </div>
+          <button type="button" onClick={onClearProfileWarnings} className="cad-btn h-6 text-[10.5px]">
+            Dismiss
+          </button>
+        </div>
+      )}
 
-              {/* Target Location Data */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }} className="mono">
-                <div style={{ padding: 12, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>EXPECTED SCREEN PIXELS</span>
-                  <span style={{ fontSize: 14, color: '#fff', fontWeight: 600 }}>
-                    X: {currentPoint?.screen_x} px, Y: {currentPoint?.screen_y} px
-                  </span>
-                </div>
-                <div style={{ padding: 12, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>DETECTED SENSOR POSITION</span>
-                  <span style={{ fontSize: 14, color: session?.can_capture === false ? '#f59e0b' : '#00ffaa', fontWeight: 600 }}>
-                    {session?.live_candidate
-                      ? `X: ${session.live_candidate[0].toFixed(2)}m, Y: ${session.live_candidate[1].toFixed(2)}m`
-                      : state?.tracks && state.tracks.length > 0
-                      ? `X: ${state.tracks[0].x.toFixed(2)}m, Y: ${state.tracks[0].y.toFixed(2)}m`
-                      : 'Awaiting Hand Touch...'}
-                  </span>
-                </div>
-              </div>
-
-              {/* Separation Guard Warning Alert */}
-              {session?.live_candidate && session?.can_capture === false && (
-                <div
-                  style={{
-                    padding: '10px 14px',
-                    borderRadius: 8,
-                    backgroundColor: 'rgba(245, 158, 11, 0.15)',
-                    border: '1px solid #f59e0b',
-                    color: '#f59e0b',
-                    fontSize: 12,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                  }}
+      {/* === SUB-VIEW 1: PROJECTIVE CALIBRATION === */}
+      {subView === 'projective' && (
+        <div className="flex-1 grid grid-cols-12 gap-3 min-h-0">
+          <div className="col-span-12 lg:col-span-5 xl:col-span-4 flex flex-col gap-2.5 min-h-0 overflow-y-auto pr-1">
+            <SectionPanel
+              title="Calibration Session Control"
+              rightSlot={
+                <span
+                  className={`cad-badge ${
+                    session?.active
+                      ? 'cad-badge-blue'
+                      : config.calibration.homography_matrix
+                      ? 'cad-badge-green'
+                      : ''
+                  }`}
                 >
-                  <AlertTriangle size={18} />
-                  <span>
-                    <strong>Move Hand to Next Target:</strong> Hand position is too close to the previous point (&lt; 10cm). Please touch <strong>Target #{session.current_index + 1}: {currentPoint?.name}</strong>.
-                  </span>
+                  {session?.active
+                    ? 'CAPTURING'
+                    : config.calibration.calibration_quality || 'PENDING'}
+                </span>
+              }
+            >
+              <SelectField
+                specKey="calibration.mode"
+                disabled={Boolean(session?.active)}
+                value={calMode}
+                options={[
+                  { value: '4_POINT', label: '4-Point Corners (Fast Projective)' },
+                  { value: '5_POINT', label: '5-Point (4 Corners + Center Validation)' },
+                  { value: '9_POINT', label: '9-Point 3×3 Grid + TPS Local Warp' },
+                  { value: '9_POINT_VAL', label: '9-Point + 4 Holdout Validation Targets' },
+                  { value: '12_POINT', label: '12-Point 4×3 Wide Wall Grid' },
+                  { value: '16_POINT', label: '16-Point 4×4 Precision Grid' },
+                  { value: '25_POINT', label: '25-Point 5×5 Ultra-Dense Grid' },
+                  { value: 'AUTO_GRID', label: 'Auto-Grid (Adaptive to Wall Dimensions)' },
+                ]}
+                onChange={(v) => setCalMode(v as CalibrationMode)}
+              />
+
+              {!session?.active ? (
+                <button
+                  type="button"
+                  onClick={startSession}
+                  className="cad-btn cad-btn-primary w-full h-8"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Start {calMode} Calibration</span>
+                </button>
+              ) : (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onSendCommand({ action: 'cal_feed_point' })}
+                      className="cad-btn cad-btn-primary"
+                    >
+                      <Crosshair className="w-3.5 h-3.5" />
+                      <span>Capture (Space)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSendCommand({
+                          action: 'cal_retry_point',
+                          index: session.current_index,
+                        })
+                      }
+                      className="cad-btn"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Retry (R / Backsp)</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={capturedCount < 4}
+                      onClick={() => onSendCommand({ action: 'cal_compute' })}
+                      className="cad-btn cad-btn-success"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Solve Matrix (Enter)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSendCommand({ action: 'cal_cancel' })}
+                      className="cad-btn cad-btn-danger"
+                    >
+                      <Square className="w-3.5 h-3.5" />
+                      <span>Cancel (Esc)</span>
+                    </button>
+                  </div>
                 </div>
               )}
 
-              {/* Action Buttons */}
-              <div style={{ display: 'flex', gap: 12 }}>
-                <button
-                  onClick={handleManualCapture}
-                  disabled={session?.can_capture === false && session?.rejection_reason === 'DUPLICATE_POINT'}
-                  style={{
-                    flex: 2,
-                    padding: '12px 18px',
-                    borderRadius: 8,
-                    fontSize: 14,
-                    fontWeight: 700,
-                    backgroundColor: (session?.can_capture === false && session?.rejection_reason === 'DUPLICATE_POINT') ? 'var(--bg-surface-active)' : '#00ffaa',
-                    color: (session?.can_capture === false && session?.rejection_reason === 'DUPLICATE_POINT') ? 'var(--text-tertiary)' : '#000',
-                    border: (session?.can_capture === false && session?.rejection_reason === 'DUPLICATE_POINT') ? '1px solid var(--border-subtle)' : 'none',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                    cursor: (session?.can_capture === false && session?.rejection_reason === 'DUPLICATE_POINT') ? 'not-allowed' : 'pointer',
-                  }}
-                >
-                  <Check size={18} /> Capture Target Point [SPACE]
-                </button>
-                <button
-                  onClick={() => handleRetryPoint()}
-                  style={{
-                    flex: 1,
-                    padding: '12px 14px',
-                    borderRadius: 8,
-                    fontSize: 13,
-                    fontWeight: 600,
-                    backgroundColor: 'var(--bg-surface-hover)',
-                    color: '#fff',
-                    border: '1px solid var(--border-strong)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <RotateCcw size={15} /> Retry Previous
-                </button>
-              </div>
+              <ToggleField
+                specKey="calibration.auto_capture"
+                checked={session?.auto_capture_enabled ?? true}
+                onChange={(enabled) =>
+                  onSendCommand({ action: 'cal_toggle_auto_capture', enabled })
+                }
+              />
 
-              {/* Step Progress Checklist */}
-              <div style={{ marginTop: 8 }}>
-                <span style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 8 }}>
-                  CALIBRATION POINTS CHECKLIST
-                </span>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 8 }}>
-                  {session.points.map((pt, idx) => (
+              {session?.active && (
+                <div className="cad-inset p-2.5 space-y-1.5">
+                  <div className="flex justify-between text-[11px] font-mono">
+                    <span className="text-[#A9B1BC]">PHASE: {session.phase}</span>
+                    <span className="text-[#58BBE8]">
+                      {session.sample_count}/{session.target_samples} samples
+                    </span>
+                  </div>
+                  <div className="h-1.5 bg-[#23272E] rounded-sm overflow-hidden">
                     <div
-                      key={pt.id}
-                      onClick={() => handleRetryPoint(idx)}
-                      style={{
-                        padding: '8px 12px',
-                        borderRadius: 6,
-                        backgroundColor: idx === session.current_index ? 'rgba(0, 255, 170, 0.1)' : 'var(--bg-base)',
-                        border: `1px solid ${idx === session.current_index ? '#00ffaa' : 'var(--border-subtle)'}`,
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        fontSize: 12,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <span style={{ color: pt.captured ? '#fff' : 'var(--text-secondary)' }}>
-                        {pt.id}. {pt.name}
-                      </span>
-                      {pt.captured ? (
-                        <CheckCircle2 size={15} color="#10b981" />
-                      ) : idx === session.current_index ? (
-                        <div style={{ width: 8, height: 8, borderRadius: '50%', backgroundColor: '#00ffaa' }} />
-                      ) : (
-                        <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>Pending</span>
-                      )}
+                      className="h-full bg-[#0696D7] transition-all duration-100"
+                      style={{ width: `${Math.min(100, (session.progress || 0) * 100)}%` }}
+                    />
+                  </div>
+                  <div className="flex justify-between text-[10.5px] font-mono text-[#707A88]">
+                    <span>
+                      Spread: {session.dispersion_mm.toFixed(1)}/{session.dispersion_threshold_mm.toFixed(0)}mm ({session.dispersion_quality})
+                    </span>
+                    <span>Vel: {session.velocity_mps.toFixed(2)} m/s</span>
+                  </div>
+                  {!session.can_capture && session.rejection_reason && (
+                    <div className="text-[11px] text-[#E3B341] font-mono">
+                      Gate: {session.rejection_reason}
                     </div>
-                  ))}
+                  )}
                 </div>
+              )}
+            </SectionPanel>
+
+            {session?.metrics && (session.completed || session.has_matrix || config.calibration.homography_matrix) && (
+              <SectionPanel
+                title="Accuracy Diagnostics & Accept"
+                rightSlot={
+                  <span
+                    className={`cad-badge ${
+                      session.metrics.quality === 'EXCELLENT' || session.metrics.quality === 'GOOD'
+                        ? 'cad-badge-green'
+                        : session.metrics.quality === 'PENDING'
+                        ? ''
+                        : 'cad-badge-amber'
+                    }`}
+                  >
+                    {session.metrics.quality}
+                  </span>
+                }
+              >
+                <div className="grid grid-cols-3 gap-1.5 text-[11px] font-mono">
+                  <div className="cad-inset p-2">
+                    <div className="text-[9.5px] text-[#707A88]">RMS ERROR</div>
+                    <div className="text-[#ECEFF4] font-semibold">
+                      {session.metrics.rms_physical_error_mm.toFixed(1)} mm
+                    </div>
+                  </div>
+                  <div className="cad-inset p-2">
+                    <div className="text-[9.5px] text-[#707A88]">MAX / P95</div>
+                    <div className="text-[#ECEFF4] font-semibold">
+                      {session.metrics.max_physical_error_mm.toFixed(1)} mm
+                    </div>
+                  </div>
+                  <div className="cad-inset p-2">
+                    <div className="text-[9.5px] text-[#707A88]">LOOCV MEAN</div>
+                    <div className="text-[#58BBE8] font-semibold">
+                      {session.metrics.loocv_mean_mm > 0
+                        ? `${session.metrics.loocv_mean_mm.toFixed(1)} mm`
+                        : '—'}
+                    </div>
+                  </div>
+                </div>
+
+                {session.metrics.raw_dlt_rms_mm > 0 && (
+                  <div className="text-[10.5px] font-mono text-[#A9B1BC] flex justify-between px-1">
+                    <span>Raw DLT: {session.metrics.raw_dlt_rms_mm.toFixed(1)}mm</span>
+                    <span>
+                      Tilt ({session.metrics.parallelism_status}): P {session.metrics.estimated_pitch_deg.toFixed(1)}° / R {session.metrics.estimated_roll_deg.toFixed(1)}°
+                    </span>
+                  </div>
+                )}
+
+                {session.metrics.warning && (
+                  <div className="text-[11px] text-[#E3B341] bg-[#D29922]/10 border border-[#D29922]/40 rounded-[3px] p-2">
+                    {session.metrics.warning}
+                  </div>
+                )}
+
+                {session.metrics.failure_reason && !session.metrics.passed && (
+                  <div className="text-[11px] text-[#F47067] bg-[#E5534B]/10 border border-[#E5534B]/40 rounded-[3px] p-2">
+                    {session.metrics.failure_reason}
+                  </div>
+                )}
+
+                {session.has_matrix && (
+                  <div className="space-y-2 pt-1 border-t border-[#2C313A]">
+                    <div>
+                      <div className="text-[11px] text-[#A9B1BC] mb-1">Save Profile Name</div>
+                      <input
+                        type="text"
+                        value={profileNameInput}
+                        onChange={(e) => setProfileNameInput(e.target.value)}
+                        className="cad-input"
+                        placeholder="Profile name..."
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSendCommand({
+                            action: 'cal_accept',
+                            profile_name: profileNameInput.trim() || 'Default Setup',
+                          })
+                        }
+                        className="cad-btn cad-btn-success h-8"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>Accept & Apply</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSendCommand({
+                            action: 'cal_accept',
+                            profile_name: profileNameInput.trim() || 'Default Setup',
+                          });
+                          handleSelectSubView('finetune');
+                        }}
+                        className="cad-btn cad-btn-primary h-8"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        <span>Apply & Fine-Tune →</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </SectionPanel>
+            )}
+          </div>
+
+          <div className="col-span-12 lg:col-span-7 xl:col-span-8 flex flex-col gap-2.5 min-h-0">
+            <div className="flex-1 min-h-[260px] cad-panel flex items-center justify-center p-4 bg-[#141619]">
+              <div
+                className="border border-[#39404B] overflow-hidden rounded-[3px] w-full"
+                style={{
+                  aspectRatio: `${dispW_mm} / ${dispH_mm}`,
+                  maxHeight: '100%',
+                  maxWidth: '100%',
+                }}
+              >
+                <canvas
+                  ref={calCanvasRef}
+                  onClick={handleCalCanvasClick}
+                  className="w-full h-full block cursor-crosshair"
+                  title={session?.active ? 'Click anywhere to manually feed calibration coordinate (fallback)' : undefined}
+                />
               </div>
             </div>
-          ) : (
-            /* Setup & Grid Selection View */
-            <div
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                padding: 24,
-                borderRadius: 12,
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 20,
-              }}
-            >
-              <div>
-                <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 4 }}>Select Calibration Density</h3>
-                <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Choose number of calibration points. Higher point counts provide high accuracy and perspective compensation.
-                </p>
-              </div>
 
-              {/* Grid Mode Selection Cards */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                {[
-                  { id: '9_POINT', name: '9-Point High Accuracy', desc: '3x3 Grid (TL, TC, TR, ML, MC, MR, BL, BC, BR) - Recommended for LED walls & screens', recommended: true },
-                  { id: '9_POINT_VAL', name: '9-Point + 4 Validation', desc: '3x3 Fitting Grid + 4 Independent Holdout Validation points for certified real-world accuracy' },
-                  { id: '4_POINT', name: '4-Corner Standard', desc: 'Fastest 4-corner alignment (TL, TR, BR, BL)' },
-                  { id: '5_POINT', name: '5-Point (with Center)', desc: '4 corners + Center validation point' },
-                  { id: '16_POINT', name: '16-Point Studio Grade', desc: '4x4 grid for complex curved projection surfaces' },
-                ].map((mode) => (
-                  <div
-                    key={mode.id}
-                    onClick={() => setSelectedMode(mode.id)}
-                    style={{
-                      padding: 16,
-                      borderRadius: 8,
-                      backgroundColor: selectedMode === mode.id ? 'rgba(56, 189, 248, 0.12)' : 'var(--bg-base)',
-                      border: `1px solid ${selectedMode === mode.id ? '#38bdf8' : 'var(--border-subtle)'}`,
-                      cursor: 'pointer',
-                      transition: 'all 0.15s ease',
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontWeight: 600, fontSize: 13, color: selectedMode === mode.id ? '#38bdf8' : '#fff' }}>
-                        {mode.name}
+            <div className="cad-panel p-2.5 max-h-40 overflow-y-auto shrink-0">
+              <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#A9B1BC] mb-1.5">
+                Calibration Points ({capturedCount} / {session?.points?.length ?? 0})
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10.5px] font-mono">
+                {(session?.points || []).map((pt, idx) => {
+                  const isAct = session?.active && idx === session.current_index;
+                  return (
+                    <div
+                      key={pt.id}
+                      onClick={() =>
+                        session?.active && onSendCommand({ action: 'cal_retry_point', index: idx })
+                      }
+                      className={`px-2 py-1 rounded-[2px] border flex items-center justify-between gap-1 cursor-pointer ${
+                        isAct
+                          ? 'bg-[#1D2D38] border-[#0696D7] text-[#ECEFF4]'
+                          : pt.captured
+                          ? 'bg-[#1B2620] border-[#2C553A] text-[#A9B1BC]'
+                          : 'bg-[#171A1E] border-[#2C313A] text-[#707A88]'
+                      }`}
+                    >
+                      <span className="truncate">
+                        {pt.id}. {pt.name}
                       </span>
-                      {mode.recommended && (
-                        <span style={{ fontSize: 9, padding: '2px 6px', borderRadius: 4, backgroundColor: 'rgba(0,255,170,0.2)', color: '#00ffaa' }}>
-                          Recommended
-                        </span>
-                      )}
+                      <span className={pt.captured ? 'text-[#6AD279]' : ''}>
+                        {pt.captured
+                          ? pt.physical_error_mm > 0
+                            ? `${pt.physical_error_mm.toFixed(1)}mm`
+                            : 'OK'
+                          : '—'}
+                      </span>
                     </div>
-                    <p style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 4 }}>{mode.desc}</p>
-                  </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* === SUB-VIEW 2: 20-POINT FINE TUNING === */}
+      {subView === 'finetune' && (
+        <div className="flex-1 min-h-0">
+          <ManualGridFineTuning state={state} config={config} onSendCommand={onSendCommand} />
+        </div>
+      )}
+
+      {/* === SUB-VIEW 3: 1:1 ACCURACY TEST === */}
+      {subView === 'verify' && (
+        <div className="flex-1 grid grid-cols-12 gap-3 min-h-0">
+          <div className="col-span-12 lg:col-span-4 flex flex-col gap-2.5">
+            <SectionPanel
+              title="1:1 Touch Verification Probe"
+              subtitle="Click anywhere or touch any benchmark target (TL/TR/C/BL/BR)"
+              rightSlot={
+                <span
+                  className={`cad-badge ${
+                    errGrade === 'EXCELLENT' || errGrade === 'GOOD'
+                      ? 'cad-badge-green'
+                      : errGrade === 'WAITING'
+                      ? ''
+                      : 'cad-badge-amber'
+                  }`}
+                >
+                  {errGrade}
+                </span>
+              }
+            >
+              <div className="grid grid-cols-5 gap-1">
+                {[
+                  { label: 'TL', nx: 0.06, ny: 0.06 },
+                  { label: 'TR', nx: 0.94, ny: 0.06 },
+                  { label: 'CTR', nx: 0.5, ny: 0.5 },
+                  { label: 'BL', nx: 0.06, ny: 0.94 },
+                  { label: 'BR', nx: 0.94, ny: 0.94 },
+                ].map((q) => (
+                  <button
+                    key={q.label}
+                    type="button"
+                    onClick={() => setVerifyTarget({ nx: q.nx, ny: q.ny })}
+                    className="cad-btn text-[11px] px-1"
+                  >
+                    {q.label}
+                  </button>
                 ))}
               </div>
 
-              {/* Active Profile Status Badge */}
-              <div
-                style={{
-                  padding: 14,
-                  backgroundColor: 'var(--bg-base)',
-                  borderRadius: 8,
-                  border: '1px solid var(--border-subtle)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                }}
-              >
-                <div>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', textTransform: 'uppercase' }}>ACTIVE CALIBRATION PROFILE</span>
-                  <p style={{ fontSize: 15, fontWeight: 700, color: '#fff', marginTop: 2 }}>
-                    {config?.calibration.calibration_profile_name || 'Exhibition Default'}
-                  </p>
+              <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                <div className="cad-inset p-2">
+                  <div className="text-[9.5px] text-[#707A88]">EXPECTED TARGET</div>
+                  <div className="text-[#ECEFF4]">
+                    {(verifyTarget.nx * dispW_mm).toFixed(0)} × {(verifyTarget.ny * dispH_mm).toFixed(0)} mm
+                  </div>
                 </div>
-                <div
-                  style={{
-                    padding: '4px 10px',
-                    borderRadius: 6,
-                    fontSize: 11,
-                    fontWeight: 700,
-                    backgroundColor: 'rgba(0, 255, 170, 0.15)',
-                    color: qualityColor(config?.calibration.calibration_quality),
-                    border: `1px solid ${qualityColor(config?.calibration.calibration_quality)}`,
-                  }}
-                >
-                  {config?.calibration.calibration_quality || 'CALIBRATED'}
+                <div className="cad-inset p-2">
+                  <div className="text-[9.5px] text-[#707A88]">MEASURED TOUCH</div>
+                  <div className="text-[#58BBE8]">
+                    {activeTrack
+                      ? `${activeTrack.mm_x.toFixed(0)} × ${activeTrack.mm_y.toFixed(0)} mm`
+                      : 'Touch wall...'}
+                  </div>
+                </div>
+                <div className="cad-inset p-2">
+                  <div className="text-[9.5px] text-[#707A88]">ERROR ΔX / ΔY</div>
+                  <div className="text-[#ECEFF4]">
+                    {activeTrack
+                      ? `${errX_mm >= 0 ? '+' : ''}${errX_mm.toFixed(1)} / ${errY_mm >= 0 ? '+' : ''}${errY_mm.toFixed(1)} mm`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="cad-inset p-2">
+                  <div className="text-[9.5px] text-[#707A88]">RADIAL ERROR</div>
+                  <div className="font-semibold text-[#6AD279]">
+                    {errDist_mm !== null ? `${errDist_mm.toFixed(1)} mm` : '—'}
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
 
-          {/* Calibration Completed / Results Card */}
-          {session?.completed && (
+              <div className="cad-inset p-2.5 text-[11px] text-[#A9B1BC] space-y-1">
+                <div className="font-semibold text-[#ECEFF4]">Grading Thresholds</div>
+                <div className="font-mono text-[10.5px]">
+                  ≤ 5mm EXCELLENT · ≤ 15mm GOOD · ≤ 30mm FAIR · &gt; 30mm DRIFT
+                </div>
+                <div className="text-[10.5px] text-[#707A88]">
+                  Tip: Open 20-Point Fine Tuning to correct structural LED seam warp anywhere perimeter error exceeds 10 mm.
+                </div>
+              </div>
+            </SectionPanel>
+          </div>
+
+          <div className="col-span-12 lg:col-span-8 cad-panel flex items-center justify-center p-4 bg-[#141619]">
             <div
+              className="border border-[#39404B] overflow-hidden rounded-[3px] w-full"
               style={{
-                backgroundColor: 'var(--bg-surface)',
-                padding: 24,
-                borderRadius: 12,
-                border: '1px solid var(--accent-cyan)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 18,
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <h3 style={{ fontSize: 18, fontWeight: 800, color: '#fff' }}>Calibration Results</h3>
-                  <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Review fit residuals and accept into live pipeline.</p>
-                </div>
-
-                <div
-                  style={{
-                    padding: '6px 14px',
-                    borderRadius: 6,
-                    fontSize: 13,
-                    fontWeight: 800,
-                    backgroundColor: 'rgba(0,0,0,0.4)',
-                    color: qualityColor(session.metrics.quality),
-                    border: `1px solid ${qualityColor(session.metrics.quality)}`,
-                  }}
-                >
-                  QUALITY: {session.metrics.quality}
-                </div>
-              </div>
-
-              {/* Metric Values Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 10 }} className="mono">
-                <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6, border: '1px solid rgba(0,255,170,0.2)' }}>
-                  <span style={{ fontSize: 10, color: 'var(--accent-cyan)', display: 'block', fontWeight: 700 }}>RMS ERROR</span>
-                  <span style={{ fontSize: 16, fontWeight: 700, color: (session.metrics.rms_pixel_error ?? session.metrics.mean_pixel_error) > 8 ? '#f59e0b' : '#00ffaa' }}>
-                    {session.metrics.rms_pixel_error ?? session.metrics.mean_pixel_error} px
-                  </span>
-                  <span style={{ fontSize: 10, color: 'var(--text-secondary)', display: 'block' }}>
-                    {session.metrics.rms_physical_error_mm ?? session.metrics.mean_physical_error_mm} mm
-                  </span>
-                </div>
-                <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>MEAN ERROR</span>
-                  <span style={{ fontSize: 16, fontWeight: 700, color: '#38bdf8' }}>{session.metrics.mean_pixel_error} px</span>
-                  <span style={{ fontSize: 10, color: 'var(--text-secondary)', display: 'block' }}>{session.metrics.mean_physical_error_mm} mm</span>
-                </div>
-                <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>MAX ERROR</span>
-                  <span style={{ fontSize: 16, fontWeight: 700, color: session.metrics.max_pixel_error > 25 ? '#f43f5e' : '#fff' }}>
-                    {session.metrics.max_pixel_error} px
-                  </span>
-                  <span style={{ fontSize: 10, color: 'var(--text-secondary)', display: 'block' }}>{session.metrics.max_physical_error_mm} mm</span>
-                </div>
-                <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>VALIDATION</span>
-                  <span style={{ fontSize: 16, fontWeight: 700, color: '#00ffaa' }}>{session.metrics.validation_pixel_error} px</span>
-                  <span style={{ fontSize: 10, color: 'var(--text-secondary)', display: 'block' }}>Test Points</span>
-                </div>
-                <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>TOLERANCE</span>
-                  <span style={{ fontSize: 16, fontWeight: 700, color: session.metrics.passed ? '#10b981' : '#f43f5e' }}>
-                    {session.metrics.passed ? 'PASSED' : 'FAILED'}
-                  </span>
-                  <span style={{ fontSize: 10, color: 'var(--text-secondary)', display: 'block' }}>&lt; 30px limit</span>
-                </div>
-              </div>
-
-              {session.metrics.loocv_mean_mm !== undefined && session.metrics.loocv_mean_mm > 0 && (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', backgroundColor: 'rgba(0, 229, 255, 0.08)', border: '1px solid rgba(0, 229, 255, 0.3)', borderRadius: 6, fontSize: 11 }} className="mono">
-                  <span style={{ color: 'var(--accent-cyan)', fontWeight: 600 }}>Leave-One-Out Cross-Validation (LOOCV Holdout):</span>
-                  <span style={{ color: '#fff' }}>
-                    Mean: <strong>{session.metrics.loocv_mean_mm.toFixed(1)} mm</strong> | P95: <strong>{(session.metrics.loocv_p95_mm ?? 0).toFixed(1)} mm</strong> | Max: <strong>{(session.metrics.loocv_max_mm ?? 0).toFixed(1)} mm</strong>
-                  </span>
-                </div>
-              )}
-
-              {/* Advisory warning (e.g. RMS error > 8px) */}
-              {session.metrics.warning && (
-                <div style={{ padding: '10px 14px', backgroundColor: 'rgba(245,158,11,0.12)', border: '1px solid #f59e0b', borderRadius: 6, fontSize: 12, color: '#f59e0b', display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <AlertTriangle size={18} />
-                  <span><strong>Advisory:</strong> {session.metrics.warning}</span>
-                </div>
-              )}
-
-              {session.metrics.failure_reason && (
-                <div style={{ padding: 10, backgroundColor: 'rgba(244,63,94,0.1)', border: '1px solid #f43f5e', borderRadius: 6, fontSize: 12, color: '#f43f5e' }}>
-                  {session.metrics.failure_reason}
-                </div>
-              )}
-
-              {/* Accept & Save Profile Controls */}
-              <div style={{ display: 'flex', gap: 12 }}>
-                <input
-                  type="text"
-                  placeholder="Profile Name (e.g. Main LED Wall)"
-                  value={profileNameInput}
-                  onChange={(e) => setProfileNameInput(e.target.value)}
-                  style={{
-                    flex: 1,
-                    padding: '10px 14px',
-                    backgroundColor: 'var(--bg-base)',
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: 6,
-                    color: '#fff',
-                    fontSize: 13,
-                  }}
-                />
-                <button
-                  onClick={handleAcceptCalibration}
-                  disabled={!session.metrics.passed}
-                  style={{
-                    padding: '10px 22px',
-                    backgroundColor: session.metrics.passed ? '#10b981' : 'var(--bg-surface-active)',
-                    borderRadius: 6,
-                    color: '#fff',
-                    fontWeight: 700,
-                    fontSize: 13,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    cursor: session.metrics.passed ? 'pointer' : 'not-allowed',
-                  }}
-                >
-                  <Save size={16} /> Accept & Activate
-                </button>
-                {onProceedToManualTuning && (
-                  <button
-                    onClick={() => {
-                      handleAcceptCalibration();
-                      onProceedToManualTuning();
-                    }}
-                    disabled={!session.metrics.passed}
-                    style={{
-                      padding: '10px 18px',
-                      backgroundColor: 'rgba(0, 229, 255, 0.15)',
-                      border: '1px solid var(--accent-cyan)',
-                      borderRadius: 6,
-                      color: 'var(--accent-cyan)',
-                      fontWeight: 700,
-                      fontSize: 13,
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      cursor: session.metrics.passed ? 'pointer' : 'not-allowed',
-                    }}
-                    title="Apply calibration and proceed to Manual Grid Fine-Tuning"
-                  >
-                    <Grid size={16} /> Proceed to Manual Fine Tuning →
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Right Column: Live Screen Alignment Canvas during Active Calibration, or Saved Profiles */}
-        {session?.active ? (
-          <div
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              padding: 20,
-              borderRadius: 12,
-              border: '1px solid var(--border-subtle)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 16,
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <h3 style={{ fontSize: 16, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, color: '#fff' }}>
-                  <Target size={18} color="var(--accent-cyan)" /> Live Screen & Hand Alignment
-                </h3>
-                <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                  Real-time visual touch feedback for target calibration
-                </span>
-              </div>
-
-              {/* Auto-capture toggle */}
-              <button
-                onClick={() => onSendCommand({ action: 'cal_toggle_auto_capture' })}
-                style={{
-                  padding: '5px 12px',
-                  borderRadius: 6,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  backgroundColor: session.auto_capture_enabled ? 'rgba(0, 255, 170, 0.15)' : 'var(--bg-base)',
-                  color: session.auto_capture_enabled ? '#00ffaa' : 'var(--text-tertiary)',
-                  border: `1px solid ${session.auto_capture_enabled ? '#00ffaa' : 'var(--border-subtle)'}`,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                }}
-              >
-                <span>Auto-Capture:</span>
-                <span style={{ color: session.auto_capture_enabled ? '#00ffaa' : 'var(--text-secondary)' }}>
-                  {session.auto_capture_enabled ? 'ON' : 'OFF'}
-                </span>
-              </button>
-            </div>
-
-            {/* Canvas Monitor Representation */}
-            <div
-              style={{
-                position: 'relative',
-                width: '100%',
-                height: 320,
-                backgroundColor: '#06080d',
-                borderRadius: 8,
-                overflow: 'hidden',
-                border: '1px solid var(--border-strong)',
+                aspectRatio: `${dispW_mm} / ${dispH_mm}`,
+                maxHeight: '100%',
+                maxWidth: '100%',
               }}
             >
               <canvas
-                ref={calCanvasRef}
-                onClick={handleCanvasClick}
-                title="Click on canvas near target corner to manually capture point"
-                style={{ width: '100%', height: '100%', display: 'block', cursor: 'crosshair' }}
+                ref={verifyCanvasRef}
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setVerifyTarget({
+                    nx: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+                    ny: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)),
+                  });
+                }}
+                className="w-full h-full block cursor-crosshair"
               />
             </div>
-
-            {/* Target Status Cards */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }} className="mono">
-              <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>ACTIVE CORNER</span>
-                <span style={{ fontSize: 13, color: '#00ffaa', fontWeight: 700 }}>
-                  #{session.current_index + 1}: {currentPoint?.name}
-                </span>
-              </div>
-              <div style={{ padding: 10, backgroundColor: 'var(--bg-base)', borderRadius: 6 }}>
-                <span style={{ fontSize: 10, color: 'var(--text-tertiary)', display: 'block' }}>TARGET SEPARATION</span>
-                <span style={{ fontSize: 13, color: session.can_capture === false ? '#f59e0b' : '#00ffaa', fontWeight: 700 }}>
-                  {session.can_capture === false ? 'BLOCKED (< 10cm)' : 'READY TO CAPTURE'}
-                </span>
-              </div>
-            </div>
-
-            {/* Quick Helper Tips */}
-            <div style={{ padding: 12, backgroundColor: 'var(--bg-base)', borderRadius: 8, border: '1px solid var(--border-subtle)', fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              💡 <strong>Operator Tip:</strong> Touch each screen corner with your finger or flat hand. The orange/green glowing reticle shows where LiDAR sees you. Press <strong>[SPACE]</strong> once aligned!
-            </div>
           </div>
-        ) : (
-          <div
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              padding: 20,
-              borderRadius: 12,
-              border: '1px solid var(--border-subtle)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 16,
-            }}
-          >
-            {/* Tab Header: Live Touch Test vs Saved Profiles */}
-            <div style={{ display: 'flex', gap: 8, borderBottom: '1px solid var(--border-subtle)', paddingBottom: 10 }}>
-              <button
-                onClick={() => setRightTab('test')}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  padding: '8px 14px',
-                  borderRadius: 6,
-                  fontSize: 12,
-                  fontWeight: 700,
-                  backgroundColor: rightTab === 'test' ? 'var(--accent-cyan)' : 'transparent',
-                  color: rightTab === 'test' ? '#000' : 'var(--text-secondary)',
-                  border: 'none',
-                  cursor: 'pointer',
-                  transition: 'all 0.15s ease',
-                }}
-              >
-                <Crosshair size={14} /> 1:1 Touch Verification
-              </button>
-              <button
-                onClick={() => setRightTab('profiles')}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  padding: '8px 14px',
-                  borderRadius: 6,
-                  fontSize: 12,
-                  fontWeight: 700,
-                  backgroundColor: rightTab === 'profiles' ? 'var(--accent-cyan)' : 'transparent',
-                  color: rightTab === 'profiles' ? '#000' : 'var(--text-secondary)',
-                  border: 'none',
-                  cursor: 'pointer',
-                  transition: 'all 0.15s ease',
-                }}
-              >
-                <FolderOpen size={14} /> Saved Profiles ({profiles.length})
-              </button>
-            </div>
+        </div>
+      )}
 
-            {rightTab === 'test' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: '#fff', display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <MousePointer size={14} color="#00ffaa" />
-                    <span>Real-time Monitor Touch Alignment</span>
-                  </div>
-                  <button
-                    onClick={handleToggleTouchAnchorMode}
-                    title="Toggle between Fingertip mode (tip of hand cluster) and Wrist/Palm Centroid"
-                    style={{
-                      padding: '4px 10px',
-                      borderRadius: 6,
-                      fontSize: 11,
-                      fontWeight: 600,
-                      backgroundColor: (config?.tracker.touch_anchor_mode || 'FINGERTIP') === 'FINGERTIP' ? 'rgba(0, 255, 170, 0.15)' : 'rgba(56, 189, 248, 0.15)',
-                      color: (config?.tracker.touch_anchor_mode || 'FINGERTIP') === 'FINGERTIP' ? '#00ffaa' : '#38bdf8',
-                      border: `1px solid ${(config?.tracker.touch_anchor_mode || 'FINGERTIP') === 'FINGERTIP' ? '#00ffaa' : '#38bdf8'}`,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    Anchor: {config?.tracker.touch_anchor_mode || 'FINGERTIP'}
-                  </button>
-                </div>
-
-                {/* Canvas representation */}
-                <div
-                  style={{
-                    position: 'relative',
-                    width: '100%',
-                    height: 320,
-                    backgroundColor: '#06080d',
-                    borderRadius: 8,
-                    overflow: 'hidden',
-                    border: '1px solid var(--border-strong)',
-                  }}
-                >
-                  <canvas
-                    ref={testCanvasRef}
-                    style={{ width: '100%', height: '100%', display: 'block' }}
+      {/* === SUB-VIEW 4: SAVED PROFILES === */}
+      {subView === 'profiles' && (
+        <div className="flex-1 grid grid-cols-12 gap-3 min-h-0">
+          <div className="col-span-12 lg:col-span-4">
+            <SectionPanel title="Save Current Calibration Profile">
+              <ParamTooltip
+                title="Profile Name"
+                description="Saves homography matrix, setup fingerprint, local warp points, monitor metadata, and static background baseline."
+              >
+                <div>
+                  <div className="text-[11px] text-[#A9B1BC] mb-1">Profile Identifier</div>
+                  <input
+                    type="text"
+                    value={profileNameInput}
+                    onChange={(e) => setProfileNameInput(e.target.value)}
+                    className="cad-input"
                   />
                 </div>
-
-                <div style={{ padding: 12, backgroundColor: 'var(--bg-base)', borderRadius: 8, border: '1px solid var(--border-subtle)', fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                  🎯 <strong>1:1 Precision Check:</strong> Touch each target (corners and center) directly on your physical screen. The target will turn <strong style={{ color: '#00ffaa' }}>green</strong> with distance error in millimeters when your finger matches the screen coordinates.
-                </div>
+              </ParamTooltip>
+              <button
+                type="button"
+                onClick={() =>
+                  onSendCommand({
+                    action: 'profile_save',
+                    name: profileNameInput.trim() || 'Default Setup',
+                  })
+                }
+                className="cad-btn cad-btn-primary w-full"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Save Active Calibration Snapshot</span>
+              </button>
+              <div className="text-[11px] text-[#707A88]">
+                Active profile status:{' '}
+                <strong className="text-[#ECEFF4]">
+                  {config.calibration.profile_status || 'VALID'}
+                </strong>
               </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: 500, overflowY: 'auto' }}>
-                {profiles.length === 0 ? (
-                  <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
-                    No saved profiles yet. Complete calibration and click Accept to save.
-                  </div>
-                ) : (
-                  profiles.map((p) => (
+            </SectionPanel>
+          </div>
+
+          <div className="col-span-12 lg:col-span-8 cad-panel flex flex-col min-h-0">
+            <div className="px-3.5 py-2 border-b border-[#2C313A] bg-[#20242B] text-[11.5px] font-semibold uppercase tracking-[0.06em]">
+              Stored Calibration Profiles ({profiles.length})
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+              {profiles.length === 0 ? (
+                <div className="text-center py-8 text-[#707A88]">
+                  No profiles stored yet. Run Projective Calibration or click Save Snapshot.
+                </div>
+              ) : (
+                profiles.map((prof) => {
+                  const isCurrent = prof.name === config.calibration.calibration_profile_name;
+                  return (
                     <div
-                      key={p.name}
-                      style={{
-                        padding: 14,
-                        borderRadius: 8,
-                        backgroundColor: 'var(--bg-base)',
-                        border: '1px solid var(--border-subtle)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 8,
-                      }}
+                      key={prof.filename || prof.name}
+                      className={`cad-inset p-3 flex flex-wrap items-center justify-between gap-3 ${
+                        isCurrent ? 'border-[#0696D7]' : ''
+                      }`}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span style={{ fontWeight: 700, fontSize: 14, color: '#fff' }}>{p.name}</span>
-                        <span
-                          style={{
-                            fontSize: 10,
-                            fontWeight: 700,
-                            padding: '2px 8px',
-                            borderRadius: 4,
-                            color: qualityColor(p.quality),
-                            border: `1px solid ${qualityColor(p.quality)}`,
-                          }}
-                        >
-                          {p.quality}
-                        </span>
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[12.5px] font-semibold text-[#ECEFF4] truncate">
+                            {prof.name}
+                          </span>
+                          {isCurrent && <span className="cad-badge cad-badge-blue">ACTIVE</span>}
+                          <span className="cad-badge cad-badge-green">{prof.quality}</span>
+                          {prof.has_local_warp && <span className="cad-badge">TPS WARP</span>}
+                          {prof.has_background && <span className="cad-badge">BG BASELINE</span>}
+                        </div>
+                        <div className="text-[11px] font-mono text-[#707A88]">
+                          {[
+                            prof.mode,
+                            prof.display_res,
+                            prof.monitor_name,
+                            prof.timestamp ? new Date(prof.timestamp).toLocaleString() : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </div>
                       </div>
-
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)' }} className="mono">
-                        <span>{p.res_width}×{p.res_height} px</span>
-                        <span>{(p.width_mm / 1000).toFixed(2)}m × {(p.height_mm / 1000).toFixed(2)}m</span>
-                        <span>Err: {p.mean_pixel_error}px</span>
-                      </div>
-
-                      <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                      <div className="flex items-center gap-1.5">
                         <button
-                          onClick={() => handleLoadProfile(p.name)}
-                          style={{
-                            flex: 1,
-                            padding: '6px 10px',
-                            borderRadius: 6,
-                            backgroundColor: 'var(--bg-surface-active)',
-                            border: '1px solid var(--border-subtle)',
-                            fontSize: 11,
-                            fontWeight: 600,
-                            color: 'var(--accent-cyan)',
-                          }}
+                          type="button"
+                          onClick={() =>
+                            onSendCommand({ action: 'profile_load', name: prof.name })
+                          }
+                          className="cad-btn cad-btn-primary h-7 text-[11px]"
                         >
-                          Load Profile
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          <span>Load</span>
                         </button>
                         <button
-                          onClick={() => handleDeleteProfile(p.name)}
-                          style={{
-                            padding: '6px 10px',
-                            borderRadius: 6,
-                            backgroundColor: 'transparent',
-                            border: '1px solid var(--border-subtle)',
-                            fontSize: 11,
-                            color: 'var(--text-tertiary)',
-                          }}
+                          type="button"
+                          onClick={() =>
+                            onSendCommand({ action: 'profile_delete', name: prof.name })
+                          }
+                          className="cad-btn cad-btn-danger h-7 w-7 p-0"
+                          title="Delete Profile"
                         >
-                          Delete
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>
-                  ))
-                )}
-              </div>
-            )}
+                  );
+                })
+              )}
+            </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 };

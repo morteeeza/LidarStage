@@ -116,6 +116,40 @@ def run_benchmark():
 
     assert p50 < 10.0, f"p50 latency {p50:.2f} ms exceeds 10 ms limit"
     assert p95 < 20.0, f"p95 latency {p95:.2f} ms exceeds 20 ms limit"
+
+    # 4. Native C++20 HyperCore Engine Benchmark
+    from backend.native_engine import NativeLidarEngine, NATIVE_AVAILABLE
+    if NATIVE_AVAILABLE:
+        eng = NativeLidarEngine()
+        cfg_nat = AppConfig()
+        cfg_nat.tracker.streaming_sector_mode = False
+        eng.sync_config(cfg_nat, drop_background=False)
+        from backend.protocol import RawPoint
+        raw_pts = [
+            RawPoint(
+                angle=i * 360.0 / 450.0,
+                distance=(1200 if 40 <= (i * 360.0 / 450.0) <= 50 else (1500 if 180 <= (i * 360.0 / 450.0) <= 195 else 2000)),
+                intensity=200,
+                timestamp_ns=0,
+                is_valid=True,
+            )
+            for i in range(450)
+        ]
+        nat_ms = []
+        for _ in range(300):
+            t0 = time.perf_counter_ns()
+            eng.process_raw_frame(raw_pts, speed_hz=10.0, drop_background=False)
+            t1 = time.perf_counter_ns()
+            nat_ms.append((t1 - t0) / 1e6)
+        eng.close()
+        nat_ms.sort()
+        nat_p50 = statistics.median(nat_ms)
+        nat_p95 = nat_ms[int(len(nat_ms) * 0.95)]
+        print(f"[4] C++20 HyperCore Native Engine (300 frames x 450 pts):")
+        print(f"    - p50 Latency:       {nat_p50:.4f} ms ({nat_p50 * 1000:.1f} us)")
+        print(f"    - p95 Latency:       {nat_p95:.4f} ms ({nat_p95 * 1000:.1f} us)")
+        assert nat_p50 < 1.5, f"Native p50 latency {nat_p50:.3f}ms exceeded 1.5ms target"
+
     print("ALL PERFORMANCE BENCHMARKS PASSED TARGET SPECIFICATIONS.")
 
 

@@ -56,14 +56,39 @@ class BackgroundModel:
         self.default_tolerance_m = default_tolerance_m
 
         self.bins: List[AngularBin] = [AngularBin() for _ in range(self.num_bins)]
-        self.is_calibrated: bool = False
-        self.is_capturing: bool = False
+        self._is_calibrated: bool = False
+        self._is_capturing: bool = False
         self.sensor_state_hash: Optional[str] = None
         self.is_valid: bool = True
         self._pending_sensor_hash: Optional[str] = None
         self.capture_start_time: float = 0.0
+        self._capture_start_perf: float = 0.0
         self.capture_duration_sec: float = capture_duration_sec if capture_duration_sec is not None else 3.0
         self.capture_frame_count: int = 0
+
+    def _check_capture_timeout(self):
+        if self._is_capturing and self._capture_start_perf > 0.0:
+            if (time.perf_counter() - self._capture_start_perf) >= self.capture_duration_sec:
+                if any(len(b.raw_samples) >= 3 for b in self.bins):
+                    self._finalize_capture()
+
+    @property
+    def is_capturing(self) -> bool:
+        self._check_capture_timeout()
+        return self._is_capturing
+
+    @is_capturing.setter
+    def is_capturing(self, val: bool):
+        self._is_capturing = bool(val)
+
+    @property
+    def is_calibrated(self) -> bool:
+        self._check_capture_timeout()
+        return self._is_calibrated
+
+    @is_calibrated.setter
+    def is_calibrated(self, val: bool):
+        self._is_calibrated = bool(val)
 
     def get_bin_index(self, angle_deg: float) -> int:
         return int(math.floor((angle_deg % 360.0) / self.bin_resolution_deg)) % self.num_bins
@@ -77,8 +102,9 @@ class BackgroundModel:
         if duration_sec is not None:
             self.capture_duration_sec = max(0.01, float(duration_sec))
         self.capture_start_time = time.time()
-        self.is_capturing = True
-        self.is_calibrated = False
+        self._capture_start_perf = time.perf_counter()
+        self._is_capturing = True
+        self._is_calibrated = False
         self.is_valid = True
         self._pending_sensor_hash = sensor_state_hash
         self.capture_frame_count = 0
@@ -89,10 +115,10 @@ class BackgroundModel:
         Feeds a LiDAR scan frame during capture.
         Each point is (distance_m, angle_deg, intensity).
         """
-        if not self.is_capturing:
+        if not self._is_capturing:
             return
 
-        now = time.time()
+        now_perf = time.perf_counter()
         self.capture_frame_count += 1
 
         for dist_m, angle_deg, intensity in points:
@@ -101,7 +127,7 @@ class BackgroundModel:
             idx = int(math.floor((angle_deg % 360.0) / self.bin_resolution_deg)) % self.num_bins
             self.bins[idx].raw_samples.append(dist_m)
 
-        if (now - self.capture_start_time) >= self.capture_duration_sec:
+        if (now_perf - self._capture_start_perf) >= self.capture_duration_sec:
             self._finalize_capture()
 
     def _finalize_capture(self):
@@ -117,8 +143,8 @@ class BackgroundModel:
                 b.hit_count = len(b.raw_samples)
             b.raw_samples.clear()
 
-        self.is_capturing = False
-        self.is_calibrated = True
+        self._is_capturing = False
+        self._is_calibrated = True
         self.is_valid = True
         if self._pending_sensor_hash:
             self.sensor_state_hash = self._pending_sensor_hash
@@ -133,7 +159,8 @@ class BackgroundModel:
         Returns True if the point matches the static background within tolerance.
         Points that are static are filtered out from dynamic interactive tracking.
         """
-        if not self.is_calibrated or not self.is_valid or dist_m <= 0.0:
+        self._check_capture_timeout()
+        if not self._is_calibrated or not self.is_valid or dist_m <= 0.0:
             return False
 
         tol = tolerance_m if tolerance_m is not None else self.default_tolerance_m
@@ -149,9 +176,10 @@ class BackgroundModel:
     def clear(self):
         """Clears the baseline background model."""
         self.bins = [AngularBin() for _ in range(self.num_bins)]
-        self.is_calibrated = False
-        self.is_capturing = False
+        self._is_calibrated = False
+        self._is_capturing = False
         self.capture_start_time = 0.0
+        self._capture_start_perf = 0.0
         self.capture_frame_count = 0
         self.sensor_state_hash = None
         self.is_valid = True
@@ -159,9 +187,10 @@ class BackgroundModel:
 
     @property
     def capture_progress(self) -> float:
-        if not self.is_capturing:
-            return 1.0 if self.is_calibrated else 0.0
-        elapsed = time.time() - self.capture_start_time
+        self._check_capture_timeout()
+        if not self._is_capturing:
+            return 1.0 if self._is_calibrated else 0.0
+        elapsed = time.perf_counter() - self._capture_start_perf
         return min(1.0, max(0.0, elapsed / self.capture_duration_sec))
 
     def to_dict(self) -> Dict[str, Any]:

@@ -5,11 +5,18 @@ bounded backoff reconnection, watchdog health monitoring, and synthetic/replay f
 """
 
 from collections import deque
+import ctypes
 import math
 import os
 import threading
 import time
 from typing import Optional, List, Callable, Dict, Any
+
+if os.name == "nt":
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
 
 try:
     import serial
@@ -176,6 +183,9 @@ class LidarTransport:
         while self._running:
             port = self._find_target_port()
             if not port:
+                if not getattr(self.config, "auto_reconnect", True):
+                    self._running = False
+                    break
                 time.sleep(backoff)
                 backoff = min(backoff * 1.5, self.config.max_backoff_sec)
                 continue
@@ -227,6 +237,9 @@ class LidarTransport:
                     except Exception:
                         pass
                     self._serial = None
+                if not getattr(self.config, "auto_reconnect", True):
+                    self._running = False
+                    break
                 time.sleep(backoff)
                 backoff = min(backoff * 1.5, self.config.max_backoff_sec)
 

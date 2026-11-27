@@ -1,461 +1,418 @@
-import React, { useState, useEffect } from 'react';
-import { useLidarStream } from './hooks/useLidarStream';
-import { StageCanvas } from './components/StageCanvas';
-import { SetupWorkflow } from './components/SetupWorkflow';
-import { CalibrationView } from './components/CalibrationView';
-import { PointerControlPanel } from './components/PointerControlPanel';
-import { StageOutputView } from './components/StageOutputView';
-import { OutputManager } from './components/OutputManager';
-import { OutputWindowLauncher } from './components/OutputWindowLauncher';
-import { DiagnosticsPanel } from './components/DiagnosticsPanel';
-import { ReplayControls } from './components/ReplayControls';
-import { PresetSelector } from './components/PresetSelector';
-import { ManualGridFineTuning } from './components/ManualGridFineTuning';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
-  Monitor,
   Wrench,
   Crosshair,
-  MousePointer,
-  Radio,
+  Sliders,
+  Monitor,
+  Share2,
   Activity,
-  Film,
-  Maximize2,
-  Minimize2,
-  Tv,
-  AlertOctagon,
-  ChevronDown,
-  Layers,
-  Grid,
+  Maximize,
+  Minimize,
+  EyeOff,
+  Eye,
+  ShieldAlert,
+  Check,
+  X,
 } from 'lucide-react';
+import { useLidarStream } from './hooks/useLidarStream';
+import { ActiveTab, AppConfig } from './types';
+import { PresetSelector } from './components/PresetSelector';
+import { SetupWorkflow } from './components/SetupWorkflow';
+import { CalibrationView } from './components/CalibrationView';
+import { TrackingPanel } from './components/TrackingPanel';
+import { StageWorkspace } from './components/StageWorkspace';
+import { StageCanvas } from './components/StageCanvas';
+import { StageOutputView } from './components/StageOutputView';
+import { OutputManager } from './components/OutputManager';
+import { DiagnosticsWorkspace } from './components/DiagnosticsWorkspace';
 
-export const App: React.FC = () => {
-  const { state, config, presets, profiles, isConnected, ports, monitors, recordings, sendCommand } = useLidarStream();
+const WORKSTATION_TABS: { id: ActiveTab; step: string; label: string; icon: any }[] = [
+  { id: 'setup', step: '1', label: 'Setup', icon: Wrench },
+  { id: 'calibrate', step: '2', label: 'Calibrate', icon: Crosshair },
+  { id: 'tracking', step: '3', label: 'Tracking', icon: Sliders },
+  { id: 'stage', step: '4', label: 'Stage', icon: Monitor },
+  { id: 'outputs', step: '5', label: 'Outputs', icon: Share2 },
+  { id: 'diagnostics', step: '6', label: 'Diagnostics', icon: Activity },
+];
 
-  // Detect standalone output window mode (e.g. /?mode=output or /?mode=stage)
-  const [isStandaloneOutput] = useState<boolean>(() => {
-    const params = new URLSearchParams(window.location.search);
-    const m = params.get('mode');
-    return m === 'output' || m === 'stage' || m === 'calibrate';
-  });
+export function App() {
+  const {
+    state,
+    config,
+    presets,
+    profiles,
+    isConnected,
+    ports,
+    monitors,
+    recordings,
+    sensorMaster,
+    pointerLogs,
+    telemetrySnapshot,
+    notifications,
+    lastSavedAt,
+    profileWarnings,
+    dismissNotification,
+    clearProfileWarnings,
+    sendCommand,
+  } = useLidarStream();
 
-  const [activeTab, setActiveTab] = useState<
-    'setup' | 'calibration' | 'manual_tuning' | 'stage' | 'pointer' | 'outputs' | 'diagnostics' | 'replay'
-  >('setup');
+  const urlParams = new URLSearchParams(window.location.search);
+  const urlMode = urlParams.get('mode');
 
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-  const [presentationMode, setPresentationMode] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<ActiveTab>('setup');
+  const [presentationMode, setPresentationMode] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
-  // Toggle fullscreen
-  const toggleFullscreen = () => {
+  const toggleFullscreen = useCallback(() => {
     if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => {});
+      document.documentElement.requestFullscreen().catch(() => {});
     } else {
-      document.exitFullscreen().then(() => setIsFullscreen(false)).catch(() => {});
+      document.exitFullscreen().catch(() => {});
     }
-  };
-
-  // Fetch monitors on startup
-  useEffect(() => {
-    sendCommand({ action: 'list_monitors' });
   }, []);
 
-  // Global Keyboard shortcuts: Emergency Stop [ESC / F12], Navigation, Fullscreen
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // Global Emergency Stop on ESC or F12
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Global workstation hotkeys (respecting text input & active calibration captures)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === 'F12') {
-        sendCommand({ action: 'pointer_emergency_stop', reason: `Hotkey [${e.key}] Pressed` });
-        return;
+        if (state?.pointer?.pointer_enabled && !state?.pointer?.emergency_stop) {
+          sendCommand({
+            action: 'pointer_emergency_stop',
+            reason: `Global hotkey ${e.key} triggered`,
+          });
+        }
+        if (e.key === 'Escape' && presentationMode) {
+          setPresentationMode(false);
+        }
       }
 
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (state?.calibration_session?.active) return; // Calibration captures use Space/Enter/R
 
-      if (e.key === 'p' || e.key === 'P') {
-        setPresentationMode((prev) => !prev);
-      } else if (e.key === 'f' || e.key === 'F') {
-        toggleFullscreen();
-      } else if (e.key === '1') {
-        setActiveTab('setup');
-      } else if (e.key === '2') {
-        setActiveTab('calibration');
-      } else if (e.key === '3') {
-        setActiveTab('manual_tuning');
-      } else if (e.key === '4') {
-        setActiveTab('stage');
-      } else if (e.key === '5') {
-        setActiveTab('pointer');
-      } else if (e.key === '6') {
-        setActiveTab('outputs');
+      const key = e.key.toLowerCase();
+      if (key === 'f') toggleFullscreen();
+      else if (key === 'p') setPresentationMode((v) => !v);
+      else if (e.key >= '1' && e.key <= '6') {
+        const idx = Number(e.key) - 1;
+        if (WORKSTATION_TABS[idx]) setActiveTab(WORKSTATION_TABS[idx].id);
       }
     };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [presentationMode, sendCommand, state?.pointer, state?.calibration_session?.active, toggleFullscreen]);
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [sendCommand]);
+  const handleUpdateConfig = useCallback(
+    (newConfig: AppConfig) => {
+      sendCommand({ action: 'update_config', config: newConfig });
+    },
+    [sendCommand]
+  );
 
-  const handleSelectPreset = (name: string) => {
-    sendCommand({ action: 'set_preset', name });
-  };
-
-  const handleUpdateConfig = (newConfig: any) => {
-    sendCommand({ action: 'update_config', config: newConfig });
-  };
-
-  const handleOpenOutputWindow = (customMonitorId?: number) => {
-    const targetMonId = customMonitorId !== undefined ? customMonitorId : (config?.display?.output_monitor_id || 0);
-
-    // Direct single native window launch/snap via Python backend on target monitor coordinates
-    sendCommand({
-      action: 'launch_target_window',
-      monitor_id: targetMonId,
-      url: window.location.origin + '/?mode=output',
-    });
-  };
-
-  // If running as standalone output window on secondary display:
-  if (isStandaloneOutput) {
+  // Standalone Window Modes (?mode=output | stage | calibrate)
+  if (urlMode === 'output') {
     return (
-      <div style={{ width: '100vw', height: '100vh', backgroundColor: '#000', overflow: 'hidden' }}>
-        <StageOutputView state={state} standalone={true} />
+      <div className="w-screen h-screen bg-black overflow-hidden">
+        <StageOutputView state={state} standalone />
+      </div>
+    );
+  }
+  if (urlMode === 'stage') {
+    return (
+      <div className="w-screen h-screen bg-[#0F1114] overflow-hidden">
+        <StageCanvas state={state} config={config} presentationMode />
+      </div>
+    );
+  }
+  if (urlMode === 'calibrate') {
+    return (
+      <div className="w-screen h-screen bg-[#141619] p-3 overflow-hidden">
+        {config && (
+          <CalibrationView
+            config={config}
+            state={state}
+            monitors={monitors}
+            profiles={profiles}
+            profileWarnings={profileWarnings}
+            onClearProfileWarnings={clearProfileWarnings}
+            onUpdateConfig={handleUpdateConfig}
+            onSendCommand={sendCommand}
+          />
+        )}
       </div>
     );
   }
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', width: '100vw', height: '100vh', backgroundColor: 'var(--bg-base)' }}>
-      {/* Top Header & Navigation Bar */}
-      {!presentationMode && (
-        <header
-          style={{
-            height: 56,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            padding: '0 20px',
-            backgroundColor: 'var(--bg-surface)',
-            borderBottom: '1px solid var(--border-subtle)',
-            zIndex: 10,
-          }}
-        >
-          {/* Product Brand & Hardware Status Badge */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <div
-                style={{
-                  width: 30,
-                  height: 30,
-                  borderRadius: 8,
-                  backgroundColor: 'rgba(0,255,170,0.12)',
-                  border: '1px solid var(--accent-cyan)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <div style={{ width: 8, height: 8, borderRadius: '50%', backgroundColor: 'var(--accent-cyan)' }} />
-              </div>
-              <div>
-                <h1 style={{ fontSize: 13, fontWeight: 800, letterSpacing: '0.06em', color: '#fff', lineHeight: 1.2 }}>LIDARSTAGE</h1>
-                <span style={{ fontSize: 9, color: 'var(--text-tertiary)', letterSpacing: '0.08em', fontWeight: 600 }}>STUDIO CORE</span>
-              </div>
-            </div>
+  const pointerArmed = Boolean(state?.pointer?.pointer_enabled && !state?.pointer?.emergency_stop);
+  const hasHomography = Boolean(config?.calibration?.homography_matrix);
+  const profileStatus = config?.calibration?.profile_status || 'VALID';
 
-            {/* Live Sensor Hardware Status Pill */}
-            <div
-              onClick={() => setActiveTab('setup')}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '4px 10px',
-                backgroundColor: 'var(--bg-base)',
-                borderRadius: 20,
-                border: '1px solid var(--border-subtle)',
-                cursor: 'pointer',
-              }}
-              title="Click to configure hardware sensor and ports"
-            >
-              <div
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: '50%',
-                  backgroundColor: (state?.is_serial_connected || (state?.source === 'serial' && state?.connected))
-                    ? '#00ffaa'
-                    : state?.source === 'mock'
-                    ? '#f59e0b'
-                    : '#f43f5e',
-                  boxShadow: (state?.is_serial_connected || (state?.source === 'serial' && state?.connected))
-                    ? '0 0 8px #00ffaa'
-                    : 'none',
-                }}
-              />
-              <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                {state?.source === 'serial'
-                  ? (state?.is_serial_connected || state?.connected ? `${state?.port || 'COM'} • ${state?.speed_hz || 10}Hz` : 'Connecting Serial...')
-                  : state?.source === 'mock'
-                  ? 'Virtual Mock'
-                  : 'Replay Feed'}
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#141619] text-[#ECEFF4] overflow-hidden select-none">
+      {/* === Autodesk Industrial Top Application Header === */}
+      {!presentationMode && (
+        <header className="h-11 px-3 bg-[#1C1F24] border-b border-[#2C313A] flex items-center justify-between gap-3 shrink-0">
+          {/* Brand + Connection Link */}
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="w-5 h-5 rounded-[2px] bg-[#0696D7] flex items-center justify-center font-mono text-[11px] font-bold text-white">
+                L
+              </div>
+              <span className="text-[13px] font-semibold tracking-[0.04em] text-[#ECEFF4]">
+                LIDARSTAGE
+              </span>
+              <span className="text-[10.5px] font-mono text-[#707A88] hidden md:inline">
+                WORKSTATION
               </span>
             </div>
 
-            {/* Quick Source Switcher */}
-            <div style={{ display: 'flex', backgroundColor: 'var(--bg-base)', padding: 2, borderRadius: 6, border: '1px solid var(--border-subtle)' }}>
-              <button
-                onClick={() => sendCommand({ action: 'set_source', source: 'serial' })}
-                style={{
-                  padding: '3px 8px',
-                  borderRadius: 4,
-                  fontSize: 10,
-                  fontWeight: 700,
-                  backgroundColor: state?.source === 'serial' ? 'var(--accent-cyan)' : 'transparent',
-                  color: state?.source === 'serial' ? '#000' : 'var(--text-secondary)',
-                }}
-                title="Switch to live hardware serial LiDAR"
-              >
-                SERIAL
-              </button>
-              <button
-                onClick={() => sendCommand({ action: 'set_source', source: 'mock' })}
-                style={{
-                  padding: '3px 8px',
-                  borderRadius: 4,
-                  fontSize: 10,
-                  fontWeight: 700,
-                  backgroundColor: state?.source === 'mock' ? '#f59e0b' : 'transparent',
-                  color: state?.source === 'mock' ? '#000' : 'var(--text-secondary)',
-                }}
-                title="Switch to synthetic simulated test feed"
-              >
-                MOCK
-              </button>
+            <div className="h-4 w-px bg-[#2C313A]" />
+
+            <div className="flex items-center gap-2 text-[11px] font-mono">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  !isConnected
+                    ? 'bg-[#E5534B]'
+                    : state?.is_streaming
+                    ? 'bg-[#3FB950]'
+                    : 'bg-[#D29922]'
+                }`}
+              />
+              <span className="text-[#A9B1BC] truncate max-w-[140px]">
+                {!isConnected ? 'WS OFFLINE' : state?.port || 'CONNECTED'}
+              </span>
+              {isConnected && state && (
+                <span className="text-[#707A88] hidden lg:inline">
+                  {state.fps.toFixed(0)} FPS · {state.latency_ms.toFixed(1)} ms · {state.point_count} pts
+                </span>
+              )}
             </div>
           </div>
 
-          {/* Navigation View Tabs */}
-          <nav style={{ display: 'flex', gap: 4, backgroundColor: 'var(--bg-base)', padding: 3, borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-            {[
-              { id: 'setup', label: '1. Setup & Sensor', icon: Wrench },
-              { id: 'calibration', label: '2. Calibration', icon: Crosshair },
-              { id: 'manual_tuning', label: '2.1 Fine Tuning (Manual Grid)', icon: Grid },
-              { id: 'stage', label: '3. Stage', icon: Monitor },
-              { id: 'pointer', label: '4. Pointer Control', icon: MousePointer },
-              { id: 'outputs', label: '5. Outputs', icon: Radio },
-              { id: 'diagnostics', label: 'Diagnostics', icon: Activity },
-              { id: 'replay', label: 'Replay', icon: Film },
-            ].map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  onClick={() => setActiveTab(tab.id as any)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    padding: '6px 12px',
-                    borderRadius: 6,
-                    fontSize: 12,
-                    fontWeight: isActive ? 600 : 500,
-                    backgroundColor: isActive ? 'var(--bg-surface-active)' : 'transparent',
-                    color: isActive ? '#fff' : 'var(--text-secondary)',
-                    transition: 'all 0.15s ease',
-                  }}
-                >
-                  <Icon size={14} color={isActive ? 'var(--accent-cyan)' : 'currentColor'} />
-                  {tab.label}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Right Header Actions */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            {/* Quick Emergency Stop Button */}
-            <button
-              onClick={() => sendCommand({ action: 'pointer_emergency_stop', reason: 'Header Quick Stop' })}
-              title="Global Emergency Stop (ESC / F12)"
-              style={{
-                padding: '6px 12px',
-                backgroundColor: state?.pointer?.emergency_stop ? '#f43f5e' : 'rgba(244, 63, 94, 0.15)',
-                border: '1px solid #f43f5e',
-                borderRadius: 6,
-                color: '#fff',
-                fontSize: 11,
-                fontWeight: 700,
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-              }}
-            >
-              <AlertOctagon size={14} /> STOP [ESC]
-            </button>
-
-            {/* Presets */}
-            {config && (
+          {/* Center / Right Preset & Status Controls */}
+          <div className="flex items-center gap-2 shrink-0">
+            {config && presets.length > 0 && (
               <PresetSelector
-                currentPreset={config.preset_name}
                 presets={presets}
-                onSelectPreset={handleSelectPreset}
+                activePreset={config.preset_name}
+                onSelect={(name) => sendCommand({ action: 'set_preset', name })}
               />
             )}
 
-            {/* Presentation Mode */}
-            <button
-              onClick={() => setPresentationMode(true)}
-              title="Presentation Mode (P) - Full-bleed display for exhibitions"
-              style={{
-                padding: '6px 10px',
-                backgroundColor: 'var(--bg-surface-hover)',
-                border: '1px solid var(--border-subtle)',
-                borderRadius: 6,
-                color: 'var(--text-secondary)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                fontSize: 11,
-                fontWeight: 600,
-              }}
+            <span
+              className={`cad-badge hidden sm:inline-flex ${
+                !hasHomography
+                  ? ''
+                  : profileStatus === 'INVALIDATED'
+                  ? 'cad-badge-amber'
+                  : 'cad-badge-green'
+              }`}
+              title={
+                hasHomography
+                  ? `Profile: ${config?.calibration?.calibration_profile_name ?? 'Active'} (${profileStatus})`
+                  : 'No projective calibration applied'
+              }
             >
-              <Tv size={14} /> Fullscreen
-            </button>
+              {!hasHomography
+                ? 'UNCALIBRATED'
+                : profileStatus === 'INVALIDATED'
+                ? 'NEEDS RECAL'
+                : 'CALIBRATED'}
+            </span>
 
-            {/* Fullscreen Toggle */}
+            {lastSavedAt && (
+              <span className="text-[10.5px] font-mono text-[#6AD279] hidden xl:inline-flex items-center gap-1">
+                <Check className="w-3 h-3" /> Saved
+              </span>
+            )}
+
+            {pointerArmed && (
+              <button
+                type="button"
+                onClick={() =>
+                  sendCommand({
+                    action: 'pointer_emergency_stop',
+                    reason: 'Header Emergency Stop',
+                  })
+                }
+                className="cad-btn cad-btn-danger h-7 text-[11px]"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>E-STOP</span>
+              </button>
+            )}
+
             <button
-              onClick={toggleFullscreen}
-              title="Toggle Fullscreen (F)"
-              style={{
-                padding: 6,
-                backgroundColor: 'transparent',
-                color: 'var(--text-secondary)',
-              }}
+              type="button"
+              onClick={() => setPresentationMode(true)}
+              className="cad-btn h-7 w-7 p-0"
+              title="Clean View (P)"
             >
-              {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+              <EyeOff className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="cad-btn h-7 w-7 p-0"
+              title="Fullscreen (F)"
+            >
+              {isFullscreen ? <Minimize className="w-3.5 h-3.5" /> : <Maximize className="w-3.5 h-3.5" />}
             </button>
           </div>
         </header>
       )}
 
-      {/* Main Workspace Area */}
-      <main style={{ flex: 1, position: 'relative', overflow: 'hidden' }}>
-        {/* Stage View (Always mounted so rendering stays warm) */}
-        <div style={{ width: '100%', height: '100%', display: activeTab === 'stage' || presentationMode ? 'block' : 'none' }}>
-          <StageCanvas state={state} presentationMode={presentationMode} />
-        </div>
+      {/* === 6-Stage Linear Workstation Navigation Bar === */}
+      {!presentationMode && (
+        <nav className="h-9 px-3 bg-[#181B20] border-b border-[#2C313A] flex items-center gap-1 overflow-x-auto shrink-0">
+          {WORKSTATION_TABS.map((t) => {
+            const Icon = t.icon;
+            const active = activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTab(t.id)}
+                className={`cad-nav-tab ${active ? 'cad-nav-tab-active' : ''}`}
+              >
+                <span
+                  className={`font-mono text-[10.5px] px-1.5 py-0.2 rounded-[2px] ${
+                    active ? 'bg-[#0696D7] text-white' : 'bg-[#252A32] text-[#707A88]'
+                  }`}
+                >
+                  {t.step}
+                </span>
+                <Icon className={`w-3.5 h-3.5 ${active ? 'text-[#58BBE8]' : 'text-[#707A88]'}`} />
+                <span>{t.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
-        {/* 1. Setup Workflow */}
-        {!presentationMode && activeTab === 'setup' && (
-          <div style={{ width: '100%', height: '100%', overflowY: 'auto', padding: '24px 0' }}>
-            <SetupWorkflow
-              config={config}
-              state={state}
-              ports={ports}
-              onUpdateConfig={handleUpdateConfig}
-              onSendCommand={sendCommand}
-              onProceedToCalibration={() => setActiveTab('calibration')}
-            />
-          </div>
-        )}
-
-        {/* 2. Calibration View */}
-        {!presentationMode && activeTab === 'calibration' && (
-          <div style={{ width: '100%', height: '100%', overflowY: 'auto', padding: '24px 0' }}>
-            <CalibrationView
-              state={state}
-              config={config}
-              profiles={profiles}
-              monitors={monitors}
-              onSendCommand={sendCommand}
-              onUpdateConfig={handleUpdateConfig}
-              onOpenOutputWindow={handleOpenOutputWindow}
-              onProceedToManualTuning={() => setActiveTab('manual_tuning')}
-            />
-          </div>
-        )}
-
-        {/* 2.1 Manual Grid Fine Tuning */}
-        {!presentationMode && activeTab === 'manual_tuning' && (
-          <div style={{ width: '100%', height: '100%', overflowY: 'auto', padding: '24px 0' }}>
-            <ManualGridFineTuning
-              state={state}
-              config={config}
-              onSendCommand={sendCommand}
-              onOpenOutputWindow={handleOpenOutputWindow}
-              onProceedToStage={() => setActiveTab('stage')}
-            />
-          </div>
-        )}
-
-        {/* 3. Pointer Control Panel */}
-        {!presentationMode && activeTab === 'pointer' && (
-          <div style={{ width: '100%', height: '100%', overflowY: 'auto', padding: '24px 0' }}>
-            <PointerControlPanel state={state} config={config} onSendCommand={sendCommand} />
-          </div>
-        )}
-
-        {/* 4. Outputs & Multi-Monitor */}
-        {!presentationMode && activeTab === 'outputs' && (
-          <div style={{ width: '100%', height: '100%', overflowY: 'auto', padding: '24px 0', display: 'flex', flexDirection: 'column', gap: 24, maxWidth: 1080, margin: '0 auto' }}>
-            <OutputWindowLauncher
-              monitors={monitors}
-              displayConfig={config?.display}
-              onRefreshMonitors={() => sendCommand({ action: 'list_monitors' })}
-              onUpdateDisplayConfig={(dCfg) => {
-                if (config) handleUpdateConfig({ ...config, display: { ...config.display, ...dCfg } });
-              }}
-              onLaunchWindow={handleOpenOutputWindow}
-              onSendCommand={sendCommand}
-            />
-            <OutputManager
-              config={config}
-              state={state}
-              onUpdateConfig={handleUpdateConfig}
-              onSendCommand={sendCommand}
-            />
-          </div>
-        )}
-
-        {/* 5. Diagnostics Panel */}
-        {!presentationMode && activeTab === 'diagnostics' && (
-          <div style={{ width: '100%', height: '100%', overflowY: 'auto', padding: '24px 0' }}>
-            <DiagnosticsPanel state={state} onSendCommand={sendCommand} />
-          </div>
-        )}
-
-        {/* 6. Replay Controls */}
-        {!presentationMode && activeTab === 'replay' && (
-          <div style={{ width: '100%', height: '100%', overflowY: 'auto', padding: '24px 0' }}>
-            <ReplayControls state={state} recordings={recordings} onSendCommand={sendCommand} />
-          </div>
-        )}
-
-        {/* Exit Presentation Mode Floating Overlay */}
+      {/* === Main Stage Body === */}
+      <main className="flex-1 min-h-0 p-3 relative overflow-y-auto lg:overflow-hidden">
         {presentationMode && (
           <button
+            type="button"
             onClick={() => setPresentationMode(false)}
-            style={{
-              position: 'absolute',
-              top: 16,
-              right: 16,
-              padding: '8px 14px',
-              backgroundColor: 'rgba(18, 21, 28, 0.85)',
-              backdropFilter: 'blur(8px)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 6,
-              color: '#fff',
-              fontSize: 12,
-              fontWeight: 600,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              zIndex: 100,
-            }}
+            className="cad-btn fixed top-3 right-3 z-50 opacity-75 hover:opacity-100"
           >
-            Exit Stage Only (P)
+            <Eye className="w-3.5 h-3.5" />
+            <span>Exit Clean View (P / ESC)</span>
           </button>
+        )}
+
+        {!config ? (
+          <div className="h-full flex items-center justify-center text-[#A9B1BC] font-mono text-[12px]">
+            Connecting to LidarStage backend on WebSocket /ws...
+          </div>
+        ) : (
+          <>
+            {activeTab === 'setup' && (
+              <SetupWorkflow
+                config={config}
+                state={state}
+                ports={ports}
+                monitors={monitors}
+                sensorMaster={sensorMaster}
+                onUpdateConfig={handleUpdateConfig}
+                onSendCommand={sendCommand}
+                onNavigateTab={(tab) => setActiveTab(tab)}
+              />
+            )}
+
+            {activeTab === 'calibrate' && (
+              <CalibrationView
+                config={config}
+                state={state}
+                monitors={monitors}
+                profiles={profiles}
+                profileWarnings={profileWarnings}
+                onClearProfileWarnings={clearProfileWarnings}
+                onUpdateConfig={handleUpdateConfig}
+                onSendCommand={sendCommand}
+              />
+            )}
+
+            {activeTab === 'tracking' && (
+              <TrackingPanel
+                config={config}
+                state={state}
+                onUpdateConfig={handleUpdateConfig}
+                onSendCommand={sendCommand}
+              />
+            )}
+
+            {activeTab === 'stage' && (
+              <StageWorkspace
+                state={state}
+                config={config}
+                presentationMode={presentationMode}
+                onTogglePresentation={() => setPresentationMode((v) => !v)}
+                onToggleFullscreen={toggleFullscreen}
+              />
+            )}
+
+            {activeTab === 'outputs' && (
+              <OutputManager
+                config={config}
+                state={state}
+                monitors={monitors}
+                pointerLogs={pointerLogs}
+                onUpdateConfig={handleUpdateConfig}
+                onSendCommand={sendCommand}
+              />
+            )}
+
+            {activeTab === 'diagnostics' && (
+              <DiagnosticsWorkspace
+                state={state}
+                telemetrySnapshot={telemetrySnapshot}
+                recordings={recordings}
+                onSendCommand={sendCommand}
+              />
+            )}
+          </>
+        )}
+
+        {/* Toast Notifications */}
+        {notifications.length > 0 && !presentationMode && (
+          <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-1.5 max-w-md pointer-events-auto">
+            {notifications.slice(0, 3).map((n) => (
+              <div
+                key={n.id}
+                className={`px-3 py-2 rounded-[3px] border text-[11.5px] flex items-center justify-between gap-3 shadow-lg ${
+                  n.level === 'error'
+                    ? 'bg-[#2A181A] border-[#E5534B] text-[#FFB3AF]'
+                    : n.level === 'warning'
+                    ? 'bg-[#2A2315] border-[#D29922] text-[#F2D184]'
+                    : n.level === 'success'
+                    ? 'bg-[#17281E] border-[#3FB950] text-[#9BE9A8]'
+                    : 'bg-[#1C1F24] border-[#39404B] text-[#ECEFF4]'
+                }`}
+              >
+                <span className="truncate">{n.message}</span>
+                <button
+                  type="button"
+                  onClick={() => dismissNotification(n.id)}
+                  className="text-current opacity-70 hover:opacity-100 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
         )}
       </main>
     </div>
   );
-};
+}
+
+export default App;

@@ -58,7 +58,7 @@ def cal_crc8(data: bytes, length: Optional[int] = None) -> int:
     return crc
 
 
-@dataclass
+@dataclass(slots=True)
 class RawPoint:
     angle: float                 # Degrees [0.0, 360.0)
     distance: int                # Millimeters
@@ -136,7 +136,7 @@ class LdLidarPacketFramer:
         Uses single-pass cursor indexing to avoid O(N^2) bytearray slicing.
         """
         if arrival_time_ns is None:
-            arrival_time_ns = time.monotonic_ns()
+            arrival_time_ns = time.perf_counter_ns()
 
         self.diagnostics.bytes_received += len(data)
         self.buffer.extend(data)
@@ -206,7 +206,7 @@ class LdLidarPacketFramer:
         Decodes a verified 47-byte packet.
         Follows ldlidar_dataprocess.cpp angle interpolation and endianness.
         """
-        now_ns = arrival_time_ns if arrival_time_ns is not None else time.monotonic_ns()
+        now_ns = arrival_time_ns if arrival_time_ns is not None else time.perf_counter_ns()
         self.diagnostics.last_packet_time = time.time()
 
         # Unpack header fields:
@@ -289,7 +289,7 @@ class FrameAssembler:
         self.get_session_meta = get_session_meta
         self.diagnostics = diagnostics
         self.max_scan_age_sec = max(0.1, float(max_scan_age_sec))
-        self.scan_start_mono: float = time.monotonic()
+        self.scan_start_mono: float = time.perf_counter()
         self.current_speed_hz: float = 10.0
         self.scan_session_id: Optional[str] = None
         self.scan_generation: int = 0
@@ -302,12 +302,12 @@ class FrameAssembler:
         self.last_angle = 0.0
         self.scan_session_id = None
         self.scan_generation = 0
-        self.scan_start_mono = time.monotonic()
+        self.scan_start_mono = time.perf_counter()
 
     def add_packet(self, packet: DecodedPacket) -> Optional[List[RawPoint]]:
         self.current_speed_hz = packet.speed_dps / 360.0 if packet.speed_dps > 0 else 10.0
         completed_frame: Optional[List[RawPoint]] = None
-        now_mono = time.monotonic()
+        now_mono = time.perf_counter()
 
         # Check maximum scan age to prevent processing stale accumulated scans
         if self.accumulated_points and (now_mono - self.scan_start_mono) > self.max_scan_age_sec:
@@ -344,7 +344,7 @@ class FrameAssembler:
             # Check 360° boundary transition: > 340 to < 20
             if pt.angle < 20.0 and self.last_angle > 340.0:
                 if len(self.accumulated_points) >= 100:  # Minimum reasonable point count for full scan
-                    arrival_mono = time.monotonic()
+                    arrival_mono = time.perf_counter()
                     completed_frame = list(self.accumulated_points)
                     if self.diagnostics:
                         self.diagnostics.completed_scans += 1
@@ -361,7 +361,7 @@ class FrameAssembler:
                         except TypeError:
                             self.on_frame(completed_frame, self.current_speed_hz)
                     self.accumulated_points.clear()
-                    self.scan_start_mono = time.monotonic()
+                    self.scan_start_mono = time.perf_counter()
                     if self.get_session_meta:
                         self.scan_session_id, self.scan_generation = self.get_session_meta()
             self.accumulated_points.append(pt)
@@ -373,7 +373,7 @@ class FrameAssembler:
                 self.diagnostics.incomplete_scans += 1
             completed_frame = list(self.accumulated_points)
             self.accumulated_points.clear()
-            self.scan_start_mono = time.monotonic()
+            self.scan_start_mono = time.perf_counter()
 
         return completed_frame
 

@@ -43,6 +43,7 @@ class MonitorInfo:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.monitor_id,
+            "monitor_id": self.monitor_id,
             "name": self.name,
             "left": self.left,
             "top": self.top,

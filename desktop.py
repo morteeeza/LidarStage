@@ -5,9 +5,16 @@ without browser navigation bars, tabs, or bookmarks.
 Manages the backend server lifecycle automatically.
 """
 
+import ctypes
 import os
 import sys
 import time
+
+if os.name == "nt":
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
 import urllib.request
 import subprocess
 import threading

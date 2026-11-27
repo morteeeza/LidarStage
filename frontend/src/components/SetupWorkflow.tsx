@@ -1,2861 +1,1778 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { AppConfig, LidarState, PortInfo } from '../types';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
-  Radio,
+  Usb,
   RefreshCw,
-  Zap,
-  Power,
-  PowerOff,
   Monitor,
-  Move,
-  RotateCw,
-  Sliders,
-  CheckCircle2,
-  AlertTriangle,
-  ArrowRight,
-  ArrowLeft,
-  Eye,
-  SlidersHorizontal,
-  Compass,
-  Layers,
-  Activity,
+  Square,
+  Eraser,
   Maximize2,
-  Check,
-  Flame,
-  ZoomIn,
-  ZoomOut,
   RotateCcw,
-  Crosshair,
+  Radio,
+  Cpu,
+  Link2,
 } from 'lucide-react';
+import {
+  AppConfig,
+  LidarState,
+  PortInfo,
+  MonitorInfo,
+  SensorMasterCalibration,
+  DisplayConfig,
+  SensorPlacementConfig,
+  CalibrationConfig,
+  SerialConfig,
+  FilterConfig,
+} from '../types';
+import {
+  NumericField,
+  SelectField,
+  ToggleField,
+  SliderField,
+  SectionPanel,
+} from './ui/Controls';
+import { ParamTooltip } from './ui/Tooltip';
+import { TargetDisplayRouter } from './TargetDisplayRouter';
 
-interface SetupWorkflowProps {
-  config: AppConfig | null;
+interface Props {
+  config: AppConfig;
   state: LidarState | null;
   ports: PortInfo[];
-  onUpdateConfig: (cfg: AppConfig) => void;
+  monitors: MonitorInfo[];
+  sensorMaster: SensorMasterCalibration | null;
+  onUpdateConfig: (newConfig: AppConfig) => void;
   onSendCommand: (cmd: Record<string, any>) => void;
-  onProceedToCalibration: () => void;
+  onNavigateTab: (tab: 'calibrate' | 'tracking' | 'stage' | 'outputs' | 'diagnostics') => void;
 }
 
-export const SetupWorkflow: React.FC<SetupWorkflowProps> = ({
+type SetupSection = 'hardware' | 'display_sensor' | 'zone_baseline';
+
+type DragHandle =
+  | { kind: 'sensor_move' }
+  | { kind: 'sensor_rotate' }
+  | { kind: 'display_corner'; sx: -1 | 1; sy: -1 | 1 }
+  | { kind: 'zone_move'; startStageX: number; startStageY: number; origRect?: [number, number, number, number]; origCircle?: [number, number] }
+  | { kind: 'zone_rect'; left?: boolean; right?: boolean; top?: boolean; bottom?: boolean }
+  | { kind: 'zone_circle_radius' }
+  | { kind: 'pan'; startScreenX: number; startScreenY: number; origPanX: number; origPanY: number };
+
+const UNIT_FACTORS: Record<'m' | 'cm' | 'mm', number> = {
+  m: 1,
+  cm: 100,
+  mm: 1000,
+};
+
+function toMeters(val: number, unit: 'm' | 'cm' | 'mm'): number {
+  return val / (UNIT_FACTORS[unit] || 1);
+}
+
+function fromMeters(meters: number, unit: 'm' | 'cm' | 'mm'): number {
+  const raw = meters * (UNIT_FACTORS[unit] || 1);
+  if (unit === 'mm') return Math.round(raw * 10) / 10;
+  if (unit === 'cm') return Math.round(raw * 100) / 100;
+  return Math.round(raw * 10000) / 10000;
+}
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
+
+function formatAspect(w: number, h: number): string {
+  if (w <= 0 || h <= 0) return 'Custom';
+  const d = gcd(w, h);
+  const rw = Math.round(w / d);
+  const rh = Math.round(h / d);
+  if (rw <= 32 && rh <= 32) return `${rw}:${rh}`;
+  return `${(w / h).toFixed(2)}:1`;
+}
+
+export const SetupWorkflow: React.FC<Props> = ({
   config,
   state,
   ports,
+  monitors,
+  sensorMaster,
   onUpdateConfig,
   onSendCommand,
-  onProceedToCalibration,
+  onNavigateTab,
 }) => {
-  // 4 Main Steps: 1 = Hardware/Port, 2 = Display, 3 = Sensor Placement, 4 = Zone & Filter
-  const [activeStep, setActiveStep] = useState<1 | 2 | 3 | 4>(1);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [isDraggingSensor, setIsDraggingSensor] = useState(false);
-  const [isRefreshingPorts, setIsRefreshingPorts] = useState(false);
+  const [section, setSection] = useState<SetupSection>('display_sensor');
+  const [selectedPort, setSelectedPort] = useState(config.serial.port || 'AUTO');
+  const [baudrate, setBaudrate] = useState(config.serial.baudrate || 230400);
+  const [bgDuration, setBgDuration] = useState(3.0);
 
-  // Canvas Viewport Pan & Zoom state
-  const [zoomFactor, setZoomFactor] = useState<number>(1.0);
-  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [isPanning, setIsPanning] = useState(false);
-  const [panStart, setPanStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [draggedZoneHandle, setDraggedZoneHandle] = useState<'TL' | 'TR' | 'BL' | 'BR' | null>(null);
+  // Intrinsic SensorMaster draft state
+  const [smRangeScale, setSmRangeScale] = useState(sensorMaster?.range_scale_factor ?? 1.0);
+  const [smAngleOffset, setSmAngleOffset] = useState(sensorMaster?.angle_offset_deg ?? 0.0);
 
-  // Fallback defaults if config is loading
-  const serial = config?.serial || {
-    port: 'AUTO',
-    baudrate: 230400,
-    timeout_sec: 1.0,
-    auto_reconnect: true,
-    min_backoff_sec: 1.0,
-    max_backoff_sec: 8.0,
-    send_start_command: true,
+  // Interactive CAD Blueprint state
+  const canvasContainerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [canvasSize, setCanvasSize] = useState({ width: 640, height: 480 });
+  const [viewZoom, setViewZoom] = useState(1.0);
+  const [panPx, setPanPx] = useState({ x: 0, y: 0 });
+  const [showRawRays, setShowRawRays] = useState(true);
+  const [linkZoneToDisplay, setLinkZoneToDisplay] = useState(true);
+  const [snapToGrid, setSnapToGrid] = useState(false);
+
+  // Smooth local drag config so interactive handles update at 60fps with zero WS latency
+  const [dragConfig, setDragConfig] = useState<AppConfig | null>(null);
+  const activeDragRef = useRef<DragHandle | null>(null);
+  const lastDragCommitRef = useRef<number>(0);
+  const [hoverCursor, setHoverCursor] = useState<string>('default');
+  const [hoverHint, setHoverHint] = useState<string | null>(null);
+
+  const activeCfg = dragConfig ?? config;
+
+  useEffect(() => {
+    setSelectedPort(config.serial.port || 'AUTO');
+    setBaudrate(config.serial.baudrate || 230400);
+  }, [config.serial.port, config.serial.baudrate]);
+
+  useEffect(() => {
+    if (sensorMaster) {
+      setSmRangeScale(sensorMaster.range_scale_factor);
+      setSmAngleOffset(sensorMaster.angle_offset_deg);
+    }
+  }, [sensorMaster]);
+
+  useEffect(() => {
+    const container = canvasContainerRef.current;
+    if (!container) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.max(320, Math.floor(entry.contentRect.width));
+        const h = Math.max(320, Math.floor(entry.contentRect.height));
+        setCanvasSize({ width: w, height: h });
+      }
+    });
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, []);
+
+  const updateSerial = (partial: Partial<SerialConfig>) => {
+    onUpdateConfig({ ...activeCfg, serial: { ...activeCfg.serial, ...partial } });
   };
 
-  const display = config?.display || {
-    display_type: 'LED_WALL',
-    physical_width: 2.0,
-    physical_height: 1.125,
-    unit: 'm',
-    resolution_width: 1920,
-    resolution_height: 1080,
-    aspect_ratio: '16:9',
-    output_monitor_id: 0,
-    window_mode: 'BORDERLESS',
-    orientation_deg: 0,
-    touch_plane_offset_mm: 120.0,
+  const updateFiltering = (partial: Partial<FilterConfig>) => {
+    onUpdateConfig({ ...activeCfg, filtering: { ...activeCfg.filtering, ...partial } });
   };
 
-  const sensor = config?.sensor || {
-    mount_position: 'TOP',
-    offset_x_m: 0.0,
-    offset_y_m: 0.6,
-    distance_from_plane_m: 0.05,
-    rotation_deg: 180.0,
-    sensor_x_m: 0.0,
-    sensor_y_m: 0.6,
-    sensor_z_m: 0.05,
-    sensor_yaw_deg: 180.0,
-    orientation: 'PARALLEL',
-    scan_direction: 'CLOCKWISE',
-    flip_x: false,
-    flip_y: false,
-    interaction_plane_offset_m: 0.08,
-    min_range_m: 0.15,
-    max_range_m: 8.0,
-  };
+  const updateDisplay = (partial: Partial<DisplayConfig>, syncZoneIfLinked = false) => {
+    const nextDisplay: DisplayConfig = { ...activeCfg.display, ...partial };
+    if (
+      (partial.resolution_width !== undefined || partial.resolution_height !== undefined) &&
+      partial.aspect_ratio === undefined
+    ) {
+      nextDisplay.aspect_ratio = formatAspect(nextDisplay.resolution_width, nextDisplay.resolution_height);
+    }
 
-  const calibration = config?.calibration || {
-    zone_shape: 'RECTANGLE',
-    rect_min_x: -1.0,
-    rect_max_x: 1.0,
-    rect_min_y: -0.56,
-    rect_max_y: 0.56,
-    circle_center_x: 0.0,
-    circle_center_y: 0.0,
-    circle_radius: 1.5,
-    translation_x: 0.0,
-    translation_y: 0.0,
-    rotation_deg: 0.0,
-    scale_x: 1.0,
-    scale_y: 1.0,
-    flip_x: false,
-    flip_y: false,
-    sensor_height_m: 3.0,
-  };
-
-  const filtering = config?.filtering || {
-    min_distance_m: 0.15,
-    max_distance_m: 8.0,
-    min_intensity: 15,
-    near_noise_filter: true,
-  };
-
-  const tracker = config?.tracker || {
-    cluster_distance_m: 0.35,
-    min_cluster_points: 3,
-    max_cluster_radius_m: 0.8,
-    smoothing_factor: 0.3,
-    max_missed_frames: 5,
-    dwell_time_trigger_sec: 1.2,
-    hand_cluster_merge_distance_m: 0.16,
-    finger_cluster_distance_m: 0.05,
-    min_hand_points: 3,
-    max_hand_spread_m: 0.22,
-    hand_touch_mode: 'FINGERTIP',
-    touch_anchor_mode: 'WRIST_CENTROID',
-    confirmation_frames: 2,
-    lost_timeout_sec: 0.25,
-    jump_threshold_m: 0.15,
-    dbscan_epsilon_m: 0.08,
-    dbscan_min_samples: 3,
-    use_dbscan: false,
-    adaptive_clustering_enabled: false,
-    filter_type: 'DEMA',
-    filter_window: 5,
-    adaptive_deadzone_enabled: true,
-    deadzone_base_m: 0.004,
-    deadzone_velocity_scale: 0.5,
-  };
-
-  // Updaters
-  const updateSerial = (key: string, val: any) => {
-    if (!config) return;
-    const updatedSerial = { ...serial, [key]: val };
-    onUpdateConfig({ ...config, serial: updatedSerial });
-  };
-
-  const updateDisplay = (key: string, val: any) => {
-    if (!config) return;
-    const updatedDisp = { ...display, [key]: val };
-    if (key === 'physical_width' || key === 'physical_height') {
-      const w = key === 'physical_width' ? val : updatedDisp.physical_width;
-      const h = key === 'physical_height' ? val : updatedDisp.physical_height;
-      if (w > 0 && h > 0) {
-        updatedDisp.aspect_ratio = `${(w / h).toFixed(2)}:1`;
+    let nextCal = activeCfg.calibration;
+    if (syncZoneIfLinked && linkZoneToDisplay) {
+      const wM = Math.max(0.1, toMeters(nextDisplay.physical_width, nextDisplay.unit));
+      const hM = Math.max(0.1, toMeters(nextDisplay.physical_height, nextDisplay.unit));
+      const hw = Number((wM / 2).toFixed(4));
+      const hh = Number((hM / 2).toFixed(4));
+      if (nextCal.zone_shape === 'RECTANGLE') {
+        nextCal = {
+          ...nextCal,
+          rect_min_x: -hw,
+          rect_max_x: hw,
+          rect_min_y: -hh,
+          rect_max_y: hh,
+        };
+      } else {
+        nextCal = {
+          ...nextCal,
+          circle_center_x: 0,
+          circle_center_y: 0,
+          circle_radius: Number(Math.hypot(hw, hh).toFixed(4)),
+        };
       }
     }
-    onUpdateConfig({ ...config, display: updatedDisp });
+    onUpdateConfig({ ...activeCfg, display: nextDisplay, calibration: nextCal });
   };
 
-  const updateSensor = (key: string, val: any) => {
-    if (!config) return;
-    const updatedSensor = { ...sensor, [key]: val };
-    if (key === 'offset_x_m') updatedSensor.sensor_x_m = val;
-    if (key === 'sensor_x_m') updatedSensor.offset_x_m = val;
-    if (key === 'offset_y_m') updatedSensor.sensor_y_m = val;
-    if (key === 'sensor_y_m') updatedSensor.offset_y_m = val;
-    if (key === 'rotation_deg') updatedSensor.sensor_yaw_deg = val;
-    if (key === 'sensor_yaw_deg') updatedSensor.rotation_deg = val;
-    if (key === 'distance_from_plane_m') updatedSensor.sensor_z_m = val;
-    if (key === 'sensor_z_m') updatedSensor.distance_from_plane_m = val;
-
-    // Keep calibration flip flags in sync with sensor flips
-    const updatedCal = { ...calibration };
-    if (key === 'flip_x') updatedCal.flip_x = val;
-    if (key === 'flip_y') updatedCal.flip_y = val;
-
-    onUpdateConfig({
-      ...config,
-      sensor: updatedSensor,
-      calibration: updatedCal,
+  const handleUnitChange = (newUnit: 'm' | 'cm' | 'mm') => {
+    const oldUnit = activeCfg.display.unit || 'm';
+    if (newUnit === oldUnit) return;
+    const wMeters = toMeters(activeCfg.display.physical_width, oldUnit);
+    const hMeters = toMeters(activeCfg.display.physical_height, oldUnit);
+    updateDisplay({
+      unit: newUnit,
+      physical_width: fromMeters(wMeters, newUnit),
+      physical_height: fromMeters(hMeters, newUnit),
     });
   };
 
-  const updateCalibration = (key: string, val: any) => {
-    if (!config) return;
-    onUpdateConfig({
-      ...config,
-      calibration: { ...calibration, [key]: val },
-    });
+  const updateSensor = (partial: Partial<SensorPlacementConfig>) => {
+    const nextSensor: SensorPlacementConfig = { ...activeCfg.sensor, ...partial };
+    if (partial.sensor_x_m !== undefined) nextSensor.offset_x_m = partial.sensor_x_m;
+    if (partial.sensor_y_m !== undefined) nextSensor.offset_y_m = partial.sensor_y_m;
+    if (partial.sensor_z_m !== undefined) nextSensor.distance_from_plane_m = partial.sensor_z_m;
+    if (partial.sensor_yaw_deg !== undefined) nextSensor.rotation_deg = partial.sensor_yaw_deg;
+
+    const nextCal: CalibrationConfig = {
+      ...activeCfg.calibration,
+      flip_x: nextSensor.flip_x,
+      flip_y: nextSensor.flip_y,
+    };
+    onUpdateConfig({ ...activeCfg, sensor: nextSensor, calibration: nextCal });
   };
 
-  const updateFiltering = (key: string, val: any) => {
-    if (!config) return;
-    onUpdateConfig({
-      ...config,
-      filtering: { ...filtering, [key]: val },
-    });
+  const updateCalibration = (partial: Partial<CalibrationConfig>) => {
+    onUpdateConfig({ ...activeCfg, calibration: { ...activeCfg.calibration, ...partial } });
   };
 
-  const updateTracker = (key: string, val: any) => {
-    if (!config) return;
-    onUpdateConfig({
-      ...config,
-      tracker: { ...tracker, [key]: val },
-    });
-  };
+  const dispW_m = Math.max(0.05, toMeters(activeCfg.display.physical_width, activeCfg.display.unit));
+  const dispH_m = Math.max(0.05, toMeters(activeCfg.display.physical_height, activeCfg.display.unit));
 
-  const handleRefreshPorts = () => {
-    setIsRefreshingPorts(true);
-    onSendCommand({ action: 'list_ports' });
-    setTimeout(() => setIsRefreshingPorts(false), 800);
-  };
-
-  const handleConnectHardware = (portToUse?: string, baudToUse?: number) => {
-    const p = portToUse || serial.port;
-    const b = baudToUse || serial.baudrate;
-    onSendCommand({
-      action: 'connect_serial',
-      port: p,
-      baudrate: b,
-    });
-  };
-
-  const handleDisconnectHardware = () => {
-    onSendCommand({ action: 'disconnect_serial' });
-  };
-
-  const handleSwitchSource = (sourceMode: 'serial' | 'mock' | 'replay') => {
-    onSendCommand({ action: 'set_source', source: sourceMode });
-  };
-
-  // Convert display dimensions to meters
-  const getWidthInMeters = () => {
-    if (display.unit === 'mm') return display.physical_width / 1000.0;
-    if (display.unit === 'cm') return display.physical_width / 100.0;
-    return display.physical_width;
-  };
-
-  const getHeightInMeters = () => {
-    if (display.unit === 'mm') return display.physical_height / 1000.0;
-    if (display.unit === 'cm') return display.physical_height / 100.0;
-    return display.physical_height;
-  };
-
-  const dispWidthM = getWidthInMeters();
-  const dispHeightM = getHeightInMeters();
-
-  // Display Presets
-  const applyDisplayPreset = (type: 'LED_WALL' | 'PROJECTOR' | 'MONITOR' | 'MONITOR_72X40' | 'CUSTOM') => {
-    if (!config) return;
-    if (type === 'MONITOR_72X40') {
-      const newDisp = {
-        ...display,
-        display_type: 'MONITOR',
-        physical_width: 72.0,
-        physical_height: 40.0,
-        unit: 'cm',
-        resolution_width: 1920,
-        resolution_height: 1080,
-        aspect_ratio: '16:9',
-      };
-      const newSensor = {
-        ...sensor,
-        mount_position: 'TOP',
-        offset_x_m: 0.0,
-        offset_y_m: 0.25,
-        sensor_x_m: 0.0,
-        sensor_y_m: 0.25,
-        rotation_deg: 180.0,
-        sensor_yaw_deg: 180.0,
-        distance_from_plane_m: 0.05,
-        sensor_z_m: 0.05,
-        flip_x: false,
-        flip_y: false,
-      };
-      const newCal = {
-        ...calibration,
-        zone_shape: 'RECTANGLE',
-        rect_min_x: -0.36,
-        rect_max_x: 0.36,
-        rect_min_y: -0.20,
-        rect_max_y: 0.20,
-        rotation_deg: 0.0,
-        homography_matrix: null,
-      };
-      onUpdateConfig({ ...config, display: newDisp, sensor: newSensor, calibration: newCal });
-      return;
-    }
-    let newDisp = { ...display, display_type: type };
-    if (type === 'LED_WALL') {
-      newDisp = {
-        ...newDisp,
-        physical_width: 3.84,
-        physical_height: 2.16,
-        unit: 'm',
-        resolution_width: 3840,
-        resolution_height: 2160,
-        aspect_ratio: '16:9',
-      };
-    } else if (type === 'PROJECTOR') {
-      newDisp = {
-        ...newDisp,
-        physical_width: 4.0,
-        physical_height: 2.25,
-        unit: 'm',
-        resolution_width: 1920,
-        resolution_height: 1080,
-        aspect_ratio: '16:9',
-      };
-    } else if (type === 'MONITOR') {
-      newDisp = {
-        ...newDisp,
-        physical_width: 72.0,
-        physical_height: 40.0,
-        unit: 'cm',
-        resolution_width: 1920,
-        resolution_height: 1080,
-        aspect_ratio: '16:9',
-      };
-    }
-    onUpdateConfig({ ...config, display: newDisp });
-  };
-
-  // Mount Presets
-  const applyMountPreset = (pos: 'TOP' | 'BOTTOM' | 'LEFT' | 'RIGHT' | 'CENTER' | 'CUSTOM') => {
-    if (!config) return;
-    const halfH = dispHeightM / 2;
-    const halfW = dispWidthM / 2;
-    let updated = { ...sensor, mount_position: pos };
+  const applyMountPreset = (pos: 'TOP' | 'BOTTOM' | 'LEFT' | 'RIGHT' | 'CENTER') => {
+    const clearance = 0.08;
+    let sx = 0;
+    let sy = 0;
+    let yaw = 0;
     if (pos === 'TOP') {
-      updated.offset_x_m = 0.0;
-      updated.offset_y_m = parseFloat((halfH + 0.15).toFixed(2));
-      updated.rotation_deg = 180.0;
+      sy = Number((dispH_m / 2 + clearance).toFixed(3));
+      yaw = 180;
     } else if (pos === 'BOTTOM') {
-      updated.offset_x_m = 0.0;
-      updated.offset_y_m = parseFloat((-halfH - 0.15).toFixed(2));
-      updated.rotation_deg = 0.0;
+      sy = Number((-dispH_m / 2 - clearance).toFixed(3));
+      yaw = 0;
     } else if (pos === 'LEFT') {
-      updated.offset_x_m = parseFloat((-halfW - 0.15).toFixed(2));
-      updated.offset_y_m = 0.0;
-      updated.rotation_deg = 270.0;
+      sx = Number((-dispW_m / 2 - clearance).toFixed(3));
+      yaw = 270;
     } else if (pos === 'RIGHT') {
-      updated.offset_x_m = parseFloat((halfW + 0.15).toFixed(2));
-      updated.offset_y_m = 0.0;
-      updated.rotation_deg = 90.0;
-    } else if (pos === 'CENTER') {
-      updated.offset_x_m = 0.0;
-      updated.offset_y_m = 0.0;
-      updated.rotation_deg = 0.0;
+      sx = Number((dispW_m / 2 + clearance).toFixed(3));
+      yaw = 90;
     }
-    updated.sensor_x_m = updated.offset_x_m;
-    updated.sensor_y_m = updated.offset_y_m;
-    updated.sensor_yaw_deg = updated.rotation_deg;
-    updated.sensor_z_m = updated.distance_from_plane_m ?? 0.05;
-    onUpdateConfig({ ...config, sensor: updated });
+    updateSensor({
+      mount_position: pos,
+      sensor_x_m: sx,
+      sensor_y_m: sy,
+      sensor_yaw_deg: yaw,
+      offset_x_m: sx,
+      offset_y_m: sy,
+      rotation_deg: yaw,
+    });
   };
 
-  // Auto-fit active zone to display bounds
-  const handleFitZoneToDisplay = () => {
-    if (!config) return;
-    const halfW = dispWidthM / 2;
-    const halfH = dispHeightM / 2;
-    onUpdateConfig({
-      ...config,
-      calibration: {
-        ...calibration,
-        zone_shape: 'RECTANGLE',
+  const fitZoneToDisplay = () => {
+    const halfW = Number((dispW_m / 2).toFixed(4));
+    const halfH = Number((dispH_m / 2).toFixed(4));
+    if (activeCfg.calibration.zone_shape === 'RECTANGLE') {
+      updateCalibration({
         rect_min_x: -halfW,
         rect_max_x: halfW,
         rect_min_y: -halfH,
         rect_max_y: halfH,
-        circle_radius: parseFloat(Math.hypot(halfW, halfH).toFixed(2)),
+      });
+    } else {
+      const r = Number(Math.hypot(halfW, halfH).toFixed(4));
+      updateCalibration({
+        circle_center_x: 0,
+        circle_center_y: 0,
+        circle_radius: r,
+      });
+    }
+  };
+
+  const commitSensorMaster = () => {
+    onSendCommand({
+      action: 'sensor_master_set',
+      calibration: {
+        range_scale_factor: smRangeScale,
+        angle_offset_deg: smAngleOffset,
+        scan_direction: activeCfg.sensor.scan_direction,
+        flip_x: activeCfg.sensor.flip_x,
+        flip_y: activeCfg.sensor.flip_y,
       },
     });
   };
 
-  // --------------------------------------------------------------------------
-  // Interactive 2D Setup Canvas (Live Dragging & Real-time Point Cloud Overlay)
-  // --------------------------------------------------------------------------
-  useEffect(() => {
+  // === Geometry Mapping Helpers for Interactive CAD Canvas ===
+  const getBlueprintTransform = useCallback(
+    (cfg: AppConfig) => {
+      const w = canvasSize.width;
+      const h = canvasSize.height;
+      const dw = Math.max(0.05, toMeters(cfg.display.physical_width, cfg.display.unit));
+      const dh = Math.max(0.05, toMeters(cfg.display.physical_height, cfg.display.unit));
+      const sx = cfg.sensor.sensor_x_m ?? 0;
+      const sy = cfg.sensor.sensor_y_m ?? 0;
+      const cal = cfg.calibration;
+
+      const zSpanX =
+        cal.zone_shape === 'RECTANGLE'
+          ? Math.max(Math.abs(cal.rect_min_x), Math.abs(cal.rect_max_x))
+          : Math.abs(cal.circle_center_x) + cal.circle_radius;
+      const zSpanY =
+        cal.zone_shape === 'RECTANGLE'
+          ? Math.max(Math.abs(cal.rect_min_y), Math.abs(cal.rect_max_y))
+          : Math.abs(cal.circle_center_y) + cal.circle_radius;
+
+      const neededHalfW = Math.max(dw / 2, zSpanX, Math.abs(sx) + 0.45, 1.4);
+      const neededHalfH = Math.max(dh / 2, zSpanY, Math.abs(sy) + 0.45, 1.0);
+      const baseScale = Math.min((w - 110) / (neededHalfW * 2), (h - 110) / (neededHalfH * 2));
+      const pxPerM = Math.max(24, baseScale * viewZoom);
+      const cx = w / 2 + panPx.x;
+      const cy = h / 2 + panPx.y;
+
+      return {
+        w,
+        h,
+        dw,
+        dh,
+        pxPerM,
+        cx,
+        cy,
+        toScreenX: (mX: number) => cx + mX * pxPerM,
+        toScreenY: (mY: number) => cy - mY * pxPerM,
+        toStageX: (px: number) => (px - cx) / pxPerM,
+        toStageY: (py: number) => (cy - py) / pxPerM,
+      };
+    },
+    [canvasSize, viewZoom, panPx]
+  );
+
+  // Freeze transform scale slightly while dragging so canvas zoom doesn't jump mid-drag!
+  const dragTransformRef = useRef<ReturnType<typeof getBlueprintTransform> | null>(null);
+
+  const hitTestHandles = useCallback(
+    (mx: number, my: number, cfg: AppConfig): { handle: DragHandle; cursor: string; hint: string } | null => {
+      const tr = dragTransformRef.current ?? getBlueprintTransform(cfg);
+      const sx = cfg.sensor.sensor_x_m ?? 0;
+      const sy = cfg.sensor.sensor_y_m ?? 0;
+      const scx = tr.toScreenX(sx);
+      const scy = tr.toScreenY(sy);
+      const yawRad = ((cfg.sensor.sensor_yaw_deg || 0) * Math.PI) / 180;
+      const fwdX = -Math.sin(yawRad);
+      const fwdY = Math.cos(yawRad);
+      const tipX = scx + fwdX * 42;
+      const tipY = scy - fwdY * 42;
+
+      // 1. Sensor Rotation Handle (tip of optical heading arrow)
+      if (Math.hypot(mx - tipX, my - tipY) <= 11) {
+        return {
+          handle: { kind: 'sensor_rotate' },
+          cursor: 'grab',
+          hint: 'Drag to rotate sensor yaw (Shift: 15° snap)',
+        };
+      }
+
+      // 2. Sensor Puck Move Handle
+      if (Math.hypot(mx - scx, my - scy) <= 13) {
+        return {
+          handle: { kind: 'sensor_move' },
+          cursor: 'move',
+          hint: 'Drag to reposition LiDAR sensor (Shift: 5cm grid snap)',
+        };
+      }
+
+      // 3. Display Frame Corner Handles (symmetric physical width/height resize)
+      const dxLeft = tr.toScreenX(-tr.dw / 2);
+      const dxRight = tr.toScreenX(tr.dw / 2);
+      const dyTop = tr.toScreenY(tr.dh / 2);
+      const dyBottom = tr.toScreenY(-tr.dh / 2);
+      const dispCorners: { x: number; y: number; sx: -1 | 1; sy: -1 | 1; cur: string }[] = [
+        { x: dxLeft, y: dyTop, sx: -1, sy: 1, cur: 'nwse-resize' },
+        { x: dxRight, y: dyTop, sx: 1, sy: 1, cur: 'nesw-resize' },
+        { x: dxLeft, y: dyBottom, sx: -1, sy: -1, cur: 'nesw-resize' },
+        { x: dxRight, y: dyBottom, sx: 1, sy: -1, cur: 'nwse-resize' },
+      ];
+      for (const c of dispCorners) {
+        if (Math.abs(mx - c.x) <= 9 && Math.abs(my - c.y) <= 9) {
+          return {
+            handle: { kind: 'display_corner', sx: c.sx, sy: c.sy },
+            cursor: c.cur,
+            hint: 'Drag corner to resize Physical Display Surface dimensions',
+          };
+        }
+      }
+
+      // 4. Interaction Zone / Coverage Frame Handles
+      const cal = cfg.calibration;
+      if (cal.zone_shape === 'RECTANGLE') {
+        const minX = Math.min(cal.rect_min_x, cal.rect_max_x);
+        const maxX = Math.max(cal.rect_min_x, cal.rect_max_x);
+        const minY = Math.min(cal.rect_min_y, cal.rect_max_y);
+        const maxY = Math.max(cal.rect_min_y, cal.rect_max_y);
+        const zx1 = tr.toScreenX(minX);
+        const zx2 = tr.toScreenX(maxX);
+        const zy1 = tr.toScreenY(maxY);
+        const zy2 = tr.toScreenY(minY);
+        const zMidX = (zx1 + zx2) / 2;
+        const zMidY = (zy1 + zy2) / 2;
+
+        // Zone corners & edge handles
+        const zonePts: {
+          x: number;
+          y: number;
+          h: DragHandle;
+          cur: string;
+        }[] = [
+          { x: zx1, y: zy1, h: { kind: 'zone_rect', left: true, top: true }, cur: 'nwse-resize' },
+          { x: zx2, y: zy1, h: { kind: 'zone_rect', right: true, top: true }, cur: 'nesw-resize' },
+          { x: zx1, y: zy2, h: { kind: 'zone_rect', left: true, bottom: true }, cur: 'nesw-resize' },
+          { x: zx2, y: zy2, h: { kind: 'zone_rect', right: true, bottom: true }, cur: 'nwse-resize' },
+          { x: zMidX, y: zy1, h: { kind: 'zone_rect', top: true }, cur: 'ns-resize' },
+          { x: zMidX, y: zy2, h: { kind: 'zone_rect', bottom: true }, cur: 'ns-resize' },
+          { x: zx1, y: zMidY, h: { kind: 'zone_rect', left: true }, cur: 'ew-resize' },
+          { x: zx2, y: zMidY, h: { kind: 'zone_rect', right: true }, cur: 'ew-resize' },
+        ];
+        for (const zp of zonePts) {
+          if (Math.abs(mx - zp.x) <= 9 && Math.abs(my - zp.y) <= 9) {
+            return {
+              handle: zp.h,
+              cursor: zp.cur,
+              hint: 'Drag to resize Sensor Coverage Zone bounds',
+            };
+          }
+        }
+
+        // Zone center move handle
+        if (Math.hypot(mx - zMidX, my - zMidY) <= 13) {
+          return {
+            handle: {
+              kind: 'zone_move',
+              startStageX: tr.toStageX(mx),
+              startStageY: tr.toStageY(my),
+              origRect: [minX, maxX, minY, maxY],
+            },
+            cursor: 'move',
+            hint: 'Drag center grip to shift Coverage Zone position',
+          };
+        }
+      } else {
+        const zcx = tr.toScreenX(cal.circle_center_x);
+        const zcy = tr.toScreenY(cal.circle_center_y);
+        const zr = Math.max(0.05, cal.circle_radius) * tr.pxPerM;
+        const radHandleX = zcx + zr;
+        const radHandleY = zcy;
+        if (Math.hypot(mx - radHandleX, my - radHandleY) <= 10) {
+          return {
+            handle: { kind: 'zone_circle_radius' },
+            cursor: 'ew-resize',
+            hint: 'Drag handle to adjust Circular Coverage Radius',
+          };
+        }
+        if (Math.hypot(mx - zcx, my - zcy) <= 13) {
+          return {
+            handle: {
+              kind: 'zone_move',
+              startStageX: tr.toStageX(mx),
+              startStageY: tr.toStageY(my),
+              origCircle: [cal.circle_center_x, cal.circle_center_y],
+            },
+            cursor: 'move',
+            hint: 'Drag handle to move Circular Coverage Center',
+          };
+        }
+      }
+
+      return null;
+    },
+    [getBlueprintTransform]
+  );
+
+  // === Pointer Events on CAD Blueprint Canvas ===
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.setPointerCapture(e.pointerId);
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+
+    // Right click / Middle click always pans background
+    if (e.button === 1 || e.button === 2) {
+      e.preventDefault();
+      activeDragRef.current = {
+        kind: 'pan',
+        startScreenX: e.clientX,
+        startScreenY: e.clientY,
+        origPanX: panPx.x,
+        origPanY: panPx.y,
+      };
+      setHoverCursor('grabbing');
+      return;
+    }
+
+    const tr = getBlueprintTransform(activeCfg);
+    const hit = hitTestHandles(mx, my, activeCfg);
+    if (hit) {
+      dragTransformRef.current = tr;
+      activeDragRef.current = hit.handle;
+      setDragConfig(activeCfg);
+      setHoverCursor(hit.cursor);
+      setHoverHint(hit.hint);
+    } else {
+      // Background pan when clicking empty space
+      activeDragRef.current = {
+        kind: 'pan',
+        startScreenX: e.clientX,
+        startScreenY: e.clientY,
+        origPanX: panPx.x,
+        origPanY: panPx.y,
+      };
+      setHoverCursor('grabbing');
+    }
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const drag = activeDragRef.current;
+
+    if (!drag) {
+      const hit = hitTestHandles(mx, my, activeCfg);
+      if (hit) {
+        setHoverCursor(hit.cursor);
+        setHoverHint(hit.hint);
+      } else {
+        setHoverCursor('grab');
+        setHoverHint(null);
+      }
+      return;
+    }
+
+    if (drag.kind === 'pan') {
+      setPanPx({
+        x: drag.origPanX + (e.clientX - drag.startScreenX),
+        y: drag.origPanY + (e.clientY - drag.startScreenY),
+      });
+      return;
+    }
+
+    const tr = dragTransformRef.current ?? getBlueprintTransform(activeCfg);
+    const rawStageX = tr.toStageX(mx);
+    const rawStageY = tr.toStageY(my);
+    const doSnap = snapToGrid || e.shiftKey;
+    const snapVal = (v: number, step = 0.05) =>
+      doSnap ? Math.round(v / step) * step : Math.round(v * 1000) / 1000;
+
+    let next: AppConfig = activeCfg;
+
+    if (drag.kind === 'sensor_move') {
+      const sx = snapVal(Math.max(-10, Math.min(10, rawStageX)));
+      const sy = snapVal(Math.max(-10, Math.min(10, rawStageY)));
+      next = {
+        ...activeCfg,
+        sensor: {
+          ...activeCfg.sensor,
+          mount_position: 'CUSTOM',
+          sensor_x_m: sx,
+          sensor_y_m: sy,
+          offset_x_m: sx,
+          offset_y_m: sy,
+        },
+      };
+    } else if (drag.kind === 'sensor_rotate') {
+      const dx = rawStageX - (activeCfg.sensor.sensor_x_m ?? 0);
+      const dy = rawStageY - (activeCfg.sensor.sensor_y_m ?? 0);
+      // Forward vector in Stage XY is (-sin(yaw), cos(yaw)) -> yaw = atan2(-dx, dy)
+      let deg = (Math.atan2(-dx, dy) * 180) / Math.PI;
+      deg = ((deg % 360) + 360) % 360;
+      if (doSnap) {
+        deg = Math.round(deg / 15) * 15;
+      } else {
+        deg = Math.round(deg * 10) / 10;
+      }
+      next = {
+        ...activeCfg,
+        sensor: {
+          ...activeCfg.sensor,
+          sensor_yaw_deg: deg,
+          rotation_deg: deg,
+        },
+      };
+    } else if (drag.kind === 'display_corner') {
+      const halfW = Math.max(0.15, Math.min(20, Math.abs(snapVal(rawStageX))));
+      const halfH = Math.max(0.15, Math.min(20, Math.abs(snapVal(rawStageY))));
+      const unit = activeCfg.display.unit;
+      const nextDisplay: DisplayConfig = {
+        ...activeCfg.display,
+        physical_width: fromMeters(halfW * 2, unit),
+        physical_height: fromMeters(halfH * 2, unit),
+      };
+      let nextCal = activeCfg.calibration;
+      if (linkZoneToDisplay) {
+        if (nextCal.zone_shape === 'RECTANGLE') {
+          nextCal = {
+            ...nextCal,
+            rect_min_x: Number((-halfW).toFixed(4)),
+            rect_max_x: Number(halfW.toFixed(4)),
+            rect_min_y: Number((-halfH).toFixed(4)),
+            rect_max_y: Number(halfH.toFixed(4)),
+          };
+        } else {
+          nextCal = {
+            ...nextCal,
+            circle_center_x: 0,
+            circle_center_y: 0,
+            circle_radius: Number(Math.hypot(halfW, halfH).toFixed(4)),
+          };
+        }
+      }
+      next = { ...activeCfg, display: nextDisplay, calibration: nextCal };
+    } else if (drag.kind === 'zone_rect') {
+      const c = { ...activeCfg.calibration };
+      let minX = Math.min(c.rect_min_x, c.rect_max_x);
+      let maxX = Math.max(c.rect_min_x, c.rect_max_x);
+      let minY = Math.min(c.rect_min_y, c.rect_max_y);
+      let maxY = Math.max(c.rect_min_y, c.rect_max_y);
+      const sx = snapVal(Math.max(-15, Math.min(15, rawStageX)));
+      const sy = snapVal(Math.max(-15, Math.min(15, rawStageY)));
+
+      if (drag.left) minX = Math.min(maxX - 0.1, sx);
+      if (drag.right) maxX = Math.max(minX + 0.1, sx);
+      if (drag.bottom) minY = Math.min(maxY - 0.1, sy);
+      if (drag.top) maxY = Math.max(minY + 0.1, sy);
+
+      c.rect_min_x = Number(minX.toFixed(4));
+      c.rect_max_x = Number(maxX.toFixed(4));
+      c.rect_min_y = Number(minY.toFixed(4));
+      c.rect_max_y = Number(maxY.toFixed(4));
+      next = { ...activeCfg, calibration: c };
+    } else if (drag.kind === 'zone_circle_radius') {
+      const cxM = activeCfg.calibration.circle_center_x;
+      const cyM = activeCfg.calibration.circle_center_y;
+      const r = Math.max(0.15, Math.min(15, snapVal(Math.hypot(rawStageX - cxM, rawStageY - cyM))));
+      next = {
+        ...activeCfg,
+        calibration: { ...activeCfg.calibration, circle_radius: Number(r.toFixed(4)) },
+      };
+    } else if (drag.kind === 'zone_move') {
+      const dx = snapVal(rawStageX - drag.startStageX);
+      const dy = snapVal(rawStageY - drag.startStageY);
+      const c = { ...activeCfg.calibration };
+      if (c.zone_shape === 'RECTANGLE' && drag.origRect) {
+        c.rect_min_x = Number((drag.origRect[0] + dx).toFixed(4));
+        c.rect_max_x = Number((drag.origRect[1] + dx).toFixed(4));
+        c.rect_min_y = Number((drag.origRect[2] + dy).toFixed(4));
+        c.rect_max_y = Number((drag.origRect[3] + dy).toFixed(4));
+      } else if (c.zone_shape === 'CIRCLE' && drag.origCircle) {
+        c.circle_center_x = Number((drag.origCircle[0] + dx).toFixed(4));
+        c.circle_center_y = Number((drag.origCircle[1] + dy).toFixed(4));
+      }
+      next = { ...activeCfg, calibration: c };
+    }
+
+    setDragConfig(next);
+    const now = performance.now();
+    if (now - lastDragCommitRef.current > 110) {
+      lastDragCommitRef.current = now;
+      onUpdateConfig(next);
+    }
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (canvas && canvas.hasPointerCapture(e.pointerId)) {
+      canvas.releasePointerCapture(e.pointerId);
+    }
+    const drag = activeDragRef.current;
+    activeDragRef.current = null;
+    dragTransformRef.current = null;
+
+    if (drag && drag.kind !== 'pan' && dragConfig) {
+      onUpdateConfig(dragConfig);
+    }
+    setDragConfig(null);
+    setHoverCursor('grab');
+  };
+
+  // === Draw Interactive CAD Stage Blueprint ===
+  const drawBlueprint = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const cfg = activeCfg;
+    const tr = dragTransformRef.current ?? getBlueprintTransform(cfg);
     const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * dpr;
-    canvas.height = rect.height * dpr;
-    ctx.scale(dpr, dpr);
+    const { w, h, dw, dh, pxPerM, cx, cy, toScreenX, toScreenY } = tr;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
 
-    const w = rect.width;
-    const h = rect.height;
-    const cx = w / 2 + panOffset.x;
-    const cy = h / 2 + 20 + panOffset.y;
-
-    // Dark canvas background
-    ctx.fillStyle = '#080a0f';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#111316';
     ctx.fillRect(0, 0, w, h);
 
-    // Scale calculation
-    // Scale calculation with zoom and pan
-    const maxDimensionM = Math.max(dispWidthM, dispHeightM, 3.0);
-    const baseCanvasScale = Math.min(w / (maxDimensionM * 1.8), h / (maxDimensionM * 1.8));
-    const canvasScale = baseCanvasScale * zoomFactor;
-
-    const toScreenX = (mX: number) => cx + mX * canvasScale;
-    const toScreenY = (mY: number) => cy - mY * canvasScale;
-
-    // 1. Grid background
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
-    const stepPx = canvasScale * 0.5; // 0.5m grid
-    if (stepPx >= 8) {
-      for (let x = cx % stepPx; x < w; x += stepPx) {
-        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
-      }
-      for (let y = cy % stepPx; y < h; y += stepPx) {
-        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-      }
+    // 1. Metric CAD Grid
+    const gridStepM = pxPerM > 140 ? 0.25 : pxPerM > 65 ? 0.5 : 1.0;
+    const maxGridM = Math.ceil(Math.max(w, h) / pxPerM) + 2;
+    for (let gx = -maxGridM; gx <= maxGridM; gx += gridStepM) {
+      const xPos = toScreenX(gx);
+      ctx.strokeStyle =
+        Math.abs(gx - Math.round(gx)) < 1e-6 ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.03)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(xPos, 0);
+      ctx.lineTo(xPos, h);
+      ctx.stroke();
+    }
+    for (let gy = -maxGridM; gy <= maxGridM; gy += gridStepM) {
+      const yPos = toScreenY(gy);
+      ctx.strokeStyle =
+        Math.abs(gy - Math.round(gy)) < 1e-6 ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.03)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, yPos);
+      ctx.lineTo(w, yPos);
+      ctx.stroke();
     }
 
-    // 2. Display Surface Rectangle
-    const dw = dispWidthM * canvasScale;
-    const dh = dispHeightM * canvasScale;
-    const dx = cx - dw / 2;
-    const dy = cy - dh / 2;
-
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.05)';
-    ctx.fillRect(dx, dy, dw, dh);
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = '#38bdf8';
-    ctx.strokeRect(dx, dy, dw, dh);
-
-    // Corner Markers
-    const corners = [
-      { name: 'Top-Left', x: dx, y: dy, lx: dx + 8, ly: dy + 18, align: 'left' },
-      { name: 'Top-Right', x: dx + dw, y: dy, lx: dx + dw - 8, ly: dy + 18, align: 'right' },
-      { name: 'Bottom-Left', x: dx, y: dy + dh, lx: dx + 8, ly: dy + dh - 8, align: 'left' },
-      { name: 'Bottom-Right', x: dx + dw, y: dy + dh, lx: dx + dw - 8, ly: dy + dh - 8, align: 'right' },
-    ];
-    ctx.font = '10px "JetBrains Mono", monospace';
-    corners.forEach((c) => {
-      ctx.beginPath();
-      ctx.arc(c.x, c.y, 4, 0, Math.PI * 2);
-      ctx.fillStyle = '#38bdf8';
-      ctx.fill();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
-      ctx.textAlign = c.align as any;
-      ctx.fillText(c.name, c.lx, c.ly);
-    });
-
-    // Display Center Cross & Dimension Label
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
+    // Center Axes
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
     ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
     ctx.beginPath();
-    ctx.moveTo(cx - 10, cy); ctx.lineTo(cx + 10, cy);
-    ctx.moveTo(cx, cy - 10); ctx.lineTo(cx, cy + 10);
+    ctx.moveTo(0, cy);
+    ctx.lineTo(w, cy);
+    ctx.moveTo(cx, 0);
+    ctx.lineTo(cx, h);
     ctx.stroke();
+    ctx.setLineDash([]);
 
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 11px "JetBrains Mono", monospace';
+    // 2. Display Physical Frame + Corner Resize Grips
+    const dx1 = toScreenX(-dw / 2);
+    const dy1 = toScreenY(dh / 2);
+    const dPxW = dw * pxPerM;
+    const dPxH = dh * pxPerM;
+
+    ctx.fillStyle = 'rgba(6, 150, 215, 0.06)';
+    ctx.fillRect(dx1, dy1, dPxW, dPxH);
+    ctx.strokeStyle = '#0696D7';
+    ctx.lineWidth = 1.75;
+    ctx.strokeRect(dx1, dy1, dPxW, dPxH);
+
+    // Sub-region indicator
+    if (cfg.display.sub_region_enabled && cfg.display.canvas_width > 0 && cfg.display.touch_width > 0) {
+      const ratioW = cfg.display.touch_width / cfg.display.canvas_width;
+      const ratioH = cfg.display.touch_height / Math.max(1, cfg.display.canvas_height);
+      const ratioX = cfg.display.touch_offset_x / cfg.display.canvas_width;
+      const ratioY = cfg.display.touch_offset_y / Math.max(1, cfg.display.canvas_height);
+      ctx.strokeStyle = '#58BBE8';
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(dx1 + ratioX * dPxW, dy1 + ratioY * dPxH, ratioW * dPxW, ratioH * dPxH);
+      ctx.setLineDash([]);
+    }
+
+    // Display corner resize handles
+    ctx.fillStyle = '#0696D7';
+    ctx.strokeStyle = '#ECEFF4';
+    ctx.lineWidth = 1;
+    for (const [hx, hy] of [
+      [dx1, dy1],
+      [dx1 + dPxW, dy1],
+      [dx1, dy1 + dPxH],
+      [dx1 + dPxW, dy1 + dPxH],
+    ]) {
+      ctx.fillRect(hx - 4, hy - 4, 8, 8);
+      ctx.strokeRect(hx - 4, hy - 4, 8, 8);
+    }
+
+    // Dimension Label above display top
+    ctx.fillStyle = '#58BBE8';
+    ctx.font = '600 10.5px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
     ctx.fillText(
-      `${dispWidthM.toFixed(2)}m × ${dispHeightM.toFixed(2)}m (${display.resolution_width} × ${display.resolution_height} px)`,
-      cx,
-      dy - 12
+      `DISPLAY ${dw.toFixed(2)}m × ${dh.toFixed(2)}m (${cfg.display.resolution_width}×${cfg.display.resolution_height})`,
+      dx1 + dPxW / 2,
+      dy1 - 10
     );
 
-    // 3. Sensor Representation & Puck (Drawn before zone so zone overlays clearly)
-    const sensorScreenX = toScreenX(sensor.offset_x_m);
-    const sensorScreenY = toScreenY(sensor.offset_y_m);
-    const sensorRad = (((sensor.rotation_deg || 0) - 90) * Math.PI) / 180.0;
-
-    // 3. Sensor Scan Field / Coverage
-    const fovRangePx = Math.min((sensor.max_range_m || 6.0) * canvasScale, Math.max(w, h) * 2);
-    const hasAngularROI = Boolean(filtering.enable_angular_roi);
-
-    if (hasAngularROI) {
-      const aMinRad = ((((filtering.angle_min_deg || 0) - 90) * Math.PI) / 180.0);
-      const aMaxRad = ((((filtering.angle_max_deg || 360) - 90) * Math.PI) / 180.0);
-
-      const fovGrad = ctx.createRadialGradient(
-        sensorScreenX, sensorScreenY, 5,
-        sensorScreenX, sensorScreenY, fovRangePx
-      );
-      fovGrad.addColorStop(0, 'rgba(0, 255, 170, 0.12)');
-      fovGrad.addColorStop(1, 'rgba(0, 255, 170, 0.0)');
-
-      ctx.beginPath();
-      ctx.moveTo(sensorScreenX, sensorScreenY);
-      ctx.arc(sensorScreenX, sensorScreenY, fovRangePx, aMinRad, aMaxRad);
-      ctx.closePath();
-      ctx.fillStyle = fovGrad;
-      ctx.fill();
-
-      // Explicit ROI Cutoff Lines
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = 'rgba(0, 255, 170, 0.4)';
-      ctx.beginPath();
-      ctx.moveTo(sensorScreenX, sensorScreenY);
-      ctx.lineTo(sensorScreenX + Math.cos(aMinRad) * fovRangePx, sensorScreenY + Math.sin(aMinRad) * fovRangePx);
-      ctx.moveTo(sensorScreenX, sensorScreenY);
-      ctx.lineTo(sensorScreenX + Math.cos(aMaxRad) * fovRangePx, sensorScreenY + Math.sin(aMaxRad) * fovRangePx);
-      ctx.stroke();
-    } else {
-      // 360-degree full omnidirectional planar scan coverage (No artificial angle clipping)
-      const fovGrad = ctx.createRadialGradient(
-        sensorScreenX, sensorScreenY, 5,
-        sensorScreenX, sensorScreenY, fovRangePx
-      );
-      fovGrad.addColorStop(0, 'rgba(0, 255, 170, 0.10)');
-      fovGrad.addColorStop(1, 'rgba(0, 255, 170, 0.0)');
-
-      ctx.beginPath();
-      ctx.arc(sensorScreenX, sensorScreenY, fovRangePx, 0, Math.PI * 2);
-      ctx.fillStyle = fovGrad;
-      ctx.fill();
-    }
-
-    // 4. Live Range Filter Rings (Min Dist & Max Dist from Sensor)
-    if (filtering.min_distance_m > 0.02) {
-      const minR = filtering.min_distance_m * canvasScale;
-      ctx.beginPath();
-      ctx.arc(sensorScreenX, sensorScreenY, minR, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(239, 68, 68, 0.07)';
-      ctx.fill();
-      ctx.lineWidth = 1.2;
-      ctx.strokeStyle = 'rgba(239, 68, 68, 0.65)';
-      ctx.setLineDash([3, 3]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = 'rgba(239, 68, 68, 0.85)';
-      ctx.font = '9px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(`MIN CLIP: ${filtering.min_distance_m.toFixed(2)}m`, sensorScreenX, sensorScreenY + minR + 11);
-    }
-
-    const maxDistM = filtering.max_distance_m ?? 8.0;
-    if (maxDistM < 25.0) {
-      const maxR = maxDistM * canvasScale;
-      ctx.beginPath();
-      ctx.arc(sensorScreenX, sensorScreenY, maxR, 0, Math.PI * 2);
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-      ctx.setLineDash([6, 5]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.7)';
-      ctx.font = '9px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(`MAX RANGE: ${maxDistM.toFixed(1)}m`, sensorScreenX, sensorScreenY + maxR - 6);
-    }
-
-    // 5. Active Precision Interaction Zone (Zero-Feather Boundary)
-    if (calibration.zone_shape === 'RECTANGLE') {
-      const minX = Math.min(calibration.rect_min_x, calibration.rect_max_x);
-      const maxX = Math.max(calibration.rect_min_x, calibration.rect_max_x);
-      const minY = Math.min(calibration.rect_min_y, calibration.rect_max_y);
-      const maxY = Math.max(calibration.rect_min_y, calibration.rect_max_y);
-
+    // 3. Sensor Coverage Frame (Interaction Zone) + Interactive Edge/Corner/Move Grips
+    const cal = cfg.calibration;
+    ctx.strokeStyle = '#3FB950';
+    ctx.fillStyle = 'rgba(63, 185, 80, 0.05)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    if (cal.zone_shape === 'RECTANGLE') {
+      const minX = Math.min(cal.rect_min_x, cal.rect_max_x);
+      const maxX = Math.max(cal.rect_min_x, cal.rect_max_x);
+      const minY = Math.min(cal.rect_min_y, cal.rect_max_y);
+      const maxY = Math.max(cal.rect_min_y, cal.rect_max_y);
       const zx1 = toScreenX(minX);
       const zx2 = toScreenX(maxX);
       const zy1 = toScreenY(maxY);
       const zy2 = toScreenY(minY);
-      const zw = zx2 - zx1;
-      const zh = zy2 - zy1;
-
-      // Glow fill
-      ctx.fillStyle = 'rgba(0, 255, 170, 0.04)';
-      ctx.fillRect(zx1, zy1, zw, zh);
-
-      // Sharp boundary line
-      ctx.strokeStyle = '#00ffaa';
-      ctx.lineWidth = 1.8;
-      ctx.setLineDash([6, 4]);
-      ctx.strokeRect(zx1, zy1, zw, zh);
+      ctx.fillRect(zx1, zy1, zx2 - zx1, zy2 - zy1);
+      ctx.strokeRect(zx1, zy1, zx2 - zx1, zy2 - zy1);
       ctx.setLineDash([]);
 
-      // Interactive Corner Dragging Handles
-      const handleR = 6;
-      const handles = [
-        { id: 'TL', x: zx1, y: zy1 },
-        { id: 'TR', x: zx2, y: zy1 },
-        { id: 'BL', x: zx1, y: zy2 },
-        { id: 'BR', x: zx2, y: zy2 },
-      ];
-      handles.forEach((hnd) => {
-        ctx.beginPath();
-        ctx.arc(hnd.x, hnd.y, handleR, 0, Math.PI * 2);
-        ctx.fillStyle = draggedZoneHandle === hnd.id ? '#00ffaa' : '#0a0d14';
-        ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = '#00ffaa';
-        ctx.stroke();
-      });
+      // 8 edge & corner grips
+      const zMidX = (zx1 + zx2) / 2;
+      const zMidY = (zy1 + zy2) / 2;
+      ctx.fillStyle = '#3FB950';
+      ctx.strokeStyle = '#111316';
+      ctx.lineWidth = 1;
+      for (const [gx, gy] of [
+        [zx1, zy1],
+        [zx2, zy1],
+        [zx1, zy2],
+        [zx2, zy2],
+        [zMidX, zy1],
+        [zMidX, zy2],
+        [zx1, zMidY],
+        [zx2, zMidY],
+      ]) {
+        ctx.fillRect(gx - 3.5, gy - 3.5, 7, 7);
+        ctx.strokeRect(gx - 3.5, gy - 3.5, 7, 7);
+      }
 
-      // Zone dimension tag
-      ctx.fillStyle = '#00ffaa';
-      ctx.font = 'bold 10px "JetBrains Mono", monospace';
+      // Center move grip
+      ctx.strokeStyle = '#3FB950';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(zMidX, zMidY, 6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = '#6AD279';
+      ctx.font = '600 9.5px "JetBrains Mono", monospace';
       ctx.textAlign = 'left';
-      ctx.fillText(`ZONE: ${(maxX - minX).toFixed(2)}m × ${(maxY - minY).toFixed(2)}m (Zero-Feather)`, zx1 + 6, zy1 - 8);
+      ctx.fillText(
+        `ZONE ${(maxX - minX).toFixed(2)}×${(maxY - minY).toFixed(2)}m`,
+        zx1 + 6,
+        zy2 - 6
+      );
     } else {
-      const zcx = toScreenX(calibration.circle_center_x);
-      const zcy = toScreenY(calibration.circle_center_y);
-      const zr = calibration.circle_radius * canvasScale;
-      ctx.strokeStyle = 'rgba(168, 85, 247, 0.85)';
-      ctx.lineWidth = 1.8;
-      ctx.setLineDash([6, 4]);
+      const zcx = toScreenX(cal.circle_center_x);
+      const zcy = toScreenY(cal.circle_center_y);
+      const zr = Math.max(0.05, cal.circle_radius) * pxPerM;
       ctx.beginPath();
       ctx.arc(zcx, zcy, zr, 0, Math.PI * 2);
+      ctx.fill();
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillStyle = 'rgba(168, 85, 247, 0.05)';
+
+      ctx.fillStyle = '#3FB950';
+      ctx.fillRect(zcx + zr - 4, zcy - 4, 8, 8);
+      ctx.beginPath();
+      ctx.arc(zcx, zcy, 6, 0, Math.PI * 2);
+      ctx.strokeStyle = '#3FB950';
+      ctx.stroke();
+    }
+
+    // 4. Sensor Range Rings & Angular ROI Sector
+    const sx = cfg.sensor.sensor_x_m ?? 0;
+    const sy = cfg.sensor.sensor_y_m ?? 0;
+    const scx = toScreenX(sx);
+    const scy = toScreenY(sy);
+    const yawRad = ((cfg.sensor.sensor_yaw_deg || 0) * Math.PI) / 180;
+
+    const minR_px = Math.max(0.02, cfg.filtering.min_distance_m) * pxPerM;
+    const maxR_px = Math.max(0.2, cfg.filtering.max_distance_m) * pxPerM;
+
+    ctx.strokeStyle = 'rgba(210, 153, 34, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 4]);
+    ctx.beginPath();
+    ctx.arc(scx, scy, minR_px, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.beginPath();
+    ctx.arc(scx, scy, maxR_px, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (cfg.filtering.enable_angular_roi) {
+      const a1 = -(((cfg.filtering.angle_min_deg || 0) * Math.PI) / 180 + yawRad);
+      const a2 = -(((cfg.filtering.angle_max_deg || 360) * Math.PI) / 180 + yawRad);
+      ctx.fillStyle = 'rgba(6, 150, 215, 0.1)';
+      ctx.strokeStyle = 'rgba(6, 150, 215, 0.55)';
+      ctx.beginPath();
+      ctx.moveTo(scx, scy);
+      ctx.arc(scx, scy, Math.min(maxR_px, Math.max(w, h)), a1, a2, true);
+      ctx.closePath();
       ctx.fill();
-
-      // Dimension tag
-      ctx.fillStyle = '#a855f7';
-      ctx.font = 'bold 10px "JetBrains Mono", monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(`ZONE: R=${calibration.circle_radius.toFixed(2)}m`, zcx + 8, zcy - zr - 6);
+      ctx.stroke();
     }
 
-    // 6. Live Point Cloud Overlay (Inside Zone vs Outside Zone)
-    if (state?.points && state.points.length > 0) {
-      for (let i = 0; i < state.points.length; i++) {
-        const pt = state.points[i];
-        const px = toScreenX(pt[0]);
-        const py = toScreenY(pt[1]);
-        const inZone = pt[3] === 1;
-
-        ctx.beginPath();
-        ctx.arc(px, py, inZone ? 3.0 : 2.0, 0, Math.PI * 2);
-        ctx.fillStyle = inZone ? '#00ffaa' : 'rgba(56, 189, 248, 0.75)';
-        ctx.fill();
-
-        if (inZone) {
-          ctx.lineWidth = 1;
-          ctx.strokeStyle = '#ffffff';
-          ctx.stroke();
-        }
+    // 5. Live Point Cloud & Tracks
+    if (showRawRays && state?.points && state.points.length > 0) {
+      for (const pt of state.points) {
+        const ptX = Array.isArray(pt) ? pt[0] : pt.x;
+        const ptY = Array.isArray(pt) ? pt[1] : pt.y;
+        const inZone = Array.isArray(pt) ? Boolean(pt[3]) : Boolean(pt.in_zone);
+        const px = toScreenX(ptX);
+        const py = toScreenY(ptY);
+        if (px < -10 || px > w + 10 || py < -10 || py > h + 10) continue;
+        ctx.fillStyle = inZone ? '#6AD279' : 'rgba(169, 177, 188, 0.32)';
+        ctx.fillRect(px - 1.5, py - 1.5, 3, 3);
       }
     }
 
-    // 7. Live Tracked Targets, Anchors & Adaptive Deadzone
-    if (state?.tracks && state.tracks.length > 0) {
-      for (const track of state.tracks) {
-        const tx = toScreenX(track.x);
-        const ty = toScreenY(track.y);
-        const tRadius = Math.max(12, track.radius * canvasScale);
-
-        // Movement trail
-        if (track.trail && track.trail.length > 1) {
-          ctx.beginPath();
-          for (let i = 0; i < track.trail.length; i++) {
-            const ptx = toScreenX(track.trail[i][0]);
-            const pty = toScreenY(track.trail[i][1]);
-            if (i === 0) ctx.moveTo(ptx, pty);
-            else ctx.lineTo(ptx, pty);
-          }
-          ctx.strokeStyle = track.triggered ? 'rgba(255, 51, 102, 0.4)' : 'rgba(0, 255, 170, 0.35)';
-          ctx.lineWidth = 2;
-          ctx.stroke();
-        }
-
-        // Track Aura & Entity circle
-        ctx.beginPath();
-        ctx.arc(tx, ty, tRadius, 0, Math.PI * 2);
-        ctx.fillStyle = track.triggered ? 'rgba(255, 51, 102, 0.18)' : 'rgba(0, 255, 170, 0.12)';
-        ctx.fill();
-        ctx.strokeStyle = track.triggered ? '#ff3366' : '#00ffaa';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-
-        // Adaptive Deadzone Ring
-        if (tracker.adaptive_deadzone_enabled !== false) {
-          const dzR = Math.max(3, (tracker.deadzone_base_m ?? 0.004) * canvasScale);
-          ctx.beginPath();
-          ctx.arc(tx, ty, dzR, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(168, 85, 247, 0.7)';
-          ctx.lineWidth = 1;
-          ctx.setLineDash([2, 2]);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-
-        // Anchor Target Crosshair
-        ctx.strokeStyle = '#ffffff';
+    if (state?.tracks) {
+      for (const trk of state.tracks) {
+        if (trk.state === 'LOST') continue;
+        const tx = toScreenX(trk.x);
+        const ty = toScreenY(trk.y);
+        ctx.strokeStyle = '#E3B341';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.moveTo(tx - 6, ty); ctx.lineTo(tx + 6, ty);
-        ctx.moveTo(tx, ty - 6); ctx.lineTo(tx, ty + 6);
+        ctx.arc(tx, ty, 7, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(tx, ty, 2.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-
-        // Track Badge
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 9px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(`T${track.id} [${tracker.touch_anchor_mode || 'WRIST'}]`, tx, ty - tRadius - 4);
       }
     }
 
-    // 8. Sensor Puck Core & Heading Beam
-    // Center Orientation Beam
-    ctx.strokeStyle = 'rgba(0, 255, 170, 0.9)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(sensorScreenX, sensorScreenY);
-    ctx.lineTo(
-      sensorScreenX + Math.cos(sensorRad) * 45,
-      sensorScreenY + Math.sin(sensorRad) * 45
-    );
-    ctx.stroke();
+    // 6. Draggable Sensor Body & Rotatable Optical Heading Arrow
+    const fwdX = -Math.sin(yawRad);
+    const fwdY = Math.cos(yawRad);
+    const fwdCanvasAngle = Math.atan2(-fwdY, fwdX);
+    const tipX = scx + fwdX * 42;
+    const tipY = scy - fwdY * 42;
 
-    // Draggable Sensor Puck Body
-    ctx.shadowBlur = isDraggingSensor ? 16 : 8;
-    ctx.shadowColor = '#00ffaa';
+    ctx.save();
+    ctx.translate(scx, scy);
+    ctx.rotate(fwdCanvasAngle);
+    ctx.strokeStyle = '#E5534B';
+    ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(sensorScreenX, sensorScreenY, 14, 0, Math.PI * 2);
-    ctx.fillStyle = '#12151c';
-    ctx.fill();
-    ctx.lineWidth = 2.5;
-    ctx.strokeStyle = '#00ffaa';
+    ctx.moveTo(0, 0);
+    ctx.lineTo(40, 0);
     ctx.stroke();
-    ctx.shadowBlur = 0;
-
-    // Center Puck Core
+    ctx.fillStyle = '#E5534B';
     ctx.beginPath();
-    ctx.arc(sensorScreenX, sensorScreenY, 5, 0, Math.PI * 2);
-    ctx.fillStyle = '#00ffaa';
+    ctx.moveTo(46, 0);
+    ctx.lineTo(36, -5);
+    ctx.lineTo(36, 5);
+    ctx.closePath();
     ctx.fill();
 
-    // Puck Label
-    ctx.fillStyle = '#00ffaa';
-    ctx.font = 'bold 10px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#1C1F24';
+    ctx.strokeStyle = '#ECEFF4';
+    ctx.lineWidth = 2.25;
+    ctx.beginPath();
+    ctx.arc(0, 0, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // Rotation knob circle at arrow tip
+    ctx.fillStyle = '#E5534B';
+    ctx.strokeStyle = '#ECEFF4';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.arc(tipX, tipY, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ECEFF4';
+    ctx.font = '600 10px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
-    const dirStr = sensor.scan_direction === 'COUNTER_CLOCKWISE' ? '↺ CCW' : '↻ CW';
-    const flipStr = `${sensor.flip_x ? ' [FlipX]' : ''}${sensor.flip_y ? ' [FlipY]' : ''}`;
     ctx.fillText(
-      `LiDAR (${sensor.offset_x_m.toFixed(2)}m, ${sensor.offset_y_m.toFixed(2)}m) • ${dirStr}${flipStr}`,
-      sensorScreenX,
-      sensorScreenY - 20
+      `LIDAR (${sx.toFixed(2)}, ${sy.toFixed(2)}m | ${(cfg.sensor.sensor_yaw_deg || 0).toFixed(0)}°)`,
+      scx,
+      scy - 15
     );
-  }, [
-    display,
-    sensor,
-    calibration,
-    filtering,
-    tracker,
-    state,
-    dispWidthM,
-    dispHeightM,
-    isDraggingSensor,
-    zoomFactor,
-    panOffset,
-    draggedZoneHandle,
-  ]);
 
-  // Zoom on mouse wheel
-  const handleCanvasWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.15 : 0.87;
-    setZoomFactor((prev) => Math.max(0.4, Math.min(15.0, prev * factor)));
-  };
+    ctx.fillStyle = '#707A88';
+    ctx.font = '500 9.5px "JetBrains Mono", monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText('(0,0) DISPLAY CENTER', cx + 6, cy - 6);
+  }, [activeCfg, getBlueprintTransform, showRawRays, state?.points, state?.tracks]);
 
-  // Reset zoom & pan
-  const handleResetCanvasView = () => {
-    setZoomFactor(1.0);
-    setPanOffset({ x: 0, y: 0 });
-  };
+  useEffect(() => {
+    drawBlueprint();
+  }, [drawBlueprint]);
 
-  // Canvas mouse handlers (Puck drag, Zone resize handle drag, or Viewport pan)
-  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
+  const sections: { id: SetupSection; label: string; icon: any }[] = [
+    { id: 'hardware', label: '1. Serial & Link', icon: Usb },
+    { id: 'display_sensor', label: '2. Display & Sensor', icon: Monitor },
+    { id: 'zone_baseline', label: '3. Coverage & BG', icon: Square },
+  ];
 
-    const w = rect.width;
-    const h = rect.height;
-    const cx = w / 2 + panOffset.x;
-    const cy = h / 2 + 20 + panOffset.y;
-
-    const maxDimensionM = Math.max(dispWidthM, dispHeightM, 3.0);
-    const canvasScale = Math.min(w / (maxDimensionM * 1.8), h / (maxDimensionM * 1.8)) * zoomFactor;
-
-    // 1. Check if clicking on Zone Corner Resize Handles (Rectangle mode)
-    if (calibration.zone_shape === 'RECTANGLE') {
-      const minX = Math.min(calibration.rect_min_x, calibration.rect_max_x);
-      const maxX = Math.max(calibration.rect_min_x, calibration.rect_max_x);
-      const minY = Math.min(calibration.rect_min_y, calibration.rect_max_y);
-      const maxY = Math.max(calibration.rect_min_y, calibration.rect_max_y);
-
-      const zx1 = cx + minX * canvasScale;
-      const zx2 = cx + maxX * canvasScale;
-      const zy1 = cy - maxY * canvasScale;
-      const zy2 = cy - minY * canvasScale;
-
-      const handleHitDist = 12;
-      if (Math.hypot(clickX - zx1, clickY - zy1) <= handleHitDist) {
-        setDraggedZoneHandle('TL');
-        return;
-      }
-      if (Math.hypot(clickX - zx2, clickY - zy1) <= handleHitDist) {
-        setDraggedZoneHandle('TR');
-        return;
-      }
-      if (Math.hypot(clickX - zx1, clickY - zy2) <= handleHitDist) {
-        setDraggedZoneHandle('BL');
-        return;
-      }
-      if (Math.hypot(clickX - zx2, clickY - zy2) <= handleHitDist) {
-        setDraggedZoneHandle('BR');
-        return;
-      }
-    }
-
-    // 2. Check if clicking on Sensor Puck
-    const sensorX = cx + sensor.offset_x_m * canvasScale;
-    const sensorY = cy - sensor.offset_y_m * canvasScale;
-    if (Math.hypot(clickX - sensorX, clickY - sensorY) <= 25) {
-      setIsDraggingSensor(true);
-      return;
-    }
-
-    // 3. Otherwise: Start panning the canvas
-    setIsPanning(true);
-    setPanStart({ x: e.clientX - panOffset.x, y: e.clientY - panOffset.y });
-  };
-
-  const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const currX = e.clientX - rect.left;
-    const currY = e.clientY - rect.top;
-
-    const w = rect.width;
-    const h = rect.height;
-    const cx = w / 2 + panOffset.x;
-    const cy = h / 2 + 20 + panOffset.y;
-
-    const maxDimensionM = Math.max(dispWidthM, dispHeightM, 3.0);
-    const canvasScale = Math.min(w / (maxDimensionM * 1.8), h / (maxDimensionM * 1.8)) * zoomFactor;
-
-    // Handle Zone Corner Resizing
-    if (draggedZoneHandle) {
-      const curStageX = parseFloat(((currX - cx) / canvasScale).toFixed(2));
-      const curStageY = parseFloat((-(currY - cy) / canvasScale).toFixed(2));
-
-      const updated = { ...calibration };
-      if (draggedZoneHandle === 'TL') {
-        updated.rect_min_x = Math.min(curStageX, updated.rect_max_x - 0.05);
-        updated.rect_max_y = Math.max(curStageY, updated.rect_min_y + 0.05);
-      } else if (draggedZoneHandle === 'TR') {
-        updated.rect_max_x = Math.max(curStageX, updated.rect_min_x + 0.05);
-        updated.rect_max_y = Math.max(curStageY, updated.rect_min_y + 0.05);
-      } else if (draggedZoneHandle === 'BL') {
-        updated.rect_min_x = Math.min(curStageX, updated.rect_max_x - 0.05);
-        updated.rect_min_y = Math.min(curStageY, updated.rect_max_y - 0.05);
-      } else if (draggedZoneHandle === 'BR') {
-        updated.rect_max_x = Math.max(curStageX, updated.rect_min_x + 0.05);
-        updated.rect_min_y = Math.min(curStageY, updated.rect_max_y - 0.05);
-      }
-
-      if (config) {
-        onUpdateConfig({ ...config, calibration: updated });
-      }
-      return;
-    }
-
-    // Handle Sensor Dragging
-    if (isDraggingSensor) {
-      const newOffsetX = parseFloat(((currX - cx) / canvasScale).toFixed(2));
-      const newOffsetY = parseFloat((-(currY - cy) / canvasScale).toFixed(2));
-
-      if (config) {
-        onUpdateConfig({
-          ...config,
-          sensor: {
-            ...sensor,
-            offset_x_m: newOffsetX,
-            sensor_x_m: newOffsetX,
-            offset_y_m: newOffsetY,
-            sensor_y_m: newOffsetY,
-          },
-        });
-      }
-      return;
-    }
-
-    // Handle Viewport Panning
-    if (isPanning) {
-      setPanOffset({
-        x: e.clientX - panStart.x,
-        y: e.clientY - panStart.y,
-      });
-    }
-  };
-
-  const handleCanvasMouseUp = () => {
-    setIsDraggingSensor(false);
-    setIsPanning(false);
-    setDraggedZoneHandle(null);
-  };
-
-  // Status computation
-  const isSerial = state?.source === 'serial';
-  const isMock = state?.source === 'mock';
-  const isConnected = !!(state?.is_serial_connected || (isSerial && state?.connected));
-  const isStreaming = !!state?.is_streaming;
+  const pixelDensityX = Math.round(activeCfg.display.resolution_width / dispW_m);
+  const pixelDensityY = Math.round(activeCfg.display.resolution_height / dispH_m);
 
   return (
-    <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 24px', display: 'flex', flexDirection: 'column', gap: 20 }}>
-      {/* 4-Step Navigation Banner */}
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          backgroundColor: 'var(--bg-surface)',
-          padding: '12px 18px',
-          borderRadius: 12,
-          border: '1px solid var(--border-subtle)',
-          boxShadow: '0 4px 20px rgba(0,0,0,0.2)',
-        }}
-      >
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {[
-            { id: 1, label: '1. Hardware & Port', icon: Radio },
-            { id: 2, label: '2. Display Surface', icon: Monitor },
-            { id: 3, label: '3. Sensor Mount', icon: Move },
-            { id: 4, label: '4. Zone & Filter', icon: SlidersHorizontal },
-          ].map((s) => {
+    <div className="lg:h-full grid grid-cols-12 gap-3 min-h-0">
+      {/* Left Inspector Column */}
+      <div className="col-span-12 lg:col-span-5 xl:col-span-4 flex flex-col min-h-[420px] lg:min-h-0 gap-2.5">
+        <div className="grid grid-cols-3 gap-1.5 bg-[#1C1F24] p-1.5 border border-[#2C313A] rounded-[4px] shrink-0">
+          {sections.map((s) => {
             const Icon = s.icon;
-            const isActive = activeStep === s.id;
+            const active = section === s.id;
             return (
               <button
                 key={s.id}
-                onClick={() => setActiveStep(s.id as any)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '8px 16px',
-                  borderRadius: 8,
-                  fontSize: 13,
-                  fontWeight: 600,
-                  backgroundColor: isActive ? 'var(--accent-cyan)' : 'var(--bg-surface-active)',
-                  color: isActive ? '#000' : '#fff',
-                  border: isActive ? '1px solid var(--accent-cyan)' : '1px solid var(--border-subtle)',
-                  transition: 'all 0.15s ease',
-                }}
+                type="button"
+                onClick={() => setSection(s.id)}
+                className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-[3px] text-[11px] font-medium border transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[#1D2D38] border-[#0696D7] text-[#ECEFF4]'
+                    : 'bg-[#171A1E] border-[#2C313A] text-[#A9B1BC] hover:border-[#424955]'
+                }`}
               >
-                <Icon size={15} color={isActive ? '#000' : 'var(--accent-cyan)'} />
-                {s.label}
+                <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-[#0696D7]' : 'text-[#707A88]'}`} />
+                <span className="truncate">{s.label}</span>
               </button>
             );
           })}
         </div>
 
-        <button
-          onClick={onProceedToCalibration}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            padding: '9px 20px',
-            backgroundColor: '#10b981',
-            borderRadius: 8,
-            color: '#fff',
-            fontWeight: 700,
-            fontSize: 13,
-            boxShadow: '0 2px 10px rgba(16, 185, 129, 0.3)',
-          }}
-        >
-          Proceed to Calibration <ArrowRight size={16} />
-        </button>
-      </div>
-
-      {/* Main Content Grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.15fr', gap: 24, alignItems: 'start' }}>
-        {/* Left Column: Contextual Controls for the Active Step */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-
-          {/* STEP 1: HARDWARE SERIAL PORT & SENSOR SELECTION */}
-          {activeStep === 1 && (
-            <div
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                padding: 24,
-                borderRadius: 12,
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 20,
-              }}
-            >
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                  <h3 style={{ fontSize: 16, fontWeight: 700, color: '#fff', display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Radio size={18} color="var(--accent-cyan)" /> Hardware LiDAR Connection
-                  </h3>
-                  <span
-                    style={{
-                      padding: '3px 10px',
-                      borderRadius: 12,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      backgroundColor: isConnected ? 'rgba(0,255,170,0.15)' : isMock ? 'rgba(245,158,11,0.15)' : 'rgba(244,63,94,0.15)',
-                      color: isConnected ? '#00ffaa' : isMock ? '#f59e0b' : '#f43f5e',
-                      border: `1px solid ${isConnected ? '#00ffaa' : isMock ? '#f59e0b' : '#f43f5e'}`,
-                    }}
-                  >
-                    {isConnected ? '● HARDWARE LIVE' : isMock ? '● VIRTUAL MOCK' : '● DISCONNECTED'}
+        {/* Scrollable Inspector Controls */}
+        <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
+          {section === 'hardware' && (
+            <>
+              <SectionPanel
+                title="Input Data Source"
+                subtitle={`Active feed: ${(state?.source ?? 'mock').toUpperCase()}`}
+                rightSlot={
+                  <span className={`cad-badge ${state?.is_streaming ? 'cad-badge-green' : 'cad-badge-amber'}`}>
+                    {state?.is_streaming ? 'STREAMING' : state?.connected ? 'IDLE' : 'OFFLINE'}
                   </span>
-                </div>
-                <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Select the COM port of your USB-UART adapter (D500 / STL-19P / LD19 / LD14).
-                </p>
-              </div>
-
-              {/* Source Mode Switcher */}
-              <div>
-                <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 8 }}>
-                  Source Stream Mode
-                </label>
-                <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr 1fr', gap: 8 }}>
-                  <button
-                    onClick={() => handleSwitchSource('serial')}
-                    style={{
-                      padding: '10px 8px',
-                      borderRadius: 8,
-                      fontSize: 12,
-                      fontWeight: 700,
-                      backgroundColor: isSerial ? 'var(--accent-cyan)' : 'var(--bg-surface-active)',
-                      color: isSerial ? '#000' : '#fff',
-                      border: '1px solid var(--border-strong)',
-                    }}
-                  >
-                    Hardware Serial
-                  </button>
-                  <button
-                    onClick={() => handleSwitchSource('mock')}
-                    style={{
-                      padding: '10px 8px',
-                      borderRadius: 8,
-                      fontSize: 12,
-                      fontWeight: 700,
-                      backgroundColor: isMock ? '#f59e0b' : 'var(--bg-surface-active)',
-                      color: isMock ? '#000' : '#fff',
-                      border: '1px solid var(--border-strong)',
-                    }}
-                  >
-                    Virtual Mock
-                  </button>
-                  <button
-                    onClick={() => handleSwitchSource('replay')}
-                    style={{
-                      padding: '10px 8px',
-                      borderRadius: 8,
-                      fontSize: 12,
-                      fontWeight: 700,
-                      backgroundColor: state?.source === 'replay' ? '#a855f7' : 'var(--bg-surface-active)',
-                      color: state?.source === 'replay' ? '#000' : '#fff',
-                      border: '1px solid var(--border-strong)',
-                    }}
-                  >
-                    Replay File
-                  </button>
-                </div>
-              </div>
-
-              {/* Port & Baud Rate Row */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                    <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                      Serial COM Port
-                    </label>
+                }
+              >
+                <ParamTooltip specKey="serial.source">
+                  <div className="grid grid-cols-2 gap-2">
                     <button
-                      onClick={handleRefreshPorts}
-                      style={{
-                        padding: '3px 8px',
-                        backgroundColor: 'transparent',
-                        color: 'var(--text-secondary)',
-                        fontSize: 11,
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 4,
-                      }}
-                      title="Rescan Windows COM ports"
+                      type="button"
+                      onClick={() => onSendCommand({ action: 'set_source', source: 'serial' })}
+                      className={`cad-btn ${state?.source === 'serial' ? 'cad-btn-primary' : ''}`}
                     >
-                      <RefreshCw size={12} className={isRefreshingPorts ? 'animate-spin' : ''} /> Rescan Ports
+                      <Usb className="w-3.5 h-3.5" />
+                      <span>Live LiDAR Hardware</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSendCommand({ action: 'set_source', source: 'mock' })}
+                      className={`cad-btn ${state?.source === 'mock' ? 'cad-btn-primary' : ''}`}
+                    >
+                      <Cpu className="w-3.5 h-3.5" />
+                      <span>Synthetic Mock</span>
                     </button>
                   </div>
-                  <select
-                    value={serial.port}
-                    onChange={(e) => {
-                      updateSerial('port', e.target.value);
-                      if (isSerial) handleConnectHardware(e.target.value);
-                    }}
-                    style={{
-                      width: '100%',
-                      padding: '11px 14px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 8,
-                      color: '#fff',
-                      fontSize: 13,
-                      fontWeight: 500,
-                    }}
+                </ParamTooltip>
+
+                <div className="flex items-end gap-2">
+                  <div className="flex-1 min-w-0">
+                    <SelectField
+                      specKey="serial.port"
+                      value={selectedPort}
+                      options={[
+                        { value: 'AUTO', label: 'AUTO — Scan CP210x / CH340 / FTDI' },
+                        ...ports.map((p) => ({
+                          value: p.port,
+                          label: `${p.port} — ${p.description}`,
+                        })),
+                      ]}
+                      onChange={(val) => {
+                        setSelectedPort(val);
+                        updateSerial({ port: val });
+                      }}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onSendCommand({ action: 'list_ports' })}
+                    className="cad-btn shrink-0"
+                    title="Scan COM Ports"
                   >
-                    <option value="AUTO">AUTO (Auto-Detect USB LiDAR)</option>
-                    {ports.map((p) => (
-                      <option key={p.port} value={p.port}>
-                        {p.port} — {p.description || 'Serial Device'}
-                      </option>
-                    ))}
-                    <option value="MOCK">MOCK (Virtual Mock Sensor)</option>
-                  </select>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </button>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                      Baud Rate
-                    </label>
-                    <select
-                      value={serial.baudrate}
-                      onChange={(e) => {
-                        const b = parseInt(e.target.value);
-                        updateSerial('baudrate', b);
-                        if (isSerial) handleConnectHardware(serial.port, b);
-                      }}
-                      style={{
-                        width: '100%',
-                        padding: '11px 14px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 8,
-                        color: '#fff',
-                        fontSize: 13,
-                        fontWeight: 500,
-                      }}
-                    >
-                      <option value={230400}>230400 (D500 / STL-19P / LD19)</option>
-                      <option value={115200}>115200 (LD14 fallback)</option>
-                    </select>
-                  </div>
+                <SelectField
+                  specKey="serial.baudrate"
+                  value={baudrate}
+                  options={[
+                    { value: 115200, label: '115200 bps (Legacy)' },
+                    { value: 230400, label: '230400 bps (LD19 / STL-19P / D500)' },
+                    { value: 460800, label: '460800 bps' },
+                    { value: 921600, label: '921600 bps' },
+                  ]}
+                  onChange={(val) => {
+                    const b = Number(val);
+                    setBaudrate(b);
+                    updateSerial({ baudrate: b });
+                  }}
+                />
 
-                  <div style={{ display: 'flex', alignItems: 'flex-end' }}>
-                    {isConnected ? (
-                      <button
-                        onClick={handleDisconnectHardware}
-                        style={{
-                          width: '100%',
-                          padding: '11px 14px',
-                          backgroundColor: 'rgba(244,63,94,0.15)',
-                          border: '1px solid #f43f5e',
-                          borderRadius: 8,
-                          color: '#fff',
-                          fontSize: 13,
-                          fontWeight: 700,
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          gap: 8,
-                        }}
-                      >
-                        <PowerOff size={15} color="#f43f5e" /> Disconnect
-                      </button>
-                    ) : (
-                      <button
-                        onClick={() => handleConnectHardware()}
-                        style={{
-                          width: '100%',
-                          padding: '11px 14px',
-                          backgroundColor: 'var(--accent-cyan)',
-                          border: 'none',
-                          borderRadius: 8,
-                          color: '#000',
-                          fontSize: 13,
-                          fontWeight: 700,
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          gap: 8,
-                        }}
-                      >
-                        <Power size={15} color="#000" /> Connect Port
-                      </button>
-                    )}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSendCommand({ action: 'connect_serial', port: selectedPort, baudrate })
+                    }
+                    className="cad-btn cad-btn-success"
+                  >
+                    Connect Serial
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSendCommand({ action: 'disconnect_serial' })}
+                    className="cad-btn cad-btn-danger"
+                  >
+                    Disconnect
+                  </button>
+                </div>
+
+                <div className="space-y-2 pt-1 border-t border-[#2C313A]">
+                  <ToggleField
+                    specKey="serial.auto_reconnect"
+                    checked={activeCfg.serial.auto_reconnect}
+                    onChange={(v) => updateSerial({ auto_reconnect: v })}
+                  />
+                  <ToggleField
+                    specKey="serial.send_start_command"
+                    checked={activeCfg.serial.send_start_command}
+                    onChange={(v) => updateSerial({ send_start_command: v })}
+                  />
+                  <NumericField
+                    specKey="serial.timeout_sec"
+                    value={activeCfg.serial.timeout_sec}
+                    decimals={1}
+                    onCommit={(v) => updateSerial({ timeout_sec: v })}
+                  />
+                </div>
+              </SectionPanel>
+
+              <SectionPanel title="Quick Hardware Status">
+                <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                  <div className="cad-inset p-2">
+                    <div className="text-[10px] text-[#707A88]">ACTIVE PORT</div>
+                    <div className="text-[#ECEFF4] truncate">{state?.port ?? activeCfg.serial.port}</div>
+                  </div>
+                  <div className="cad-inset p-2">
+                    <div className="text-[10px] text-[#707A88]">ROTOR SPEED</div>
+                    <div className="text-[#ECEFF4]">{(state?.speed_hz ?? 0).toFixed(1)} Hz</div>
+                  </div>
+                  <div className="cad-inset p-2">
+                    <div className="text-[10px] text-[#707A88]">RAW POINTS</div>
+                    <div className="text-[#ECEFF4]">{state?.point_count ?? 0}</div>
+                  </div>
+                  <div className="cad-inset p-2">
+                    <div className="text-[10px] text-[#707A88]">RECONNECTS</div>
+                    <div className="text-[#ECEFF4]">{state?.reconnect_count ?? 0}</div>
                   </div>
                 </div>
+              </SectionPanel>
+            </>
+          )}
 
-                {/* Serial Port Advanced Connection Options */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, padding: '10px 12px', backgroundColor: 'var(--bg-base)', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12, color: '#fff' }}>
-                    <input
-                      type="checkbox"
-                      checked={!!serial.auto_reconnect}
-                      onChange={(e) => updateSerial('auto_reconnect', e.target.checked)}
-                      style={{ width: 16, height: 16, accentColor: 'var(--accent-cyan)', cursor: 'pointer' }}
-                    />
-                    <span>Auto-Reconnect</span>
-                  </label>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12, color: '#fff' }}>
-                    <input
-                      type="checkbox"
-                      checked={!!serial.send_start_command}
-                      onChange={(e) => updateSerial('send_start_command', e.target.checked)}
-                      style={{ width: 16, height: 16, accentColor: 'var(--accent-cyan)', cursor: 'pointer' }}
-                    />
-                    <span>Send Start Cmd (0x54)</span>
-                  </label>
-                </div>
-              </div>
-
-              {/* Hardware Telemetry Cards */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10, marginTop: 4 }}>
-                <div style={{ backgroundColor: 'var(--bg-base)', padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', textTransform: 'uppercase', display: 'block', marginBottom: 2 }}>Scan Speed</span>
-                  <span style={{ fontSize: 16, fontWeight: 700, color: 'var(--accent-cyan)', fontFamily: 'var(--text-mono)' }}>
-                    {state?.speed_hz ? `${state.speed_hz} Hz` : '--'}
-                  </span>
-                </div>
-                <div style={{ backgroundColor: 'var(--bg-base)', padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', textTransform: 'uppercase', display: 'block', marginBottom: 2 }}>Active Points</span>
-                  <span style={{ fontSize: 16, fontWeight: 700, color: '#38bdf8', fontFamily: 'var(--text-mono)' }}>
-                    {state?.point_count || 0}
-                  </span>
-                </div>
-                <div style={{ backgroundColor: 'var(--bg-base)', padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)', textTransform: 'uppercase', display: 'block', marginBottom: 2 }}>Pipeline FPS</span>
-                  <span style={{ fontSize: 16, fontWeight: 700, color: '#a855f7', fontFamily: 'var(--text-mono)' }}>
-                    {state?.fps ? `${state.fps.toFixed(1)}` : '--'}
-                  </span>
-                </div>
-              </div>
-
-              <button
-                onClick={() => setActiveStep(2)}
-                style={{
-                  marginTop: 6,
-                  padding: '11px',
-                  backgroundColor: 'var(--bg-surface-active)',
-                  border: '1px solid var(--border-strong)',
-                  borderRadius: 8,
-                  color: '#fff',
-                  fontWeight: 600,
-                  fontSize: 13,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 8,
-                }}
+          {section === 'display_sensor' && (
+            <>
+              <SectionPanel
+                title="Display Surface & Active ROI"
+                subtitle={`${dispW_m.toFixed(2)}×${dispH_m.toFixed(2)} m · ${pixelDensityX}×${pixelDensityY} px/m`}
+                rightSlot={
+                  <button
+                    type="button"
+                    onClick={fitZoneToDisplay}
+                    className="cad-btn h-6 text-[10.5px]"
+                    title="Set Sensor Coverage Frame to exact Display size"
+                  >
+                    <Link2 className="w-3 h-3 text-[#0696D7]" />
+                    <span>Fit Coverage</span>
+                  </button>
+                }
               >
-                Next: Configure Display Surface <ArrowRight size={15} />
-              </button>
-            </div>
-          )}
-
-          {/* STEP 2: DISPLAY SURFACE CONFIGURATION */}
-          {activeStep === 2 && (
-            <div
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                padding: 24,
-                borderRadius: 12,
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 18,
-              }}
-            >
-              <div>
-                <h3 style={{ fontSize: 16, fontWeight: 700, color: '#fff', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Monitor size={18} color="#38bdf8" /> Display Surface Geometry
-                </h3>
-                <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Define the exact physical dimensions of your LED wall, projection screen, or monitor.
-                </p>
-              </div>
-
-              {/* Display Presets */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                {[
-                  { id: 'MONITOR_72X40', label: '★ 72×40 cm Monitor (Top 5cm)', highlight: true },
-                  { id: 'MONITOR', label: 'Standard Monitor' },
-                  { id: 'LED_WALL', label: 'LED Wall (Large)' },
-                  { id: 'PROJECTOR', label: 'Projector Surface' },
-                  { id: 'CUSTOM', label: 'Custom Dimension' },
-                ].map((item) => (
-                  <button
-                    key={item.id}
-                    onClick={() => applyDisplayPreset(item.id as any)}
-                    style={{
-                      padding: '9px 12px',
-                      borderRadius: 8,
-                      fontSize: 12,
-                      fontWeight: item.highlight ? 700 : 600,
-                      backgroundColor: item.highlight
-                        ? 'rgba(0, 255, 170, 0.18)'
-                        : (display.display_type === item.id ? '#38bdf8' : 'var(--bg-surface-active)'),
-                      color: item.highlight
-                        ? '#00ffaa'
-                        : (display.display_type === item.id ? '#000' : '#fff'),
-                      border: `1px solid ${item.highlight ? '#00ffaa' : 'var(--border-strong)'}`,
-                      gridColumn: item.highlight ? '1 / span 2' : undefined,
-                    }}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* Dimensions Input */}
-              <div style={{ display: 'grid', gridTemplateColumns: '2fr 2fr 1.5fr', gap: 10 }}>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Width</label>
-                  <input
-                    type="number"
-                    step={display.unit === 'm' ? '0.01' : '1'}
-                    value={display.physical_width}
-                    onChange={(e) => updateDisplay('physical_width', parseFloat(e.target.value) || 1)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <SelectField
+                    specKey="display.display_type"
+                    value={activeCfg.display.display_type}
+                    options={[
+                      { value: 'LED_WALL', label: 'LED Wall' },
+                      { value: 'PROJECTOR', label: 'Projector' },
+                      { value: 'MONITOR', label: 'Monitor' },
+                      { value: 'CUSTOM', label: 'Custom Surface' },
+                    ]}
+                    onChange={(v) => updateDisplay({ display_type: v })}
+                  />
+                  <SelectField
+                    specKey="display.unit"
+                    value={activeCfg.display.unit}
+                    options={[
+                      { value: 'm', label: 'Meters (m)' },
+                      { value: 'cm', label: 'Centimeters (cm)' },
+                      { value: 'mm', label: 'Millimeters (mm)' },
+                    ]}
+                    onChange={(v) => handleUnitChange(v as 'm' | 'cm' | 'mm')}
                   />
                 </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Height</label>
-                  <input
-                    type="number"
-                    step={display.unit === 'm' ? '0.01' : '1'}
-                    value={display.physical_height}
-                    onChange={(e) => updateDisplay('physical_height', parseFloat(e.target.value) || 1)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
-                  />
-                </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Unit</label>
-                  <select
-                    value={display.unit}
-                    onChange={(e) => updateDisplay('unit', e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                    }}
-                  >
-                    <option value="m">Meters (m)</option>
-                    <option value="cm">Centimeters (cm)</option>
-                    <option value="mm">Millimeters (mm)</option>
-                  </select>
-                </div>
-              </div>
 
-              {/* Resolution Input */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Pixel Width</label>
-                  <input
-                    type="number"
-                    value={display.resolution_width}
-                    onChange={(e) => updateDisplay('resolution_width', parseInt(e.target.value) || 1920)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <NumericField
+                    specKey="display.physical_width"
+                    unit={activeCfg.display.unit}
+                    value={activeCfg.display.physical_width}
+                    step={activeCfg.display.unit === 'm' ? 0.05 : activeCfg.display.unit === 'cm' ? 1 : 10}
+                    decimals={activeCfg.display.unit === 'mm' ? 0 : activeCfg.display.unit === 'cm' ? 1 : 3}
+                    min={fromMeters(0.1, activeCfg.display.unit)}
+                    max={fromMeters(50, activeCfg.display.unit)}
+                    onCommit={(v) => updateDisplay({ physical_width: v }, true)}
+                  />
+                  <NumericField
+                    specKey="display.physical_height"
+                    unit={activeCfg.display.unit}
+                    value={activeCfg.display.physical_height}
+                    step={activeCfg.display.unit === 'm' ? 0.05 : activeCfg.display.unit === 'cm' ? 1 : 10}
+                    decimals={activeCfg.display.unit === 'mm' ? 0 : activeCfg.display.unit === 'cm' ? 1 : 3}
+                    min={fromMeters(0.1, activeCfg.display.unit)}
+                    max={fromMeters(50, activeCfg.display.unit)}
+                    onCommit={(v) => updateDisplay({ physical_height: v }, true)}
+                  />
+                  <NumericField
+                    specKey="display.resolution_width"
+                    value={activeCfg.display.resolution_width}
+                    decimals={0}
+                    onCommit={(v) => updateDisplay({ resolution_width: Math.round(v) })}
+                  />
+                  <NumericField
+                    specKey="display.resolution_height"
+                    value={activeCfg.display.resolution_height}
+                    decimals={0}
+                    onCommit={(v) => updateDisplay({ resolution_height: Math.round(v) })}
                   />
                 </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Pixel Height</label>
-                  <input
-                    type="number"
-                    value={display.resolution_height}
-                    onChange={(e) => updateDisplay('resolution_height', parseInt(e.target.value) || 1080)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
-                  />
-                </div>
-              </div>
 
-              {/* Orientation & Window Mode */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Display Orientation</label>
-                  <select
-                    value={display.orientation_deg}
-                    onChange={(e) => updateDisplay('orientation_deg', parseInt(e.target.value))}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                    }}
-                  >
-                    <option value={0}>0° (Landscape Normal)</option>
-                    <option value={90}>90° (Portrait Right)</option>
-                    <option value={180}>180° (Inverted)</option>
-                    <option value={270}>270° (Portrait Left)</option>
-                  </select>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: '1920×1080', w: 1920, h: 1080, ar: '16:9' },
+                    { label: '3840×2160', w: 3840, h: 2160, ar: '16:9' },
+                    { label: '1920×1200', w: 1920, h: 1200, ar: '16:10' },
+                    { label: '2184×672', w: 2184, h: 672, ar: '13:4' },
+                  ].map((r) => (
+                    <button
+                      key={r.label}
+                      type="button"
+                      onClick={() =>
+                        updateDisplay({
+                          resolution_width: r.w,
+                          resolution_height: r.h,
+                          aspect_ratio: r.ar,
+                        })
+                      }
+                      className="cad-btn text-[10.5px] h-6 px-2 font-mono"
+                    >
+                      {r.label}
+                    </button>
+                  ))}
                 </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Window Mode</label>
-                  <select
-                    value={display.window_mode}
-                    onChange={(e) => updateDisplay('window_mode', e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                    }}
-                  >
-                    <option value="BORDERLESS">Borderless Fullscreen</option>
-                    <option value="WINDOWED">Windowed</option>
-                    <option value="FULLSCREEN">Exclusive Fullscreen</option>
-                  </select>
-                </div>
-              </div>
 
-              {/* Virtual Touch Plane Distance / Offset */}
-              <div style={{ backgroundColor: 'var(--bg-base)', padding: 14, borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                  <label style={{ fontSize: 12, fontWeight: 700, color: 'var(--accent-cyan)' }}>
-                    Virtual Touch Plane Offset (from Display)
-                  </label>
-                  <span style={{ fontSize: 13, fontWeight: 700, color: '#00ffaa', fontFamily: 'var(--text-mono)' }}>
-                    {display.touch_plane_offset_mm ?? 120} mm
-                  </span>
-                </div>
-                <p style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 10 }}>
-                  Distance between the physical LED wall / screen and the parallel LiDAR scanning plane (e.g. 120 mm).
-                </p>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 110px', gap: 12, alignItems: 'center' }}>
-                  <input
-                    type="range"
-                    min="10"
-                    max="500"
-                    step="5"
-                    value={display.touch_plane_offset_mm ?? 120}
-                    onChange={(e) => updateDisplay('touch_plane_offset_mm', parseFloat(e.target.value))}
-                    style={{ width: '100%', accentColor: 'var(--accent-cyan)', cursor: 'pointer' }}
+                <div className="pt-2 border-t border-[#2C313A]">
+                  <TargetDisplayRouter
+                    config={activeCfg}
+                    monitors={monitors}
+                    onUpdateDisplay={(p) => updateDisplay(p)}
+                    onSendCommand={onSendCommand}
+                    compact
                   />
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <input
-                      type="number"
-                      min="10"
-                      max="500"
-                      step="5"
-                      value={display.touch_plane_offset_mm ?? 120}
-                      onChange={(e) => updateDisplay('touch_plane_offset_mm', parseFloat(e.target.value) || 120)}
-                      style={{
-                        width: '100%',
-                        padding: '6px 8px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontSize: 12,
-                        fontFamily: 'var(--text-mono)',
-                      }}
-                    />
-                    <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>mm</span>
+                </div>
+              </SectionPanel>
+
+              <SectionPanel
+                title="Sensor Mount & Pose (Also Draggable on Blueprint)"
+                subtitle={`Position: ${activeCfg.sensor.mount_position}`}
+              >
+                <ParamTooltip specKey="sensor.mount_position">
+                  <div className="grid grid-cols-5 gap-1">
+                    {(['TOP', 'BOTTOM', 'LEFT', 'RIGHT', 'CENTER'] as const).map((pos) => (
+                      <button
+                        key={pos}
+                        type="button"
+                        onClick={() => applyMountPreset(pos)}
+                        className={`cad-btn text-[10.5px] px-1 ${
+                          activeCfg.sensor.mount_position === pos ? 'cad-btn-primary' : ''
+                        }`}
+                      >
+                        {pos}
+                      </button>
+                    ))}
                   </div>
+                </ParamTooltip>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <NumericField
+                    specKey="sensor.sensor_x_m"
+                    label="Pos X"
+                    unit="m"
+                    value={activeCfg.sensor.sensor_x_m}
+                    decimals={3}
+                    onCommit={(v) => updateSensor({ sensor_x_m: v, mount_position: 'CUSTOM' })}
+                  />
+                  <NumericField
+                    specKey="sensor.sensor_y_m"
+                    label="Pos Y"
+                    unit="m"
+                    value={activeCfg.sensor.sensor_y_m}
+                    decimals={3}
+                    onCommit={(v) => updateSensor({ sensor_y_m: v, mount_position: 'CUSTOM' })}
+                  />
+                  <NumericField
+                    specKey="sensor.sensor_z_m"
+                    label="Clear Z"
+                    unit="m"
+                    value={activeCfg.sensor.sensor_z_m}
+                    decimals={3}
+                    onCommit={(v) => updateSensor({ sensor_z_m: v })}
+                  />
+                  <NumericField
+                    specKey="sensor.sensor_yaw_deg"
+                    label="Yaw"
+                    unit="deg"
+                    value={activeCfg.sensor.sensor_yaw_deg}
+                    decimals={1}
+                    onCommit={(v) => updateSensor({ sensor_yaw_deg: ((v % 360) + 360) % 360 })}
+                  />
+                  <NumericField
+                    specKey="sensor.sensor_pitch_deg"
+                    label="Pitch"
+                    unit="deg"
+                    value={activeCfg.sensor.sensor_pitch_deg}
+                    decimals={1}
+                    onCommit={(v) => updateSensor({ sensor_pitch_deg: v })}
+                  />
+                  <NumericField
+                    specKey="sensor.sensor_roll_deg"
+                    label="Roll"
+                    unit="deg"
+                    value={activeCfg.sensor.sensor_roll_deg}
+                    decimals={1}
+                    onCommit={(v) => updateSensor({ sensor_roll_deg: v })}
+                  />
                 </div>
-              </div>
 
-              <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
-                <button
-                  onClick={() => setActiveStep(1)}
-                  style={{
-                    flex: 1,
-                    padding: '11px',
-                    backgroundColor: 'var(--bg-surface-active)',
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: 8,
-                    color: '#fff',
-                    fontWeight: 600,
-                    fontSize: 13,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                  }}
-                >
-                  <ArrowLeft size={15} /> Back
-                </button>
-                <button
-                  onClick={() => setActiveStep(3)}
-                  style={{
-                    flex: 1.5,
-                    padding: '11px',
-                    backgroundColor: 'var(--bg-surface-active)',
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: 8,
-                    color: '#fff',
-                    fontWeight: 600,
-                    fontSize: 13,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                  }}
-                >
-                  Next: Sensor Mount Placement <ArrowRight size={15} />
-                </button>
-              </div>
-            </div>
-          )}
+                <SelectField
+                  specKey="sensor.scan_direction"
+                  value={activeCfg.sensor.scan_direction}
+                  options={[
+                    { value: 'CLOCKWISE', label: 'Clockwise (Standard)' },
+                    { value: 'COUNTER_CLOCKWISE', label: 'Counter-Clockwise' },
+                  ]}
+                  onChange={(v) =>
+                    updateSensor({ scan_direction: v as 'CLOCKWISE' | 'COUNTER_CLOCKWISE' })
+                  }
+                />
 
-          {/* STEP 3: SENSOR PLACEMENT & MOUNT DIAGRAM */}
-          {activeStep === 3 && (
-            <div
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                padding: 24,
-                borderRadius: 12,
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 18,
-              }}
-            >
-              <div>
-                <h3 style={{ fontSize: 16, fontWeight: 700, color: '#fff', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Move size={18} color="var(--accent-cyan)" /> Sensor Mount Placement
-                </h3>
-                <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Drag the sensor puck on the canvas or enter exact physical offsets.
-                </p>
-              </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <ToggleField
+                    specKey="sensor.flip_x"
+                    checked={activeCfg.sensor.flip_x}
+                    onChange={(v) => updateSensor({ flip_x: v })}
+                  />
+                  <ToggleField
+                    specKey="sensor.flip_y"
+                    checked={activeCfg.sensor.flip_y}
+                    onChange={(v) => updateSensor({ flip_y: v })}
+                  />
+                </div>
+              </SectionPanel>
 
-              {/* Mount Presets */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
-                {[
-                  { id: 'TOP', label: 'Top Center' },
-                  { id: 'BOTTOM', label: 'Bottom Center' },
-                  { id: 'LEFT', label: 'Left Side' },
-                  { id: 'RIGHT', label: 'Right Side' },
-                  { id: 'CENTER', label: 'Center Front' },
-                  { id: 'CUSTOM', label: 'Custom' },
-                ].map((item) => (
+              <SectionPanel
+                title="SensorMaster Intrinsic Trim"
+                rightSlot={
                   <button
-                    key={item.id}
-                    onClick={() => applyMountPreset(item.id as any)}
-                    style={{
-                      padding: '8px',
-                      borderRadius: 6,
-                      fontSize: 11,
-                      fontWeight: 600,
-                      backgroundColor: sensor.mount_position === item.id ? 'var(--accent-cyan)' : 'var(--bg-surface-active)',
-                      color: sensor.mount_position === item.id ? '#000' : '#fff',
-                      border: '1px solid var(--border-strong)',
+                    type="button"
+                    onClick={() => {
+                      setSmRangeScale(1.0);
+                      setSmAngleOffset(0.0);
+                      onSendCommand({
+                        action: 'sensor_master_set',
+                        calibration: {
+                          range_scale_factor: 1.0,
+                          angle_offset_deg: 0.0,
+                          scan_direction: activeCfg.sensor.scan_direction,
+                          flip_x: activeCfg.sensor.flip_x,
+                          flip_y: activeCfg.sensor.flip_y,
+                        },
+                      });
                     }}
+                    className="cad-btn h-6 text-[10.5px]"
                   >
-                    {item.label}
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Zero</span>
                   </button>
-                ))}
-              </div>
-
-              {/* Offset X & Y */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Offset X (meters)</label>
-                  <input
-                    type="number"
-                    step="0.05"
-                    value={sensor.offset_x_m}
-                    onChange={(e) => updateSensor('offset_x_m', parseFloat(e.target.value) || 0)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
+                }
+              >
+                <div className="grid grid-cols-2 gap-2">
+                  <NumericField
+                    specKey="sensorMaster.range_scale_factor"
+                    value={smRangeScale}
+                    decimals={4}
+                    onCommit={(v) => setSmRangeScale(v)}
+                  />
+                  <NumericField
+                    specKey="sensorMaster.angle_offset_deg"
+                    value={smAngleOffset}
+                    decimals={2}
+                    onCommit={(v) => setSmAngleOffset(v)}
                   />
                 </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Offset Y (meters)</label>
-                  <input
-                    type="number"
-                    step="0.05"
-                    value={sensor.offset_y_m}
-                    onChange={(e) => updateSensor('offset_y_m', parseFloat(e.target.value) || 0)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* Sensor Distance to Display Plane & 3D Tilt */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr 1fr', gap: 10 }}>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
-                    Dist to Plane Z (m)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={sensor.distance_from_plane_m ?? 0.05}
-                    onChange={(e) => updateSensor('distance_from_plane_m', parseFloat(e.target.value) || 0.05)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
-                    title="LiDAR mount distance in front of screen plane in meters (e.g. 0.05m = 5cm)"
-                  />
-                </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
-                    Pitch Tilt (°)
-                  </label>
-                  <input
-                    type="number"
-                    step="1"
-                    value={sensor.sensor_pitch_deg ?? 0.0}
-                    onChange={(e) => updateSensor('sensor_pitch_deg', parseFloat(e.target.value) || 0.0)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
-                  />
-                </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>
-                    Roll Tilt (°)
-                  </label>
-                  <input
-                    type="number"
-                    step="1"
-                    value={sensor.sensor_roll_deg ?? 0.0}
-                    onChange={(e) => updateSensor('sensor_roll_deg', parseFloat(e.target.value) || 0.0)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* Rotation & Scan Direction */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Mount Rotation (°)</label>
-                  <input
-                    type="number"
-                    step="5"
-                    value={sensor.rotation_deg}
-                    onChange={(e) => updateSensor('rotation_deg', parseFloat(e.target.value) || 0)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontFamily: 'var(--text-mono)',
-                    }}
-                  />
-                </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Scan Direction</label>
-                  <select
-                    value={sensor.scan_direction}
-                    onChange={(e) => updateSensor('scan_direction', e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: '9px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                    }}
-                  >
-                    <option value="CLOCKWISE">Clockwise (CW)</option>
-                    <option value="COUNTER_CLOCKWISE">Counter-Clockwise (CCW)</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Flip Switches & Threshold */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
                 <button
-                  onClick={() => updateSensor('flip_x', !sensor.flip_x)}
-                  style={{
-                    padding: '8px',
-                    borderRadius: 6,
-                    fontSize: 11,
-                    fontWeight: 600,
-                    backgroundColor: sensor.flip_x ? '#f59e0b' : 'var(--bg-surface-active)',
-                    color: sensor.flip_x ? '#000' : '#fff',
-                    border: '1px solid var(--border-strong)',
-                  }}
+                  type="button"
+                  onClick={commitSensorMaster}
+                  className="cad-btn cad-btn-primary w-full"
                 >
-                  Flip X: {sensor.flip_x ? 'ON' : 'OFF'}
+                  Save Intrinsic Sensor Calibration
                 </button>
-                <button
-                  onClick={() => updateSensor('flip_y', !sensor.flip_y)}
-                  style={{
-                    padding: '8px',
-                    borderRadius: 6,
-                    fontSize: 11,
-                    fontWeight: 600,
-                    backgroundColor: sensor.flip_y ? '#f59e0b' : 'var(--bg-surface-active)',
-                    color: sensor.flip_y ? '#000' : '#fff',
-                    border: '1px solid var(--border-strong)',
-                  }}
-                >
-                  Flip Y: {sensor.flip_y ? 'ON' : 'OFF'}
-                </button>
-                <div>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={sensor.interaction_plane_offset_m}
-                    onChange={(e) => updateSensor('interaction_plane_offset_m', parseFloat(e.target.value) || 0.08)}
-                    placeholder="Depth threshold"
-                    title="Active touch threshold offset (meters)"
-                    style={{
-                      width: '100%',
-                      padding: '8px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontSize: 12,
-                      fontFamily: 'var(--text-mono)',
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
-                <button
-                  onClick={() => setActiveStep(2)}
-                  style={{
-                    flex: 1,
-                    padding: '11px',
-                    backgroundColor: 'var(--bg-surface-active)',
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: 8,
-                    color: '#fff',
-                    fontWeight: 600,
-                    fontSize: 13,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                  }}
-                >
-                  <ArrowLeft size={15} /> Back
-                </button>
-                <button
-                  onClick={() => setActiveStep(4)}
-                  style={{
-                    flex: 1.5,
-                    padding: '11px',
-                    backgroundColor: 'var(--bg-surface-active)',
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: 8,
-                    color: '#fff',
-                    fontWeight: 600,
-                    fontSize: 13,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                  }}
-                >
-                  Next: Active Zone & Filters <ArrowRight size={15} />
-                </button>
-              </div>
-            </div>
+              </SectionPanel>
+            </>
           )}
 
-          {/* STEP 4: INTERACTION ZONE & FILTERING */}
-          {activeStep === 4 && (
-            <div
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                padding: 24,
-                borderRadius: 12,
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 18,
-              }}
-            >
-              <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                  <h3 style={{ fontSize: 16, fontWeight: 700, color: '#fff', display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <SlidersHorizontal size={18} color="#a855f7" /> Interaction Zone & Filters
-                  </h3>
-                  <button
-                    onClick={handleFitZoneToDisplay}
-                    style={{
-                      padding: '4px 10px',
-                      backgroundColor: 'rgba(56,189,248,0.15)',
-                      border: '1px solid #38bdf8',
-                      borderRadius: 6,
-                      color: '#38bdf8',
-                      fontSize: 11,
-                      fontWeight: 600,
-                    }}
-                  >
+          {section === 'zone_baseline' && (
+            <>
+              <SectionPanel
+                title="Sensor Coverage Frame (Also Resizable on Blueprint)"
+                rightSlot={
+                  <button type="button" onClick={fitZoneToDisplay} className="cad-btn h-6 text-[11px]">
                     Fit to Display
                   </button>
-                </div>
-                <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Set boundary limits and noise filtering to reject spurious ambient reflections.
-                </p>
-              </div>
+                }
+              >
+                <SelectField
+                  specKey="calibration.zone_shape"
+                  value={activeCfg.calibration.zone_shape}
+                  options={[
+                    { value: 'RECTANGLE', label: 'Rectangle (Walls / Monitors)' },
+                    { value: 'CIRCLE', label: 'Circle (Floors / Tables)' },
+                  ]}
+                  onChange={(v) =>
+                    updateCalibration({ zone_shape: v as 'RECTANGLE' | 'CIRCLE' })
+                  }
+                />
 
-              {/* Zone Shape */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <button
-                  onClick={() => updateCalibration('zone_shape', 'RECTANGLE')}
-                  style={{
-                    padding: '9px',
-                    borderRadius: 8,
-                    fontSize: 12,
-                    fontWeight: 600,
-                    backgroundColor: calibration.zone_shape === 'RECTANGLE' ? 'var(--accent-cyan)' : 'var(--bg-surface-active)',
-                    color: calibration.zone_shape === 'RECTANGLE' ? '#000' : '#fff',
-                    border: '1px solid var(--border-strong)',
-                  }}
-                >
-                  Rectangle Zone
-                </button>
-                <button
-                  onClick={() => updateCalibration('zone_shape', 'CIRCLE')}
-                  style={{
-                    padding: '9px',
-                    borderRadius: 8,
-                    fontSize: 12,
-                    fontWeight: 600,
-                    backgroundColor: calibration.zone_shape === 'CIRCLE' ? '#a855f7' : 'var(--bg-surface-active)',
-                    color: calibration.zone_shape === 'CIRCLE' ? '#000' : '#fff',
-                    border: '1px solid var(--border-strong)',
-                  }}
-                >
-                  Circle Zone
-                </button>
-              </div>
-
-              {/* Zone Coordinates */}
-              {calibration.zone_shape === 'RECTANGLE' ? (
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Min X (m)</label>
-                    <input
-                      type="number"
-                      step="0.05"
-                      value={calibration.rect_min_x}
-                      onChange={(e) => updateCalibration('rect_min_x', parseFloat(e.target.value) || -1)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
+                {activeCfg.calibration.zone_shape === 'RECTANGLE' ? (
+                  <div className="grid grid-cols-2 gap-2">
+                    <NumericField
+                      specKey="calibration.rect_bounds"
+                      label="Min X (Left)"
+                      unit="m"
+                      value={activeCfg.calibration.rect_min_x}
+                      decimals={3}
+                      onCommit={(v) => updateCalibration({ rect_min_x: v })}
+                    />
+                    <NumericField
+                      specKey="calibration.rect_bounds"
+                      label="Max X (Right)"
+                      unit="m"
+                      value={activeCfg.calibration.rect_max_x}
+                      decimals={3}
+                      onCommit={(v) => updateCalibration({ rect_max_x: v })}
+                    />
+                    <NumericField
+                      specKey="calibration.rect_bounds"
+                      label="Min Y (Bottom)"
+                      unit="m"
+                      value={activeCfg.calibration.rect_min_y}
+                      decimals={3}
+                      onCommit={(v) => updateCalibration({ rect_min_y: v })}
+                    />
+                    <NumericField
+                      specKey="calibration.rect_bounds"
+                      label="Max Y (Top)"
+                      unit="m"
+                      value={activeCfg.calibration.rect_max_y}
+                      decimals={3}
+                      onCommit={(v) => updateCalibration({ rect_max_y: v })}
                     />
                   </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Max X (m)</label>
-                    <input
-                      type="number"
-                      step="0.05"
-                      value={calibration.rect_max_x}
-                      onChange={(e) => updateCalibration('rect_max_x', parseFloat(e.target.value) || 1)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
+                ) : (
+                  <div className="grid grid-cols-3 gap-2">
+                    <NumericField
+                      specKey="calibration.circle_center"
+                      label="Center X"
+                      unit="m"
+                      value={activeCfg.calibration.circle_center_x}
+                      decimals={3}
+                      onCommit={(v) => updateCalibration({ circle_center_x: v })}
                     />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Min Y (m)</label>
-                    <input
-                      type="number"
-                      step="0.05"
-                      value={calibration.rect_min_y}
-                      onChange={(e) => updateCalibration('rect_min_y', parseFloat(e.target.value) || -1)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
+                    <NumericField
+                      specKey="calibration.circle_center"
+                      label="Center Y"
+                      unit="m"
+                      value={activeCfg.calibration.circle_center_y}
+                      decimals={3}
+                      onCommit={(v) => updateCalibration({ circle_center_y: v })}
                     />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Max Y (m)</label>
-                    <input
-                      type="number"
-                      step="0.05"
-                      value={calibration.rect_max_y}
-                      onChange={(e) => updateCalibration('rect_max_y', parseFloat(e.target.value) || 1)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Center X (m)</label>
-                    <input
-                      type="number"
-                      step="0.05"
-                      value={calibration.circle_center_x}
-                      onChange={(e) => updateCalibration('circle_center_x', parseFloat(e.target.value) || 0)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Center Y (m)</label>
-                    <input
-                      type="number"
-                      step="0.05"
-                      value={calibration.circle_center_y}
-                      onChange={(e) => updateCalibration('circle_center_y', parseFloat(e.target.value) || 0)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 4 }}>Radius (m)</label>
-                    <input
-                      type="number"
-                      step="0.05"
-                      value={calibration.circle_radius}
-                      onChange={(e) => updateCalibration('circle_radius', parseFloat(e.target.value) || 1.5)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Background Subtraction Model */}
-              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div>
-                    <h4 style={{ fontSize: 13, fontWeight: 700, color: '#fff', display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <Layers size={15} color="var(--accent-cyan)" /> Background Subtraction Model
-                    </h4>
-                    <p style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                      Learns static scene obstacles & bezels over 3 seconds to filter them out of touches.
-                    </p>
-                  </div>
-                  <span
-                    style={{
-                      padding: '2px 8px',
-                      borderRadius: 4,
-                      fontSize: 10,
-                      fontWeight: 700,
-                      backgroundColor: state?.background?.is_capturing
-                        ? 'rgba(56, 189, 248, 0.2)'
-                        : state?.background?.is_calibrated
-                        ? 'rgba(0, 255, 170, 0.2)'
-                        : 'rgba(255, 255, 255, 0.08)',
-                      color: state?.background?.is_capturing
-                        ? '#38bdf8'
-                        : state?.background?.is_calibrated
-                        ? '#00ffaa'
-                        : 'var(--text-tertiary)',
-                      border: `1px solid ${
-                        state?.background?.is_capturing
-                          ? '#38bdf8'
-                          : state?.background?.is_calibrated
-                          ? '#00ffaa'
-                          : 'var(--border-subtle)'
-                      }`,
-                    }}
-                  >
-                    {state?.background?.is_capturing
-                      ? `CAPTURING (${Math.round((state.background.progress || 0) * 100)}%)`
-                      : state?.background?.is_calibrated
-                      ? 'CALIBRATED'
-                      : 'NO BASELINE'}
-                  </span>
-                </div>
-
-                {state?.background?.is_capturing && (
-                  <div style={{ height: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}>
-                    <div
-                      style={{
-                        height: '100%',
-                        width: `${Math.round((state.background.progress || 0) * 100)}%`,
-                        backgroundColor: '#38bdf8',
-                        transition: 'width 0.2s ease',
-                      }}
+                    <NumericField
+                      specKey="calibration.circle_radius"
+                      value={activeCfg.calibration.circle_radius}
+                      decimals={3}
+                      onCommit={(v) => updateCalibration({ circle_radius: v })}
                     />
                   </div>
                 )}
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: 10 }}>
-                  <button
-                    onClick={() => onSendCommand({ action: 'bg_start_capture', duration_sec: 3.0 })}
-                    disabled={state?.background?.is_capturing}
-                    style={{
-                      padding: '8px 12px',
-                      backgroundColor: 'rgba(0, 255, 170, 0.15)',
-                      border: '1px solid #00ffaa',
-                      borderRadius: 6,
-                      color: '#00ffaa',
-                      fontSize: 12,
-                      fontWeight: 600,
-                      cursor: state?.background?.is_capturing ? 'not-allowed' : 'pointer',
-                    }}
-                  >
-                    Capture Background (3s)
-                  </button>
-                  <button
-                    onClick={() => onSendCommand({ action: 'bg_clear' })}
-                    style={{
-                      padding: '8px 12px',
-                      backgroundColor: 'var(--bg-surface-active)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      color: '#fff',
-                      fontSize: 12,
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    Clear Background
-                  </button>
-                </div>
-              </div>
-
-              {/* Signal Filtering Controls */}
-              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <h4 style={{ fontSize: 13, fontWeight: 700, color: '#fff', display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Sliders size={15} color="#38bdf8" /> Signal & Range Filtering
-                </h4>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Min Dist (m)</label>
-                    <input
-                      type="number"
-                      step="0.05"
-                      value={filtering.min_distance_m}
-                      onChange={(e) => updateFiltering('min_distance_m', parseFloat(e.target.value) || 0.15)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
-                    />
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      Clip close reflections & casing
-                    </span>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Max Dist (m)</label>
-                    <input
-                      type="number"
-                      step="0.5"
-                      value={filtering.max_distance_m ?? 8.0}
-                      onChange={(e) => updateFiltering('max_distance_m', parseFloat(e.target.value) || 8.0)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
-                    />
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      Far-field range cutoff
-                    </span>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Min Intensity</label>
-                    <input
-                      type="number"
-                      step="1"
-                      value={filtering.min_intensity}
-                      onChange={(e) => updateFiltering('min_intensity', parseInt(e.target.value) || 0)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                      }}
-                    />
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      Filter low reflectivity glare & dust
-                    </span>
-                  </div>
-                </div>
-
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12, color: '#fff', marginTop: 4 }}>
-                  <input
-                    type="checkbox"
-                    checked={!!filtering.near_noise_filter}
-                    onChange={(e) => updateFiltering('near_noise_filter', e.target.checked)}
-                    style={{ width: 16, height: 16, accentColor: 'var(--accent-cyan)', cursor: 'pointer' }}
+                <div className="pt-2 border-t border-[#2C313A] space-y-2">
+                  <ToggleField
+                    specKey="filtering.enable_angular_roi"
+                    checked={activeCfg.filtering.enable_angular_roi}
+                    onChange={(v) => updateFiltering({ enable_angular_roi: v })}
                   />
-                  <span>Suppress Near-Noise Reflection Halo (&lt; 0.15m)
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginLeft: 6 }}>
-                      (Eliminates sensor lens optical crosstalk & housing reflections)
-                    </span>
+                  {activeCfg.filtering.enable_angular_roi && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <SliderField
+                        specKey="filtering.angle_min_deg"
+                        value={activeCfg.filtering.angle_min_deg}
+                        onChange={(v) => updateFiltering({ angle_min_deg: v })}
+                      />
+                      <SliderField
+                        specKey="filtering.angle_max_deg"
+                        value={activeCfg.filtering.angle_max_deg}
+                        onChange={(v) => updateFiltering({ angle_max_deg: v })}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="pt-2 border-t border-[#2C313A] grid grid-cols-2 gap-2">
+                  <NumericField
+                    specKey="calibration.global_offset_mm"
+                    label="Global Trim X"
+                    unit="mm"
+                    value={activeCfg.calibration.calibration_offset_x_mm ?? 0}
+                    decimals={1}
+                    onCommit={(v) => updateCalibration({ calibration_offset_x_mm: v })}
+                  />
+                  <NumericField
+                    specKey="calibration.global_offset_mm"
+                    label="Global Trim Y"
+                    unit="mm"
+                    value={activeCfg.calibration.calibration_offset_y_mm ?? 0}
+                    decimals={1}
+                    onCommit={(v) => updateCalibration({ calibration_offset_y_mm: v })}
+                  />
+                </div>
+              </SectionPanel>
+
+              <SectionPanel
+                title="Static Background Subtraction"
+                rightSlot={
+                  <span
+                    className={`cad-badge ${
+                      state?.background.is_calibrated
+                        ? 'cad-badge-green'
+                        : state?.background.is_capturing
+                        ? 'cad-badge-amber'
+                        : ''
+                    }`}
+                  >
+                    {state?.background.is_capturing
+                      ? `CAPTURING ${Math.round((state.background.progress || 0) * 100)}%`
+                      : state?.background.is_calibrated
+                      ? 'READY'
+                      : 'NONE'}
                   </span>
-                </label>
-              </div>
-
-              {/* Tracking & Micro-Jitter Suppression */}
-              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <h4 style={{ fontSize: 13, fontWeight: 700, color: '#fff', display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <Activity size={15} color="#a855f7" /> Tracking & Micro-Jitter Filtration
-                  </h4>
-                  <span style={{ fontSize: 11, color: 'var(--text-tertiary)', fontFamily: 'var(--text-mono)' }}>
-                    Filter: {tracker.filter_type || 'DEMA'}
-                  </span>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: 10 }}>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Filter Algorithm</label>
-                    <select
-                      value={tracker.filter_type || 'DEMA'}
-                      onChange={(e) => updateTracker('filter_type', e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontSize: 12,
-                      }}
+                }
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-[#A9B1BC]">Window:</span>
+                    {[1.0, 3.0, 5.0].map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => setBgDuration(sec)}
+                        className={`cad-btn h-6 text-[11px] px-2 font-mono ${
+                          bgDuration === sec ? 'cad-btn-primary' : ''
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={Boolean(state?.background.is_capturing)}
+                      onClick={() =>
+                        onSendCommand({ action: 'bg_start_capture', duration_sec: bgDuration })
+                      }
+                      className="cad-btn cad-btn-primary"
                     >
-                      <option value="DEMA">DEMA (Double EMA - Low Lag)</option>
-                      <option value="EMA">EMA (Standard Exponential)</option>
-                      <option value="MEDIAN">MEDIAN (Outlier Rolling Median)</option>
-                    </select>
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      {tracker.filter_type === 'MEDIAN'
-                        ? 'Rejects sudden 1-frame outlier spikes'
-                        : tracker.filter_type === 'EMA'
-                        ? 'Standard exponential smoothing'
-                        : 'Predictive double-EMA with ~40% lower lag'}
-                    </span>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
-                      Smoothing Alpha ({tracker.smoothing_factor ?? 0.3})
-                    </label>
-                    <input
-                      type="range"
-                      min="0.05"
-                      max="0.95"
-                      step="0.05"
-                      value={tracker.smoothing_factor ?? 0.3}
-                      onChange={(e) => updateTracker('smoothing_factor', parseFloat(e.target.value))}
-                      style={{ width: '100%', accentColor: '#a855f7', cursor: 'pointer', marginTop: 6 }}
-                    />
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      Lower = smoother, Higher = faster reaction
-                    </span>
-                  </div>
-                </div>
-
-                {/* Adaptive Deadzone & Touch Anchor */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
-                      Adaptive Deadzone (mm)
-                    </label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <input
-                        type="checkbox"
-                        checked={tracker.adaptive_deadzone_enabled !== false}
-                        onChange={(e) => updateTracker('adaptive_deadzone_enabled', e.target.checked)}
-                        style={{ width: 16, height: 16, accentColor: '#a855f7', cursor: 'pointer' }}
-                        title="Enable adaptive velocity-scaled deadzone"
-                      />
-                      <input
-                        type="number"
-                        step="0.5"
-                        min="0"
-                        max="25"
-                        value={((tracker.deadzone_base_m ?? 0.004) * 1000).toFixed(1)}
-                        onChange={(e) => updateTracker('deadzone_base_m', (parseFloat(e.target.value) || 4) / 1000)}
-                        style={{
-                          flex: 1,
-                          padding: '7px 8px',
-                          backgroundColor: 'var(--bg-surface-active)',
-                          border: '1px solid var(--border-strong)',
-                          borderRadius: 6,
-                          color: '#fff',
-                          fontFamily: 'var(--text-mono)',
-                          fontSize: 12,
-                        }}
-                      />
-                      <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>mm</span>
-                    </div>
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      Kills stationary jitter, contracts dynamically when moving
-                    </span>
-                  </div>
-
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
-                      Touch Anchor Mode
-                    </label>
-                    <select
-                      value={tracker.touch_anchor_mode || 'WRIST_CENTROID'}
-                      onChange={(e) => updateTracker('touch_anchor_mode', e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '8px 10px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontSize: 12,
-                      }}
+                      <Radio className="w-3.5 h-3.5" />
+                      <span>Capture Empty Stage</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSendCommand({ action: 'bg_clear' })}
+                      className="cad-btn"
                     >
-                      <option value="WRIST_CENTROID">WRIST_CENTROID (Ultra-Stable)</option>
-                      <option value="LEADING_EDGE">LEADING_EDGE (Fast Reach)</option>
-                      <option value="FINGERTIP_PROXY">FINGERTIP_PROXY (Pen-Point)</option>
-                    </select>
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      {tracker.touch_anchor_mode === 'FINGERTIP_PROXY'
-                        ? '2D PCA extremity detection for pointing'
-                        : tracker.touch_anchor_mode === 'LEADING_EDGE'
-                        ? 'Nearest cluster point to display perimeter'
-                        : 'Spatial median of cluster (maximum stability)'}
-                    </span>
+                      <Eraser className="w-3.5 h-3.5" />
+                      <span>Clear Baseline</span>
+                    </button>
                   </div>
                 </div>
+                {state?.background.is_valid === false && (
+                  <div className="text-[11px] text-[#E3B341] bg-[#D29922]/10 border border-[#D29922]/40 rounded-[3px] px-2.5 py-1.5">
+                    Sensor hardware transform changed since background capture — please recapture empty stage.
+                  </div>
+                )}
+              </SectionPanel>
 
-                {/* Hand Touch Mode, Confirmation & Timeout */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
-                      Hand Touch Mode
-                    </label>
-                    <select
-                      value={tracker.hand_touch_mode || 'FINGERTIP'}
-                      onChange={(e) => updateTracker('hand_touch_mode', e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '7px 8px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontSize: 11,
-                      }}
-                    >
-                      <option value="FINGERTIP">FINGERTIP</option>
-                      <option value="CENTROID">CENTROID</option>
-                    </select>
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      Calibration point mode
-                    </span>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
-                      Confirm (frames)
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      max="10"
-                      value={tracker.confirmation_frames ?? 2}
-                      onChange={(e) => updateTracker('confirmation_frames', parseInt(e.target.value) || 2)}
-                      style={{
-                        width: '100%',
-                        padding: '7px 8px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                        fontSize: 12,
-                      }}
-                    />
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      Frames to confirm touch
-                    </span>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
-                      Lost Timeout (ms)
-                    </label>
-                    <input
-                      type="number"
-                      min="20"
-                      max="1000"
-                      step="20"
-                      value={Math.round((tracker.lost_timeout_sec ?? 0.12) * 1000)}
-                      onChange={(e) => updateTracker('lost_timeout_sec', (parseInt(e.target.value) || 120) / 1000)}
-                      style={{
-                        width: '100%',
-                        padding: '7px 8px',
-                        backgroundColor: 'var(--bg-surface-active)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        color: '#fff',
-                        fontFamily: 'var(--text-mono)',
-                        fontSize: 12,
-                      }}
-                    />
-                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                      Hold window before release
-                    </span>
-                  </div>
+              <SectionPanel title="Fallback Affine Transform" subtitle="Used when no Homography is active">
+                <div className="grid grid-cols-3 gap-2">
+                  <NumericField
+                    specKey="calibration.translation"
+                    label="Offset X"
+                    unit="m"
+                    value={activeCfg.calibration.translation_x}
+                    decimals={3}
+                    onCommit={(v) => updateCalibration({ translation_x: v })}
+                  />
+                  <NumericField
+                    specKey="calibration.translation"
+                    label="Offset Y"
+                    unit="m"
+                    value={activeCfg.calibration.translation_y}
+                    decimals={3}
+                    onCommit={(v) => updateCalibration({ translation_y: v })}
+                  />
+                  <NumericField
+                    specKey="calibration.rotation_deg"
+                    label="Rot"
+                    unit="deg"
+                    value={activeCfg.calibration.rotation_deg}
+                    decimals={1}
+                    onCommit={(v) => updateCalibration({ rotation_deg: v })}
+                  />
                 </div>
-
-                {/* Advanced Tracker Settings */}
-                <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 10, marginTop: 4 }}>
-                  <h5 style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 0 }}>
-                    <SlidersHorizontal size={13} color="#a855f7" /> Advanced Tracker Settings
-                  </h5>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                    <div>
-                      <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
-                        Jump Threshold (mm)
-                      </label>
-                      <input
-                        type="number"
-                        min="50"
-                        max="500"
-                        step="10"
-                        value={Math.round(((tracker as any).jump_threshold_m ?? 0.15) * 1000)}
-                        onChange={(e) => updateTracker('jump_threshold_m', (parseInt(e.target.value) || 150) / 1000)}
-                        style={{
-                          width: '100%',
-                          padding: '7px 8px',
-                          backgroundColor: 'var(--bg-surface-active)',
-                          border: '1px solid var(--border-strong)',
-                          borderRadius: 6,
-                          color: '#fff',
-                          fontFamily: 'var(--text-mono)',
-                          fontSize: 12,
-                        }}
-                      />
-                      <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                        Max allowed displacement before new track
-                      </span>
-                    </div>
-                    <div>
-                      <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>
-                        Min Cluster Points
-                      </label>
-                      <input
-                        type="number"
-                        min="1"
-                        max="20"
-                        value={tracker.min_cluster_points ?? 3}
-                        onChange={(e) => updateTracker('min_cluster_points', parseInt(e.target.value) || 3)}
-                        style={{
-                          width: '100%',
-                          padding: '7px 8px',
-                          backgroundColor: 'var(--bg-surface-active)',
-                          border: '1px solid var(--border-strong)',
-                          borderRadius: 6,
-                          color: '#fff',
-                          fontFamily: 'var(--text-mono)',
-                          fontSize: 12,
-                        }}
-                      />
-                      <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                        Min reflections to form a valid entity
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* DBSCAN toggle */}
-                  <div style={{ padding: '10px 12px', backgroundColor: 'rgba(168,85,247,0.07)', border: '1px solid rgba(168,85,247,0.2)', borderRadius: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12, color: '#fff' }}>
-                      <input
-                        type="checkbox"
-                        checked={!!(tracker as any).use_dbscan}
-                        onChange={(e) => updateTracker('use_dbscan', e.target.checked)}
-                        style={{ width: 16, height: 16, accentColor: '#a855f7', cursor: 'pointer' }}
-                      />
-                      <span>Use DBSCAN Clustering
-                        <span style={{ fontSize: 10, color: '#00ffaa', marginLeft: 6 }}>(Density-based noise rejection)</span>
-                      </span>
-                    </label>
-                    <span style={{ fontSize: 10, color: 'var(--text-secondary)' }}>
-                      Uses density-reachability clustering to separate touch blobs from scattered ambient noise.
-                    </span>
-                    {!!(tracker as any).use_dbscan && (
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                        <div>
-                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>DBSCAN ε (mm)</label>
-                          <input
-                            type="number"
-                            min="20"
-                            max="300"
-                            step="5"
-                            value={Math.round(((tracker as any).dbscan_epsilon_m ?? 0.08) * 1000)}
-                            onChange={(e) => updateTracker('dbscan_epsilon_m', (parseInt(e.target.value) || 80) / 1000)}
-                            style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
-                          />
-                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                            Neighborhood search radius
-                          </span>
-                        </div>
-                        <div>
-                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Min Samples</label>
-                          <input
-                            type="number"
-                            min="1"
-                            max="20"
-                            value={(tracker as any).dbscan_min_samples ?? 3}
-                            onChange={(e) => updateTracker('dbscan_min_samples', parseInt(e.target.value) || 3)}
-                            style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
-                          />
-                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                            Density threshold for core point
-                          </span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Bounded Forward Latency Predictor */}
-                  <div style={{ padding: '10px 12px', backgroundColor: 'rgba(0, 229, 255, 0.07)', border: '1px solid rgba(0, 229, 255, 0.25)', borderRadius: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12, color: '#fff' }}>
-                      <input
-                        type="checkbox"
-                        checked={!!tracker.prediction_enabled}
-                        onChange={(e) => updateTracker('prediction_enabled', e.target.checked)}
-                        style={{ width: 16, height: 16, accentColor: 'var(--accent-cyan)', cursor: 'pointer' }}
-                      />
-                      <span>Forward Motion Predictor
-                        <span style={{ fontSize: 10, color: 'var(--accent-cyan)', marginLeft: 6 }}>(Latency Compensation)</span>
-                      </span>
-                    </label>
-                    <span style={{ fontSize: 10, color: 'var(--text-secondary)' }}>
-                      Bounded velocity-based forward extrapolation to compensate for sensor-to-display visual lag.
-                    </span>
-                    {!!tracker.prediction_enabled && (
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-                        <div>
-                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Horizon (ms)</label>
-                          <input
-                            type="number"
-                            min="5"
-                            max="150"
-                            step="5"
-                            value={Math.round(tracker.prediction_horizon_ms ?? 30)}
-                            onChange={(e) => updateTracker('prediction_horizon_ms', parseFloat(e.target.value) || 30)}
-                            style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
-                          />
-                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                            Lookahead time
-                          </span>
-                        </div>
-                        <div>
-                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Max Clamp (mm)</label>
-                          <input
-                            type="number"
-                            min="10"
-                            max="150"
-                            step="5"
-                            value={Math.round(tracker.max_predict_displacement_mm ?? 35)}
-                            onChange={(e) => updateTracker('max_predict_displacement_mm', parseFloat(e.target.value) || 35)}
-                            style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
-                          />
-                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                            Overshoot guard
-                          </span>
-                        </div>
-                        <div>
-                          <label style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'block', marginBottom: 2 }}>Deadband (cm/s)</label>
-                          <input
-                            type="number"
-                            min="1"
-                            max="50"
-                            step="1"
-                            value={Math.round((tracker.prediction_velocity_deadband_mps ?? 0.06) * 100)}
-                            onChange={(e) => updateTracker('prediction_velocity_deadband_mps', (parseFloat(e.target.value) || 6) / 100)}
-                            style={{ width: '100%', padding: '7px 8px', backgroundColor: 'var(--bg-surface-active)', border: '1px solid var(--border-strong)', borderRadius: 6, color: '#fff', fontFamily: 'var(--text-mono)', fontSize: 12 }}
-                          />
-                          <span style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2, display: 'block' }}>
-                            Rest deadband
-                          </span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
-                <button
-                  onClick={() => setActiveStep(3)}
-                  style={{
-                    flex: 1,
-                    padding: '11px',
-                    backgroundColor: 'var(--bg-surface-active)',
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: 8,
-                    color: '#fff',
-                    fontWeight: 600,
-                    fontSize: 13,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                  }}
-                >
-                  <ArrowLeft size={15} /> Back
-                </button>
-                <button
-                  onClick={onProceedToCalibration}
-                  style={{
-                    flex: 1.5,
-                    padding: '11px',
-                    backgroundColor: '#10b981',
-                    border: 'none',
-                    borderRadius: 8,
-                    color: '#fff',
-                    fontWeight: 700,
-                    fontSize: 13,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                  }}
-                >
-                  Proceed to Calibration <ArrowRight size={15} />
-                </button>
-              </div>
-            </div>
+              </SectionPanel>
+            </>
           )}
         </div>
 
-        {/* Right Column: Live Interactive 2D Setup Diagram & Radar View */}
-        <div
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderRadius: 12,
-            border: '1px solid var(--border-subtle)',
-            overflow: 'hidden',
-            display: 'flex',
-            flexDirection: 'column',
-            boxShadow: '0 4px 24px rgba(0,0,0,0.3)',
-          }}
-        >
-          {/* Canvas Title Bar */}
-          <div
-            style={{
-              padding: '10px 18px',
-              borderBottom: '1px solid var(--border-subtle)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              backgroundColor: 'var(--bg-surface-active)',
-            }}
+        {/* Sticky Next Action */}
+        <div className="cad-panel p-2.5 flex items-center justify-between gap-2 shrink-0">
+          <div className="text-[11px] text-[#A9B1BC] truncate">
+            {activeCfg.calibration.homography_matrix
+              ? `Homography Active (${activeCfg.calibration.calibration_quality ?? 'READY'})`
+              : 'Ready to project targets & calibrate'}
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('calibrate')}
+            className="cad-btn cad-btn-primary shrink-0"
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Eye size={16} color="var(--accent-cyan)" />
-              <span style={{ fontSize: 13, fontWeight: 700 }}>2D Top-Down Interactive Diagram</span>
-            </div>
+            Go to Calibrate →
+          </button>
+        </div>
+      </div>
 
-            {/* Viewport Zoom & Pan Controls */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  backgroundColor: 'var(--bg-base)',
-                  borderRadius: 6,
-                  border: '1px solid var(--border-subtle)',
-                  padding: 2,
-                }}
-              >
-                <button
-                  onClick={() => setZoomFactor((z) => Math.max(0.4, parseFloat((z / 1.25).toFixed(2))))}
-                  style={{
-                    padding: '3px 7px',
-                    backgroundColor: 'transparent',
-                    border: 'none',
-                    color: '#fff',
-                    cursor: 'pointer',
-                    borderRadius: 4,
-                  }}
-                  title="Zoom Out (Mouse Wheel Down)"
-                >
-                  <ZoomOut size={13} />
-                </button>
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontFamily: 'var(--text-mono)',
-                    padding: '0 6px',
-                    color: 'var(--accent-cyan)',
-                    fontWeight: 700,
-                  }}
-                >
-                  {Math.round(zoomFactor * 100)}%
-                </span>
-                <button
-                  onClick={() => setZoomFactor((z) => Math.min(15.0, parseFloat((z * 1.25).toFixed(2))))}
-                  style={{
-                    padding: '3px 7px',
-                    backgroundColor: 'transparent',
-                    border: 'none',
-                    color: '#fff',
-                    cursor: 'pointer',
-                    borderRadius: 4,
-                  }}
-                  title="Zoom In (Mouse Wheel Up)"
-                >
-                  <ZoomIn size={13} />
-                </button>
-                <button
-                  onClick={handleResetCanvasView}
-                  style={{
-                    padding: '3px 7px',
-                    backgroundColor: 'transparent',
-                    border: 'none',
-                    color: 'var(--text-tertiary)',
-                    cursor: 'pointer',
-                    borderRadius: 4,
-                  }}
-                  title="Reset View (100% Zoom & Pan Center)"
-                >
-                  <RotateCcw size={13} />
-                </button>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <div
-                  style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: '50%',
-                    backgroundColor: isConnected ? '#00ffaa' : '#f59e0b',
-                  }}
-                />
-                <span style={{ fontSize: 11, fontWeight: 600, color: isConnected ? '#00ffaa' : '#f59e0b' }}>
-                  {isConnected ? 'LIVE LIDAR' : isMock ? 'SYNTHETIC' : 'OFFLINE'}
-                </span>
-              </div>
-            </div>
+      {/* Right Interactive Mouse-Editable CAD Stage Blueprint */}
+      <div className="col-span-12 lg:col-span-7 xl:col-span-8 cad-panel flex flex-col min-h-[380px]">
+        <div className="px-3.5 py-2 border-b border-[#2C313A] bg-[#20242B] flex flex-wrap items-center justify-between gap-2 rounded-t-[4px]">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[#ECEFF4]">
+              Interactive CAD Stage Blueprint
+            </span>
+            <span className="cad-badge cad-badge-blue">DRAG HANDLES</span>
+            <label className="flex items-center gap-1.5 text-[11px] text-[#A9B1BC] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={linkZoneToDisplay}
+                onChange={(e) => setLinkZoneToDisplay(e.target.checked)}
+                className="cad-checkbox"
+              />
+              <span>Link Zone = Display</span>
+            </label>
+            <label className="flex items-center gap-1.5 text-[11px] text-[#A9B1BC] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={snapToGrid}
+                onChange={(e) => setSnapToGrid(e.target.checked)}
+                className="cad-checkbox"
+              />
+              <span>Snap 5cm / 15°</span>
+            </label>
           </div>
 
-          {/* Canvas Element */}
-          <div
-            style={{
-              position: 'relative',
-              width: '100%',
-              height: 500,
-              cursor: isDraggingSensor
-                ? 'grabbing'
-                : draggedZoneHandle
-                ? 'crosshair'
-                : isPanning
-                ? 'grab'
-                : 'default',
-            }}
-          >
-            <canvas
-              ref={canvasRef}
-              style={{ width: '100%', height: '100%', display: 'block' }}
-              onWheel={handleCanvasWheel}
-              onMouseDown={handleCanvasMouseDown}
-              onMouseMove={handleCanvasMouseMove}
-              onMouseUp={handleCanvasMouseUp}
-              onMouseLeave={handleCanvasMouseUp}
-            />
-
-            {/* Bottom Floating Canvas Legend & HUD */}
-            <div
-              style={{
-                position: 'absolute',
-                bottom: 12,
-                left: 12,
-                right: 12,
-                display: 'flex',
-                justifyContent: 'space-between',
-                padding: '6px 14px',
-                backgroundColor: 'rgba(10, 12, 16, 0.88)',
-                backdropFilter: 'blur(6px)',
-                borderRadius: 8,
-                border: '1px solid var(--border-subtle)',
-                fontSize: 11,
-                color: 'var(--text-secondary)',
-              }}
+          <div className="flex items-center gap-2 text-[11px]">
+            <label className="flex items-center gap-1.5 text-[#A9B1BC] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showRawRays}
+                onChange={(e) => setShowRawRays(e.target.checked)}
+                className="cad-checkbox"
+              />
+              <span>Cloud</span>
+            </label>
+            <button
+              type="button"
+              onClick={fitZoneToDisplay}
+              className="cad-btn h-6 px-2 text-[10.5px]"
+              title="Match Zone Frame to Display Frame"
             >
-              <div style={{ display: 'flex', gap: 14, alignItems: 'center' }}>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <div style={{ width: 10, height: 2, backgroundColor: '#38bdf8' }} /> Display
-                </span>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <div style={{ width: 10, height: 2, backgroundColor: '#00ffaa', borderStyle: 'dashed' }} /> Zone
-                </span>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <div style={{ width: 7, height: 7, borderRadius: '50%', backgroundColor: '#00ffaa' }} /> In-Zone: (
-                  <strong style={{ color: '#00ffaa' }}>{state?.points?.filter((p) => p[3] === 1).length || 0}</strong>)
-                </span>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <div style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: 'rgba(56, 189, 248, 0.75)' }} /> Outside: (
-                  <strong style={{ color: '#38bdf8' }}>{state?.points?.filter((p) => p[3] === 0).length || 0}</strong>)
-                </span>
-                <span style={{ color: 'var(--text-tertiary)' }}>
-                  Total Points: <strong style={{ color: '#fff' }}>{state?.points?.length || 0}</strong>
-                </span>
-              </div>
-              <div style={{ fontFamily: 'var(--text-mono)', color: 'var(--text-tertiary)', display: 'flex', gap: 12, alignItems: 'center' }}>
-                <span style={{ color: state?.speed_hz ? 'var(--accent-cyan)' : 'var(--text-tertiary)', fontWeight: 600 }}>
-                  {state?.speed_hz ? `${state.speed_hz} Hz` : '0 Hz'}
-                </span>
-                <span style={{ color: tracker.use_dbscan ? '#a855f7' : 'var(--accent-cyan)', fontWeight: 600 }}>
-                  {tracker.use_dbscan ? 'DBSCAN' : 'BFS'} • {tracker.filter_type || 'DEMA'}
-                </span>
-                <span style={{ color: '#00ffaa', fontWeight: 600 }}>
-                  Tracks: {state?.tracks?.length || 0}
-                </span>
-                <span>Offset: X={sensor.offset_x_m.toFixed(2)}m, Y={sensor.offset_y_m.toFixed(2)}m</span>
-              </div>
+              Match Zone
+            </button>
+            <div className="flex items-center gap-1 border-l border-[#2C313A] pl-2">
+              <button
+                type="button"
+                onClick={() => setViewZoom((z) => Math.max(0.4, Number((z - 0.15).toFixed(2))))}
+                className="cad-btn h-6 w-6 p-0 font-mono"
+              >
+                -
+              </button>
+              <span className="font-mono text-[11px] text-[#ECEFF4] w-11 text-center">
+                {Math.round(viewZoom * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setViewZoom((z) => Math.min(3.5, Number((z + 0.15).toFixed(2))))}
+                className="cad-btn h-6 w-6 p-0 font-mono"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewZoom(1.0);
+                  setPanPx({ x: 0, y: 0 });
+                }}
+                className="cad-btn h-6 px-2 text-[10.5px]"
+                title="Reset Zoom & Pan"
+              >
+                <Maximize2 className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div ref={canvasContainerRef} className="relative flex-1 min-h-0 overflow-hidden bg-[#111316]">
+          <canvas
+            ref={canvasRef}
+            onPointerDown={handleCanvasPointerDown}
+            onPointerMove={handleCanvasPointerMove}
+            onPointerUp={handleCanvasPointerUp}
+            onPointerCancel={handleCanvasPointerUp}
+            onContextMenu={(e) => e.preventDefault()}
+            onWheel={(e) => {
+              e.preventDefault();
+              const factor = e.deltaY < 0 ? 1.1 : 0.9;
+              setViewZoom((z) => Math.max(0.4, Math.min(4.0, Number((z * factor).toFixed(2)))));
+            }}
+            style={{ cursor: hoverCursor, touchAction: 'none' }}
+            className="block w-full h-full"
+          />
+
+          {/* Interactive CAD Grip Tooltip & Status Legend */}
+          <div className="absolute bottom-2.5 left-2.5 right-2.5 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+            <div className="flex flex-wrap gap-3 px-2.5 py-1.5 bg-[#171A1F]/90 border border-[#2C313A] rounded-[3px] text-[10.5px] font-mono text-[#A9B1BC]">
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 bg-[#0696D7] inline-block" /> Display Resize Grips
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 bg-[#3FB950] inline-block" /> Coverage Zone Grips
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#E5534B] inline-block" /> Sensor / Heading Knob
+              </span>
+            </div>
+            <div className="px-2.5 py-1 bg-[#171A1F]/95 border border-[#39404B] rounded-[3px] text-[10.5px] font-mono text-[#58BBE8]">
+              {hoverHint ?? 'Drag sensor puck, red heading knob, blue display corners or green zone grips · Hold Shift to snap · Wheel to zoom'}
             </div>
           </div>
         </div>

@@ -1,10 +1,10 @@
 {
   "range_scale_factor": 1.0,
   "angle_offset_deg": 0.0,
-  "scan_direction": "CLOCKWISE",
-  "flip_x": true,
+  "scan_direction": "COUNTER_CLOCKWISE",
+  "flip_x": false,
   "flip_y": false,
   "hardware_id": "default_sensor",
-  "calibrated_at": "2026-11-04T20:51:55.342310",
+  "calibrated_at": "2026-11-26T17:12:28.610925",
   "notes": ""
 }

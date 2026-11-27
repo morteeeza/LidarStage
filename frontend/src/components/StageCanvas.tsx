@@ -1,436 +1,340 @@
 import React, { useRef, useEffect, useState, useCallback } from 'react';
-import { LidarState, TrackData, ZoneData } from '../types';
-import { ZoomIn, ZoomOut, RotateCcw, Eye, Crosshair } from 'lucide-react';
+import { ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
+import { LidarState, AppConfig } from '../types';
 
 interface StageCanvasProps {
   state: LidarState | null;
+  config?: AppConfig | null;
   presentationMode?: boolean;
 }
 
-export const StageCanvas: React.FC<StageCanvasProps> = ({ state, presentationMode = false }) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+function displayMeters(cfg?: { physical_width?: number; physical_height?: number; unit?: string }) {
+  const factor = cfg?.unit === 'mm' ? 0.001 : cfg?.unit === 'cm' ? 0.01 : 1;
+  return {
+    wM: Math.max(0.1, (cfg?.physical_width ?? 2.0) * factor),
+    hM: Math.max(0.1, (cfg?.physical_height ?? 1.125) * factor),
+  };
+}
 
-  // Viewport navigation state (meters to pixels)
-  const [scale, setScale] = useState(110); // pixels per meter
-  const [offset, setOffset] = useState({ x: 0, y: 0 }); // pixel pan offset
+export const StageCanvas: React.FC<StageCanvasProps> = ({
+  state,
+  config,
+  presentationMode = false,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [size, setSize] = useState({ width: 720, height: 480 });
+
+  const [scale, setScale] = useState(115); // px / meter
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
 
-  // Display toggles
   const [showPoints, setShowPoints] = useState(true);
   const [showTrails, setShowTrails] = useState(true);
   const [showVectors, setShowVectors] = useState(true);
   const [showGrid, setShowGrid] = useState(true);
 
-  // Reset view to center
   const resetView = useCallback(() => {
-    setScale(110);
+    setScale(115);
     setOffset({ x: 0, y: 0 });
   }, []);
 
-  // Handle canvas drag/pan
-  const handleMouseDown = (e: React.MouseEvent) => {
-    setIsDragging(true);
-    setDragStart({ x: e.clientX - offset.x, y: e.clientY - offset.y });
-  };
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setSize({
+          width: Math.max(200, Math.floor(entry.contentRect.width)),
+          height: Math.max(200, Math.floor(entry.contentRect.height)),
+        });
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (isDragging) {
-      setOffset({
-        x: e.clientX - dragStart.x,
-        y: e.clientY - dragStart.y,
-      });
-    }
-  };
-
-  const handleMouseUp = () => setIsDragging(false);
-
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    const zoomFactor = e.deltaY < 0 ? 1.12 : 0.88;
-    setScale((prev) => Math.max(30, Math.min(400, prev * zoomFactor)));
-  };
-
-  // Render loop
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Handle HiDPI screens
     const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * dpr;
-    canvas.height = rect.height * dpr;
-    ctx.scale(dpr, dpr);
+    const w = size.width;
+    const h = size.height;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
 
-    const w = rect.width;
-    const h = rect.height;
-    const cx = w / 2 + offset.x;
-    const cy = h / 2 + offset.y;
-
-    // Coordinate conversion: Stage meters (x right, y up) to Canvas screen pixels
-    const toScreenX = (mX: number) => cx + mX * scale;
-    const toScreenY = (mY: number) => cy - mY * scale; // Invert Y so up is positive
-
-    // 1. Clear Background
-    ctx.fillStyle = '#0a0c10';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0F1114';
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Draw Polar Range Grid & Distance Rings
-    if (showGrid) {
-      ctx.lineWidth = 1;
-      // Concentric circles at 1m, 2m, 3m, 4m, 5m, 6m
-      for (let r = 1; r <= 6; r++) {
-        const pxRadius = r * scale;
-        ctx.beginPath();
-        ctx.arc(cx, cy, pxRadius, 0, Math.PI * 2);
-        ctx.strokeStyle = r % 2 === 0 ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.04)';
-        ctx.stroke();
+    const cx = w / 2 + offset.x;
+    const cy = h / 2 + offset.y;
+    const toScreen = (mx: number, my: number): [number, number] => [cx + mx * scale, cy - my * scale];
 
-        // Distance label
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
-        ctx.font = '10px "JetBrains Mono", monospace';
-        ctx.fillText(`${r}m`, cx + pxRadius + 4, cy - 4);
+    // 1. Metric CAD Grid
+    if (showGrid) {
+      const minorStep = 0.25;
+      const maxMeters = Math.ceil(Math.max(w, h) / scale) + 2;
+      for (let gx = -maxMeters; gx <= maxMeters; gx += minorStep) {
+        const sx = cx + gx * scale;
+        const isMajor = Math.abs(gx - Math.round(gx)) < 1e-6;
+        ctx.strokeStyle = isMajor ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.03)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, h);
+        ctx.stroke();
+      }
+      for (let gy = -maxMeters; gy <= maxMeters; gy += minorStep) {
+        const sy = cy - gy * scale;
+        const isMajor = Math.abs(gy - Math.round(gy)) < 1e-6;
+        ctx.strokeStyle = isMajor ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.03)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, sy);
+        ctx.lineTo(w, sy);
+        ctx.stroke();
       }
 
-      // Crosshairs axes
+      // Crossed zero axes
+      ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+      ctx.setLineDash([4, 4]);
       ctx.beginPath();
       ctx.moveTo(0, cy);
       ctx.lineTo(w, cy);
       ctx.moveTo(cx, 0);
       ctx.lineTo(cx, h);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
-      ctx.stroke();
-    }
-
-    if (!state) {
-      // Waiting for connection notice
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
-      ctx.font = '14px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('CONNECTING TO LIDARSTAGE ENGINE...', cx, cy + 50);
-      return;
-    }
-
-    // 3. Draw Active Interaction Zone
-    const zone: ZoneData = state.zone;
-    if (zone.shape === 'RECTANGLE') {
-      const [minX, maxX, minY, maxY] = zone.rect;
-      const zx = toScreenX(minX);
-      const zy = toScreenY(maxY);
-      const zw = (maxX - minX) * scale;
-      const zh = (maxY - minY) * scale;
-
-      // Glow fill
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.05)';
-      ctx.fillRect(zx, zy, zw, zh);
-
-      // Boundary line
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
-      ctx.setLineDash([6, 4]);
-      ctx.strokeRect(zx, zy, zw, zh);
-      ctx.setLineDash([]);
-
-      // Corner accent markers
-      const markerLen = 12;
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2.5;
-      // Top-left
-      ctx.beginPath();
-      ctx.moveTo(zx, zy + markerLen); ctx.lineTo(zx, zy); ctx.lineTo(zx + markerLen, zy);
-      ctx.stroke();
-      // Top-right
-      ctx.beginPath();
-      ctx.moveTo(zx + zw - markerLen, zy); ctx.lineTo(zx + zw, zy); ctx.lineTo(zx + zw, zy + markerLen);
-      ctx.stroke();
-      // Bottom-left
-      ctx.beginPath();
-      ctx.moveTo(zx, zy + zh - markerLen); ctx.lineTo(zx, zy + zh); ctx.lineTo(zx + markerLen, zy + zh);
-      ctx.stroke();
-      // Bottom-right
-      ctx.beginPath();
-      ctx.moveTo(zx + zw - markerLen, zy + zh); ctx.lineTo(zx + zw, zy + zh); ctx.lineTo(zx + zw, zy + zh - markerLen);
-      ctx.stroke();
-
-      // Zone dimensions tag
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.8)';
-      ctx.font = '11px "JetBrains Mono", monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(`ZONE: ${(maxX - minX).toFixed(1)}m × ${(maxY - minY).toFixed(1)}m`, zx + 8, zy - 8);
-    } else {
-      // Circular zone
-      const [ccx, ccy, radius] = zone.circle;
-      const scx = toScreenX(ccx);
-      const scy = toScreenY(ccy);
-      const sRadius = radius * scale;
-
-      ctx.beginPath();
-      ctx.arc(scx, scy, sRadius, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(168, 85, 247, 0.05)';
-      ctx.fill();
-
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = 'rgba(168, 85, 247, 0.7)';
-      ctx.setLineDash([6, 4]);
       ctx.stroke();
       ctx.setLineDash([]);
-
-      // Center cross
-      ctx.strokeStyle = '#a855f7';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(scx - 8, scy); ctx.lineTo(scx + 8, scy);
-      ctx.moveTo(scx, scy - 8); ctx.lineTo(scx, scy + 8);
-      ctx.stroke();
-
-      ctx.fillStyle = 'rgba(168, 85, 247, 0.8)';
-      ctx.font = '11px "JetBrains Mono", monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(`ZONE: R=${radius.toFixed(1)}m`, scx + 8, scy - sRadius - 8);
     }
 
-    // 4. Draw Point Cloud
-    if (showPoints && state.points) {
-      for (const pt of state.points) {
-        const [px, py, intensity, inside] = pt;
-        const sx = toScreenX(px);
-        const sy = toScreenY(py);
+    // 2. Display Surface Frame (Physical Meters around 0,0 Center)
+    const dispCfg = state?.display ?? config?.display;
+    const { wM, hM } = displayMeters(dispCfg);
+    const [dx1, dy1] = toScreen(-wM / 2, hM / 2);
+    const dw = wM * scale;
+    const dh = hM * scale;
+    ctx.fillStyle = 'rgba(6, 150, 215, 0.04)';
+    ctx.fillRect(dx1, dy1, dw, dh);
+    ctx.strokeStyle = '#0696D7';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(dx1, dy1, dw, dh);
 
-        if (inside === 1) {
-          // Inside interaction zone: crisp emerald cyan with subtle white core
-          ctx.beginPath();
-          ctx.arc(sx, sy, 3.0, 0, Math.PI * 2);
-          ctx.fillStyle = '#00ffaa';
-          ctx.fill();
-          ctx.lineWidth = 1;
-          ctx.strokeStyle = '#ffffff';
-          ctx.stroke();
-        } else {
-          // Outside zone: bright visible cyan dots
-          ctx.beginPath();
-          ctx.arc(sx, sy, 2.0, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(56, 189, 248, 0.65)';
-          ctx.fill();
-        }
+    if (dispCfg?.sub_region_enabled && dispCfg.canvas_width > 0 && dispCfg.touch_width > 0) {
+      const sxRatio = dispCfg.touch_offset_x / dispCfg.canvas_width;
+      const syRatio = dispCfg.touch_offset_y / Math.max(1, dispCfg.canvas_height);
+      const swRatio = dispCfg.touch_width / dispCfg.canvas_width;
+      const shRatio = dispCfg.touch_height / Math.max(1, dispCfg.canvas_height);
+      ctx.strokeStyle = '#58BBE8';
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(dx1 + sxRatio * dw, dy1 + syRatio * dh, swRatio * dw, shRatio * dh);
+      ctx.setLineDash([]);
+    }
+
+    // 3. Interaction Zone Boundary
+    const zone = state?.zone;
+    if (zone) {
+      ctx.strokeStyle = '#3FB950';
+      ctx.fillStyle = 'rgba(63, 185, 80, 0.05)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([6, 4]);
+      if (zone.shape === 'RECTANGLE') {
+        const [rx1, rx2, ry1, ry2] = zone.rect;
+        const [p1x, p1y] = toScreen(Math.min(rx1, rx2), Math.max(ry1, ry2));
+        const [p2x, p2y] = toScreen(Math.max(rx1, rx2), Math.min(ry1, ry2));
+        ctx.fillRect(p1x, p1y, p2x - p1x, p2y - p1y);
+        ctx.strokeRect(p1x, p1y, p2x - p1x, p2y - p1y);
+      } else {
+        const [zx, zy, zr] = zone.circle;
+        const [px, py] = toScreen(zx, zy);
+        ctx.beginPath();
+        ctx.arc(px, py, zr * scale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    }
+
+    // 4. Filtered Point Cloud
+    if (showPoints && state?.points) {
+      for (const p of state.points) {
+        const pX = Array.isArray(p) ? p[0] : p.x;
+        const pY = Array.isArray(p) ? p[1] : p.y;
+        const inZone = Array.isArray(p) ? Boolean(p[3]) : Boolean(p.in_zone);
+        const [px, py] = toScreen(pX, pY);
+        if (px < -10 || px > w + 10 || py < -10 || py > h + 10) continue;
+        ctx.fillStyle = inZone ? '#6AD279' : 'rgba(169, 177, 188, 0.25)';
+        ctx.fillRect(px - 1.5, py - 1.5, 3, 3);
       }
     }
 
-    // 5. Draw Tracked Participants, Movement Trails, and IDs
-    if (state.tracks) {
-      for (const track of state.tracks) {
-        const tx = toScreenX(track.x);
-        const ty = toScreenY(track.y);
-        const tRadius = Math.max(16, track.radius * scale);
+    // 5. Display Center (0,0) Reference Marker
+    ctx.strokeStyle = '#707A88';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - 8, cy);
+    ctx.lineTo(cx + 8, cy);
+    ctx.moveTo(cx, cy - 8);
+    ctx.lineTo(cx, cy + 8);
+    ctx.stroke();
+    ctx.fillStyle = '#A9B1BC';
+    ctx.font = '600 9.5px "JetBrains Mono", monospace';
+    ctx.fillText('DISPLAY CENTER (0,0)', cx + 10, cy + 12);
 
-        // A. Movement Trail
-        if (showTrails && track.trail && track.trail.length > 1) {
+    // 6. Physical Sensor Mount Marker
+    const sensor = state?.sensor ?? config?.sensor;
+    if (sensor) {
+      const [smx, smy] = toScreen(sensor.sensor_x_m ?? 0, sensor.sensor_y_m ?? 0);
+      const yawRad = ((sensor.sensor_yaw_deg ?? 0) * Math.PI) / 180;
+      const fwdCanvasAngle = Math.atan2(-Math.cos(yawRad), -Math.sin(yawRad));
+
+      ctx.save();
+      ctx.translate(smx, smy);
+      ctx.rotate(fwdCanvasAngle);
+      ctx.strokeStyle = '#E5534B';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(24, 0);
+      ctx.stroke();
+      ctx.fillStyle = '#1C1F24';
+      ctx.strokeStyle = '#ECEFF4';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = '#ECEFF4';
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      ctx.fillText(`LIDAR (${(sensor.sensor_x_m ?? 0).toFixed(2)}, ${(sensor.sensor_y_m ?? 0).toFixed(2)}m)`, smx + 8, smy - 8);
+    }
+
+    // 7. Tracked Objects, Trails & Velocity Vectors
+    if (state?.tracks) {
+      for (const t of state.tracks) {
+        if (t.state === 'LOST') continue;
+        const [tx, ty] = toScreen(t.x, t.y);
+
+        if (showTrails && t.trail && t.trail.length > 1) {
           ctx.beginPath();
-          for (let i = 0; i < track.trail.length; i++) {
-            const trX = toScreenX(track.trail[i][0]);
-            const trY = toScreenY(track.trail[i][1]);
-            if (i === 0) ctx.moveTo(trX, trY);
-            else ctx.lineTo(trX, trY);
-          }
-          ctx.strokeStyle = track.triggered ? 'rgba(255, 51, 102, 0.4)' : 'rgba(0, 255, 170, 0.35)';
-          ctx.lineWidth = 2.5;
+          t.trail.forEach((pt, idx) => {
+            const [ptx, pty] = toScreen(pt[0], pt[1]);
+            if (idx === 0) ctx.moveTo(ptx, pty);
+            else ctx.lineTo(ptx, pty);
+          });
+          ctx.strokeStyle = t.triggered ? 'rgba(229, 83, 75, 0.5)' : 'rgba(6, 150, 215, 0.45)';
+          ctx.lineWidth = 1.75;
           ctx.stroke();
         }
 
-        // B. Pulsing Entity Aura
-        const auraColor = track.triggered ? 'rgba(255, 51, 102, 0.2)' : 'rgba(0, 255, 170, 0.15)';
-        const borderColor = track.triggered ? '#ff3366' : '#00ffaa';
-
-        ctx.beginPath();
-        ctx.arc(tx, ty, tRadius * 1.3, 0, Math.PI * 2);
-        ctx.fillStyle = auraColor;
-        ctx.fill();
-
-        // Bounding circle
-        ctx.beginPath();
-        ctx.arc(tx, ty, tRadius, 0, Math.PI * 2);
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = borderColor;
-        ctx.stroke();
-
-        // Entity Centroid
-        ctx.beginPath();
-        ctx.arc(tx, ty, 4, 0, Math.PI * 2);
-        ctx.fillStyle = borderColor;
-        ctx.fill();
-
-        // C. Velocity Vector
-        if (showVectors && (Math.abs(track.vx) > 0.05 || Math.abs(track.vy) > 0.05)) {
-          const vxLen = track.vx * scale * 0.5;
-          const vyLen = -track.vy * scale * 0.5;
+        if (showVectors && t.speed > 0.02) {
+          const [vxEnd, vyEnd] = toScreen(t.x + t.vx * 0.25, t.y + t.vy * 0.25);
+          ctx.strokeStyle = '#E3B341';
+          ctx.lineWidth = 1.5;
           ctx.beginPath();
           ctx.moveTo(tx, ty);
-          ctx.lineTo(tx + vxLen, ty + vyLen);
-          ctx.strokeStyle = '#f59e0b';
-          ctx.lineWidth = 2;
+          ctx.lineTo(vxEnd, vyEnd);
           ctx.stroke();
         }
 
-        // D. Track Label Badge
-        ctx.fillStyle = 'rgba(10, 12, 16, 0.85)';
-        ctx.strokeStyle = borderColor;
-        ctx.lineWidth = 1;
-        const badgeW = 90;
-        const badgeH = 34;
-        const bx = tx - badgeW / 2;
-        const by = ty - tRadius - badgeH - 6;
+        const ringColor = t.triggered ? '#E5534B' : t.state === 'ACTIVE' ? '#0696D7' : '#D29922';
+        ctx.strokeStyle = ringColor;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(tx, ty, 10, 0, Math.PI * 2);
+        ctx.stroke();
 
-        ctx.fillRect(bx, by, badgeW, badgeH);
-        ctx.strokeRect(bx, by, badgeW, badgeH);
+        ctx.fillStyle = '#ECEFF4';
+        ctx.beginPath();
+        ctx.arc(tx, ty, 3, 0, Math.PI * 2);
+        ctx.fill();
 
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 11px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(`ID #${track.id}`, tx, by + 14);
-
-        ctx.fillStyle = '#94a3b8';
-        ctx.font = '9px "JetBrains Mono", monospace';
-        ctx.fillText(`v:${track.speed.toFixed(1)}m/s • ${track.dwell_time_sec.toFixed(1)}s`, tx, by + 27);
+        if (!presentationMode) {
+          ctx.fillStyle = '#ECEFF4';
+          ctx.font = '600 10.5px "JetBrains Mono", monospace';
+          ctx.fillText(
+            `T${t.id} ${t.triggered ? '[TRIG]' : ''} (${t.x.toFixed(2)}, ${t.y.toFixed(2)}m)`,
+            tx + 14,
+            ty + 4
+          );
+        }
       }
     }
-
-    // 6. Draw Center Sensor Mount Marker
-    ctx.beginPath();
-    ctx.arc(cx, cy, 6, 0, Math.PI * 2);
-    ctx.fillStyle = '#38bdf8';
-    ctx.fill();
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.7)';
-    ctx.font = '10px "JetBrains Mono", monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText('SENSOR (0,0)', cx, cy + 18);
-  }, [state, scale, offset, showPoints, showTrails, showVectors, showGrid]);
+  }, [state, config, size, scale, offset, showPoints, showTrails, showVectors, showGrid, presentationMode]);
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
-      <canvas
-        ref={canvasRef}
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseUp}
-        onWheel={handleWheel}
-        style={{
-          width: '100%',
-          height: '100%',
-          display: 'block',
-          cursor: isDragging ? 'grabbing' : 'crosshair',
-        }}
-      />
+    <div
+      ref={containerRef}
+      className="relative w-full h-full overflow-hidden bg-[#0F1114] select-none cursor-grab active:cursor-grabbing"
+      onMouseDown={(e) => {
+        setIsDragging(true);
+        setDragStart({ x: e.clientX - offset.x, y: e.clientY - offset.y });
+      }}
+      onMouseMove={(e) => {
+        if (isDragging) {
+          setOffset({ x: e.clientX - dragStart.x, y: e.clientY - dragStart.y });
+        }
+      }}
+      onMouseUp={() => setIsDragging(false)}
+      onMouseLeave={() => setIsDragging(false)}
+      onWheel={(e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.12 : 0.89;
+        setScale((prev) => Math.max(30, Math.min(450, prev * factor)));
+      }}
+    >
+      <canvas ref={canvasRef} className="block w-full h-full" />
 
-      {/* Floating Viewport Overlays */}
       {!presentationMode && (
         <div
-          style={{
-            position: 'absolute',
-            bottom: 20,
-            left: 20,
-            display: 'flex',
-            gap: 8,
-            backgroundColor: 'rgba(18, 21, 28, 0.85)',
-            backdropFilter: 'blur(8px)',
-            border: '1px solid var(--border-subtle)',
-            borderRadius: 8,
-            padding: '6px 10px',
-          }}
+          className="absolute bottom-3 right-3 flex items-center gap-1.5 bg-[#171A1F]/95 border border-[#2C313A] rounded-[3px] px-2 py-1"
+          onMouseDown={(e) => e.stopPropagation()}
         >
+          {[
+            { label: 'Grid', active: showGrid, toggle: () => setShowGrid(!showGrid) },
+            { label: 'Points', active: showPoints, toggle: () => setShowPoints(!showPoints) },
+            { label: 'Trails', active: showTrails, toggle: () => setShowTrails(!showTrails) },
+            { label: 'Vectors', active: showVectors, toggle: () => setShowVectors(!showVectors) },
+          ].map((b) => (
+            <button
+              key={b.label}
+              type="button"
+              onClick={b.toggle}
+              className={`cad-btn h-6 px-2 text-[11px] ${b.active ? 'cad-btn-primary' : ''}`}
+            >
+              {b.label}
+            </button>
+          ))}
+          <span className="h-4 w-px bg-[#2C313A] mx-0.5" />
           <button
-            onClick={() => setScale((s) => Math.min(400, s * 1.2))}
+            type="button"
+            onClick={() => setScale((s) => Math.min(450, s * 1.2))}
+            className="cad-btn h-6 w-6 p-0"
             title="Zoom In"
-            style={{ background: 'transparent', color: 'var(--text-secondary)', padding: 4 }}
           >
-            <ZoomIn size={16} />
+            <ZoomIn className="w-3.5 h-3.5" />
           </button>
           <button
+            type="button"
             onClick={() => setScale((s) => Math.max(30, s * 0.8))}
+            className="cad-btn h-6 w-6 p-0"
             title="Zoom Out"
-            style={{ background: 'transparent', color: 'var(--text-secondary)', padding: 4 }}
           >
-            <ZoomOut size={16} />
+            <ZoomOut className="w-3.5 h-3.5" />
           </button>
-          <button
-            onClick={resetView}
-            title="Reset Center"
-            style={{ background: 'transparent', color: 'var(--text-secondary)', padding: 4 }}
-          >
-            <RotateCcw size={16} />
-          </button>
-          <div style={{ width: 1, backgroundColor: 'var(--border-subtle)', margin: '0 4px' }} />
-          <button
-            onClick={() => setShowPoints(!showPoints)}
-            style={{
-              background: 'transparent',
-              color: showPoints ? 'var(--accent-cyan)' : 'var(--text-tertiary)',
-              padding: 4,
-            }}
-            title="Toggle Points"
-          >
-            <Eye size={16} />
-          </button>
-          <button
-            onClick={() => setShowTrails(!showTrails)}
-            style={{
-              background: 'transparent',
-              color: showTrails ? 'var(--accent-cyan)' : 'var(--text-tertiary)',
-              padding: 4,
-            }}
-            title="Toggle Motion Trails"
-          >
-            <Crosshair size={16} />
+          <button type="button" onClick={resetView} className="cad-btn h-6 w-6 p-0" title="Reset View">
+            <RotateCcw className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
-
-      {/* Quick Status Legend in Top-Left */}
-      <div
-        style={{
-          position: 'absolute',
-          top: 20,
-          left: 20,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 6,
-          backgroundColor: 'rgba(18, 21, 28, 0.85)',
-          backdropFilter: 'blur(8px)',
-          border: '1px solid var(--border-subtle)',
-          borderRadius: 8,
-          padding: '10px 14px',
-          pointerEvents: 'none',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div
-            style={{
-              width: 8,
-              height: 8,
-              borderRadius: '50%',
-              backgroundColor: state?.connected ? '#00ffaa' : '#f43f5e',
-              boxShadow: state?.connected ? '0 0 8px rgba(0,255,170,0.6)' : 'none',
-            }}
-          />
-          <span style={{ fontSize: 13, fontWeight: 600, letterSpacing: '0.04em' }}>
-            {state?.source.toUpperCase()} FEED
-          </span>
-          <span className="mono" style={{ fontSize: 11, color: 'var(--text-tertiary)', marginLeft: 6 }}>
-            {state?.port}
-          </span>
-        </div>
-        <div style={{ display: 'flex', gap: 14, fontSize: 11, color: 'var(--text-secondary)' }} className="mono">
-          <span>FPS: <strong style={{ color: '#fff' }}>{state?.fps ?? 0}</strong></span>
-          <span>LATENCY: <strong style={{ color: '#00ffaa' }}>{state?.latency_ms ?? 0} ms</strong></span>
-          <span>TRACKS: <strong style={{ color: '#38bdf8' }}>{state?.tracks?.length ?? 0}</strong></span>
-        </div>
-      </div>
     </div>
   );
 };

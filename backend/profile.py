@@ -121,10 +121,10 @@ class ProfileManager:
             disp_mon_name = getattr(extra_metadata, "output_monitor_name", "")
             metadata_dict = {}
         elif isinstance(extra_metadata, dict):
-            disp_w_mm = getattr(session, "display_width_mm", 2000.0)
-            disp_h_mm = getattr(session, "display_height_mm", 1125.0)
-            res_w = getattr(session, "res_width", 1920)
-            res_h = getattr(session, "res_height", 1080)
+            disp_w_mm = extra_metadata.get("width_mm", getattr(session, "display_width_mm", 2000.0))
+            disp_h_mm = extra_metadata.get("height_mm", getattr(session, "display_height_mm", 1125.0))
+            res_w = extra_metadata.get("res_width", getattr(session, "res_width", 1920))
+            res_h = extra_metadata.get("res_height", getattr(session, "res_height", 1080))
             disp_mon_id = extra_metadata.get("monitor_id", 0)
             disp_mon_name = extra_metadata.get("monitor_name", "")
             disp_is_primary = extra_metadata.get("is_primary", False)
@@ -260,17 +260,28 @@ class ProfileManager:
                 try:
                     with open(path, "r", encoding="utf-8") as fp:
                         data = json.load(fp)
+                        disp = data.get("display", {})
+                        cal = data.get("calibration", {})
+                        metrics = cal.get("metrics", {})
+                        rw = disp.get("res_width", 1920)
+                        rh = disp.get("res_height", 1080)
                         profiles.append({
                             "name": data.get("profile_name", f[:-5]),
+                            "filename": f,
                             "timestamp": data.get("timestamp", ""),
                             "fingerprint": data.get("fingerprint", ""),
-                            "quality": data.get("calibration", {}).get("metrics", {}).get("quality", "UNKNOWN"),
-                            "mean_pixel_error": data.get("calibration", {}).get("metrics", {}).get("mean_pixel_error", 0.0),
-                            "mean_physical_error_mm": data.get("calibration", {}).get("metrics", {}).get("mean_physical_error_mm", 0.0),
-                            "res_width": data.get("display", {}).get("res_width", 1920),
-                            "res_height": data.get("display", {}).get("res_height", 1080),
-                            "width_mm": data.get("display", {}).get("width_mm", 2000.0),
-                            "height_mm": data.get("display", {}).get("height_mm", 1125.0),
+                            "mode": cal.get("mode", "4_POINT"),
+                            "quality": metrics.get("quality", "UNKNOWN"),
+                            "display_res": f"{rw}×{rh}",
+                            "monitor_name": disp.get("monitor_name", ""),
+                            "has_local_warp": bool(cal.get("local_warp")),
+                            "has_background": bool(data.get("metadata", {}).get("background")),
+                            "mean_pixel_error": metrics.get("mean_pixel_error", 0.0),
+                            "mean_physical_error_mm": metrics.get("mean_physical_error_mm", 0.0),
+                            "res_width": rw,
+                            "res_height": rh,
+                            "width_mm": disp.get("width_mm", 2000.0),
+                            "height_mm": disp.get("height_mm", 1125.0),
                             "file_size": os.path.getsize(path),
                         })
                 except Exception:
@@ -348,7 +359,9 @@ class ProfileManager:
                 sensor_x=float(current_sensor.get("sensor_x_m", current_sensor.get("offset_x_m", 0.0))),
                 sensor_y=float(current_sensor.get("sensor_y_m", current_sensor.get("offset_y_m", 0.0))),
                 sensor_yaw=float(current_sensor.get("sensor_yaw_deg", current_sensor.get("rotation_deg", 0.0))),
-                touch_plane_offset_mm=float(current_sensor.get("touch_plane_offset_mm", 120.0)),
+                touch_plane_offset_mm=float(
+                    current_display.get("touch_plane_offset_mm", current_sensor.get("touch_plane_offset_mm", 120.0))
+                ),
                 flip_x=bool(current_sensor.get("flip_x", False)),
                 flip_y=bool(current_sensor.get("flip_y", False)),
                 monitor_id=current_display.get("monitor_id", 0),

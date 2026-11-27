@@ -146,7 +146,7 @@ class ReplayEngine:
 
             frame_data = self.frames[self.current_index]
             speed_hz = frame_data.get("hz", 10.0)
-            now_ns = time.monotonic_ns()
+            now_ns = time.perf_counter_ns()
 
             # Reconstruct RawPoint objects
             pts = []

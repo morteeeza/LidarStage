@@ -134,29 +134,72 @@ class LocalGridWarp:
     def apply(self, u: float, v: float) -> Tuple[float, float]:
         if not self.points:
             return u, v
-        # Direct lookup if exactly at or very close to control point
+        du, dv = self._eval_offset(u, v)
+        return u + du, v + dv
+
+    def _eval_offset(self, u: float, v: float) -> Tuple[float, float]:
+        if not self.points:
+            return 0.0, 0.0
         for p in self.points:
             if math.hypot(u - p["u"], v - p["v"]) < 1e-4:
-                return u + p["du"], v + p["dv"]
+                return float(p["du"]), float(p["dv"])
 
         total_weight = 0.0
         weighted_du = 0.0
         weighted_dv = 0.0
-        power = 2.0
-        smoothing = 0.015
+        smoothing_sq = 0.015 ** 2
+        r_max = self.influence_radius
 
         for p in self.points:
-            dist = math.hypot(u - p["u"], v - p["v"])
-            if dist > self.influence_radius:
+            dx = u - p["u"]
+            dy = v - p["v"]
+            dist_sq = dx * dx + dy * dy
+            if dist_sq > r_max * r_max:
                 continue
-            w = 1.0 / ((dist ** 2 + smoothing ** 2) ** (power / 2.0))
+            w = 1.0 / (dist_sq + smoothing_sq)
             weighted_du += w * p["du"]
             weighted_dv += w * p["dv"]
             total_weight += w
 
         if total_weight > 1e-9:
-            return u + (weighted_du / total_weight), v + (weighted_dv / total_weight)
-        return u, v
+            return weighted_du / total_weight, weighted_dv / total_weight
+        return 0.0, 0.0
+
+    def bake_lut(
+        self,
+        grid_w: int = 128,
+        grid_h: int = 128,
+        u_min: float = -0.05,
+        u_max: float = 1.05,
+        v_min: float = -0.05,
+        v_max: float = 1.05,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Pre-bakes IDW residual offsets onto a uniform bilinear 2D LUT for zero-alloc C++ lookup."""
+        du_grid = np.zeros((grid_h, grid_w), dtype=np.float32)
+        dv_grid = np.zeros((grid_h, grid_w), dtype=np.float32)
+        if not self.points:
+            return du_grid.ravel(), dv_grid.ravel()
+
+        us = np.linspace(u_min, u_max, grid_w, dtype=np.float64)
+        vs = np.linspace(v_min, v_max, grid_h, dtype=np.float64)
+        uu, vv = np.meshgrid(us, vs)  # shape (grid_h, grid_w)
+
+        pts_u = np.array([p["u"] for p in self.points], dtype=np.float64)[:, None, None]
+        pts_v = np.array([p["v"] for p in self.points], dtype=np.float64)[:, None, None]
+        pts_du = np.array([p["du"] for p in self.points], dtype=np.float64)[:, None, None]
+        pts_dv = np.array([p["dv"] for p in self.points], dtype=np.float64)[:, None, None]
+
+        dx = uu[None, :, :] - pts_u
+        dy = vv[None, :, :] - pts_v
+        dist_sq = dx * dx + dy * dy
+        mask = dist_sq <= (self.influence_radius ** 2)
+        w = np.where(mask, 1.0 / (dist_sq + (0.015 ** 2)), 0.0)
+        tot_w = np.sum(w, axis=0)
+        safe_w = np.where(tot_w > 1e-9, tot_w, 1.0)
+        du_grid = np.where(tot_w > 1e-9, np.sum(w * pts_du, axis=0) / safe_w, 0.0).astype(np.float32)
+        dv_grid = np.where(tot_w > 1e-9, np.sum(w * pts_dv, axis=0) / safe_w, 0.0).astype(np.float32)
+
+        return np.ascontiguousarray(du_grid.ravel()), np.ascontiguousarray(dv_grid.ravel())
 
     def to_dict(self) -> List[Dict[str, Any]]:
         return self.points
@@ -538,39 +581,90 @@ def _refine_homography_lm(
     dst_pts: np.ndarray
 ) -> Optional[np.ndarray]:
     """
-    Levenberg-Marquardt refinement of a homography matrix.
-    Minimizes sum of squared reprojection errors (Sampson distance approximation).
-    Uses scipy.optimize.least_squares with 'lm' method for 8-DOF homography (h33=1 fixed).
-    Falls back gracefully to H_init if optimization fails.
+    Pure-NumPy Levenberg-Marquardt refinement of a planar homography matrix.
+    Minimizes sum of squared geometric reprojection errors with analytic 2x8 Jacobian
+    for 8-DOF homography (h33 = 1 fixed), requiring zero external SciPy dependencies.
     """
     try:
-        from scipy.optimize import least_squares
+        src = np.asarray(src_pts, dtype=np.float64)
+        dst = np.asarray(dst_pts, dtype=np.float64)
+        n_pts = len(src)
+        if n_pts < 4:
+            return None
 
-        # Flatten 8 free parameters (h33=1 fixed)
-        h_init_flat = H_init.flatten()[:8]
+        H0 = np.asarray(H_init, dtype=np.float64).copy()
+        if abs(H0[2, 2]) > 1e-9:
+            H0 = H0 / H0[2, 2]
+        p = H0.ravel()[:8].copy()
 
-        def residuals(h_flat: np.ndarray) -> np.ndarray:
-            H = np.append(h_flat, 1.0).reshape(3, 3)
-            proj = apply_transform(H, src_pts)
-            return (proj - dst_pts).flatten()
+        u = src[:, 0]
+        v = src[:, 1]
+        dx_tgt = dst[:, 0]
+        dy_tgt = dst[:, 1]
 
-        result = least_squares(
-            residuals,
-            h_init_flat,
-            method='lm',
-            ftol=1e-9,
-            xtol=1e-9,
-            gtol=1e-9,
-            max_nfev=500
-        )
+        def eval_res_and_cost(params: np.ndarray):
+            X = params[0] * u + params[1] * v + params[2]
+            Y = params[3] * u + params[4] * v + params[5]
+            W = params[6] * u + params[7] * v + 1.0
+            if np.any(np.abs(W) < 1e-9):
+                return None, None, None, None, 1e18
+            px = X / W
+            py = Y / W
+            rx = px - dx_tgt
+            ry = py - dy_tgt
+            r = np.empty(2 * n_pts, dtype=np.float64)
+            r[0::2] = rx
+            r[1::2] = ry
+            return r, px, py, W, float(np.dot(r, r))
 
-        H_opt = np.append(result.x, 1.0).reshape(3, 3)
+        r, px, py, W, cost = eval_res_and_cost(p)
+        if r is None:
+            return None
+
+        lam = 1e-3
+        for _ in range(60):
+            inv_W = 1.0 / W
+            J = np.zeros((2 * n_pts, 8), dtype=np.float64)
+            # d(rx)/dp
+            J[0::2, 0] = u * inv_W
+            J[0::2, 1] = v * inv_W
+            J[0::2, 2] = inv_W
+            J[0::2, 6] = -u * px * inv_W
+            J[0::2, 7] = -v * px * inv_W
+            # d(ry)/dp
+            J[1::2, 3] = u * inv_W
+            J[1::2, 4] = v * inv_W
+            J[1::2, 5] = inv_W
+            J[1::2, 6] = -u * py * inv_W
+            J[1::2, 7] = -v * py * inv_W
+
+            JtJ = J.T @ J
+            g = J.T @ r
+            diag_scale = np.maximum(np.diag(JtJ), 1e-6)
+            A = JtJ + lam * np.diag(diag_scale)
+            try:
+                delta = -np.linalg.solve(A, g)
+            except np.linalg.LinAlgError:
+                break
+
+            if float(np.linalg.norm(delta)) < 1e-10:
+                break
+
+            p_new = p + delta
+            r_new, px_new, py_new, W_new, cost_new = eval_res_and_cost(p_new)
+            if r_new is not None and cost_new < cost:
+                rel_imp = (cost - cost_new) / max(1e-12, cost)
+                p, r, px, py, W, cost = p_new, r_new, px_new, py_new, W_new, cost_new
+                lam = max(1e-9, lam * 0.3)
+                if rel_imp < 1e-11:
+                    break
+            else:
+                lam = min(1e6, lam * 5.0)
+
+        H_opt = np.append(p, 1.0).reshape(3, 3)
         if abs(H_opt[2, 2]) > 1e-9:
             H_opt = H_opt / H_opt[2, 2]
         return H_opt
-    except ImportError:
-        logger.debug("[Calibration] scipy not available — skipping LM refinement.")
-        return None
     except Exception as e:
         logger.warning("[Calibration] LM refinement failed: %s", e)
         return None
