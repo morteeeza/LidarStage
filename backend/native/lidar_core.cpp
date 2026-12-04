@@ -139,7 +139,7 @@ struct OneEuro1D {
         dx_prev = 0.0;
     }
 
-    double update(double x, double dt) {
+    double update(double x, double dt, double vel_hint = 0.0) {
         if (!initialized) {
             initialized = true;
             x_prev = x;
@@ -152,7 +152,8 @@ struct OneEuro1D {
         double edx = a_d * dx + (1.0 - a_d) * dx_prev;
         dx_prev = edx;
 
-        double cutoff = min_cutoff + beta * std::fabs(edx);
+        double speed_mag = std::max(std::fabs(edx), std::fabs(vel_hint));
+        double cutoff = min_cutoff + (beta * 150.0) * speed_mag;
         double a_x = alpha_for(cutoff, dt);
         double filtered = a_x * x + (1.0 - a_x) * x_prev;
         x_prev = filtered;
@@ -432,7 +433,9 @@ struct InternalTrack {
     // Smooth inter-sweep kinematic propagation + blend residual
     double prop_x = 0.0, prop_y = 0.0;
     double blend_err_x = 0.0, blend_err_y = 0.0;
+    double blend_err_0_x = 0.0, blend_err_0_y = 0.0;
     uint64_t last_prop_ns = 0;
+    uint64_t last_update_ns = 0;
     uint8_t last_event_for_udp = 0; // 0=NONE, 1=DOWN, 2=MOVE, 3=UP
 
     // Filters
@@ -700,13 +703,63 @@ public:
     }
 
     int32_t send_test_udp() {
+        NativeEngineConfig local_cfg;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mtx_);
+            local_cfg = cfg_;
+        }
         std::lock_guard<std::mutex> lk(udp_mtx_);
         if (!udp_sock_valid_) {
             if (!open_udp_socket_locked()) return 0;
         }
-        char buf[192];
-        int n = std::snprintf(buf, sizeof(buf),
-            "{\"source\":\"LidarStage\",\"test\":true,\"timestamp\":%.3f}", unix_now_sec());
+        uint32_t seq = udp_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+        char buf[512];
+        int n = 0;
+        if (local_cfg.udp_format == 1) {
+            LstpHeader hdr{};
+            hdr.magic[0] = 'L'; hdr.magic[1] = 'S'; hdr.magic[2] = 'T'; hdr.magic[3] = 'P';
+            hdr.version = 1;
+            hdr.flags = local_cfg.sub_region_enabled ? 1 : 0;
+            hdr.touch_count = 1;
+            hdr.seq = seq;
+            hdr.timestamp_us = qpc_now_ns() / 1000ULL;
+            hdr.output_fps_x10 = static_cast<uint16_t>(std::clamp(local_cfg.udp_rate_hz * 10, 0, 65535));
+            hdr.sensor_hz_x10 = 100;
+            int32_t cw = local_cfg.sub_region_enabled && local_cfg.canvas_w > 0 ? local_cfg.canvas_w : local_cfg.res_w;
+            int32_t ch = local_cfg.sub_region_enabled && local_cfg.canvas_h > 0 ? local_cfg.canvas_h : local_cfg.res_h;
+            hdr.canvas_w = static_cast<uint16_t>(std::clamp(cw, 1, 65535));
+            hdr.canvas_h = static_cast<uint16_t>(std::clamp(ch, 1, 65535));
+            hdr.offset_x = static_cast<int16_t>(local_cfg.sub_region_enabled ? local_cfg.touch_offset_x : 0);
+            hdr.offset_y = static_cast<int16_t>(local_cfg.sub_region_enabled ? local_cfg.touch_offset_y : 0);
+            LstpTouch rec{};
+            rec.id = 999;
+            rec.logical_id = 1;
+            rec.state = 2; // ACTIVE
+            rec.event_type = 2; // MOVE
+            rec.norm_x = 0.5f;
+            rec.norm_y = 0.5f;
+            rec.screen_x = local_cfg.res_w / 2;
+            rec.screen_y = local_cfg.res_h / 2;
+            rec.canvas_x = hdr.offset_x + rec.screen_x;
+            rec.canvas_y = hdr.offset_y + rec.screen_y;
+            rec.canvas_norm_x = local_cfg.sub_region_enabled
+                ? std::clamp(static_cast<float>(rec.canvas_x) / static_cast<float>(std::max(1, cw - 1)), 0.0f, 1.0f)
+                : 0.5f;
+            rec.canvas_norm_y = local_cfg.sub_region_enabled
+                ? std::clamp(static_cast<float>(rec.canvas_y) / static_cast<float>(std::max(1, ch - 1)), 0.0f, 1.0f)
+                : 0.5f;
+            rec.mm_x = local_cfg.disp_w_mm * 0.5f;
+            rec.mm_y = local_cfg.disp_h_mm * 0.5f;
+            rec.confidence = 1.0f;
+            rec.radius_m = 0.05f;
+            std::memcpy(buf, &hdr, sizeof(LstpHeader));
+            std::memcpy(buf + sizeof(LstpHeader), &rec, sizeof(LstpTouch));
+            n = static_cast<int>(sizeof(LstpHeader) + sizeof(LstpTouch));
+        } else {
+            n = std::snprintf(buf, sizeof(buf),
+                "{\"type\":\"touches\",\"source\":\"LidarStage\",\"test\":true,\"seq\":%u,\"time\":%.4f,\"track_count\":0,\"touches\":[],\"events\":[]}",
+                seq, unix_now_sec());
+        }
         int sent = ::sendto(udp_sock_, buf, n, 0,
             reinterpret_cast<const sockaddr*>(&udp_dest_addr_), sizeof(udp_dest_addr_));
         if (sent == SOCKET_ERROR) {
@@ -1038,8 +1091,8 @@ public:
 
             int32_t ox = local_cfg.sub_region_enabled ? local_cfg.touch_offset_x : 0;
             int32_t oy = local_cfg.sub_region_enabled ? local_cfg.touch_offset_y : 0;
-            float inv_cw = 1.0f / static_cast<float>(std::max(1, cw));
-            float inv_ch = 1.0f / static_cast<float>(std::max(1, ch));
+            float inv_cw = 1.0f / static_cast<float>(std::max(1, cw - 1));
+            float inv_ch = 1.0f / static_cast<float>(std::max(1, ch - 1));
 
             uint8_t* ptr = out_buf + sizeof(LstpHeader);
             uint16_t written = 0;
@@ -1147,10 +1200,10 @@ public:
             const NativeTrackSnapshot* s = active[i];
             int wn = std::snprintf(
                 p, rem,
-                "%s{\"id\":%u,\"logical_id\":%u,\"norm_x\":%.4f,\"norm_y\":%.4f,"
+                "%s{\"id\":%u,\"logical_id\":%u,\"norm_x\":%.5f,\"norm_y\":%.5f,"
                 "\"mm_x\":%.1f,\"mm_y\":%.1f,\"screen_x\":%d,\"screen_y\":%d,"
-                "\"canvas_x\":%d,\"canvas_y\":%d,\"canvas_norm_x\":%.4f,\"canvas_norm_y\":%.4f,"
-                "\"stage_x\":%.3f,\"stage_y\":%.3f,\"vx\":%.3f,\"vy\":%.3f,\"speed\":%.3f,"
+                "\"canvas_x\":%d,\"canvas_y\":%d,\"canvas_norm_x\":%.5f,\"canvas_norm_y\":%.5f,"
+                "\"stage_x\":%.4f,\"stage_y\":%.4f,\"vx\":%.3f,\"vy\":%.3f,\"speed\":%.3f,"
                 "\"confidence\":%.2f,\"state\":\"%s\"}",
                 (i > 0 ? "," : ""),
                 s->id, s->logical_id, s->norm_x, s->norm_y,
@@ -1281,8 +1334,8 @@ private:
             stats.rejected_invalid++;
             return;
         }
-        double min_mm = c.min_distance_m * 1000.0;
-        double max_mm = c.max_distance_m * 1000.0;
+        double min_mm = static_cast<double>(std::llround(static_cast<double>(c.min_distance_m) * 1000.0));
+        double max_mm = static_cast<double>(std::llround(static_cast<double>(c.max_distance_m) * 1000.0));
         if (pt.distance_mm < min_mm || pt.distance_mm > max_mm) {
             stats.rejected_distance++;
             return;
@@ -1426,8 +1479,8 @@ private:
                 v += cal_off_y_norm;
                 out_u = std::clamp(u, 0.0, 1.0);
                 out_v = std::clamp(v, 0.0, 1.0);
-                out_pre_u = std::clamp(pre_u, 0.0, 1.0);
-                out_pre_v = std::clamp(pre_v, 0.0, 1.0);
+                out_pre_u = std::clamp(pre_u, -0.25, 1.25);
+                out_pre_v = std::clamp(pre_v, -0.25, 1.25);
                 return;
             }
             out_u = 0.5; out_v = 0.5;
@@ -1453,8 +1506,8 @@ private:
         v += cal_off_y_norm;
         out_u = std::clamp(u, 0.0, 1.0);
         out_v = std::clamp(v, 0.0, 1.0);
-        out_pre_u = std::clamp(pre_u, 0.0, 1.0);
-        out_pre_v = std::clamp(pre_v, 0.0, 1.0);
+        out_pre_u = std::clamp(pre_u, -0.25, 1.25);
+        out_pre_v = std::clamp(pre_v, -0.25, 1.25);
     }
 
     void filter_and_project_points(const NativeRawPoint* raw_pts, int32_t count, const NativeEngineConfig& c,
@@ -2246,15 +2299,15 @@ private:
 
             if (count_miss) {
                 t.missed_frames++;
-                double dt_step = sector_mode ? rev_period_s : 0.1;
                 if (t.missed_frames == 1) {
+                    // Keep t.x/t.y anchored at last_seen_ns so fill_track_snapshots_locked
+                    // extrapolates cleanly without double-counting dt_step.
                     t.state = 3; // PREDICTED
-                    t.x += t.vx * dt_step;
-                    t.y += t.vy * dt_step;
                 } else {
                     t.state = 4; // LOST
-                    t.x += t.vx * dt_step * 0.25;
-                    t.y += t.vy * dt_step * 0.25;
+                    t.vx *= 0.5;
+                    t.vy *= 0.5;
+                    t.speed = std::hypot(t.vx, t.vy);
                 }
             }
 
@@ -2294,6 +2347,7 @@ private:
             nt.last_seen_ns = cl.hit_time_ns;
             nt.last_beam_pass_ns = cl.hit_time_ns;
             nt.last_prop_ns = now_ns;
+            nt.last_update_ns = now_ns;
 
             nt.kalman.init(cl.x, cl.y, 0.0, 0.0);
             nt.euro_x.min_cutoff = c.one_euro_min_cutoff;
@@ -2343,9 +2397,9 @@ private:
                                 uint64_t now_ns, double now_wall, std::vector<NativeEventSnapshot>& out_events) {
         double dt = std::clamp((cl.hit_time_ns - t.last_seen_ns) * 1e-9, 0.004, 0.5);
 
-        // Save current visual propagated position BEFORE updating so we can smoothly blend any step difference
-        double prev_disp_x = t.prop_x;
-        double prev_disp_y = t.prop_y;
+        // Evaluate current visual propagated position BEFORE updating so we can smoothly blend any correction
+        double prev_disp_x = t.x, prev_disp_y = t.y;
+        compute_propagated_pos_locked(t, c, now_ns, prev_disp_x, prev_disp_y);
 
         // 1. Adaptive Deadzone (micro-jitter suppression when resting)
         double tgt_x = cl.x, tgt_y = cl.y;
@@ -2362,24 +2416,44 @@ private:
         if (c.kalman_adaptive_r) {
             sigma_m = std::clamp(cl.spread, 0.001, 0.050);
         }
+        double prev_kvx = t.kalman.x[2];
+        double prev_kvy = t.kalman.x[3];
+        double prev_raw_x = t.raw_x;
+        double prev_raw_y = t.raw_y;
         double kx, ky;
         t.kalman.update(tgt_x, tgt_y, dt, c.kalman_process_noise, c.kalman_fast_process_noise,
                         sigma_m, c.nis_adaptive_q != 0, kx, ky);
+        if (t.age_frames >= 1) {
+            double dx_raw = cl.x - prev_raw_x;
+            double dy_raw = cl.y - prev_raw_y;
+            double obs_vx = dx_raw / dt;
+            double obs_vy = dy_raw / dt;
+            if (t.kalman.x[2] * prev_kvx <= 0.0 && (obs_vx * t.kalman.x[2] <= 0.0 || std::fabs(obs_vx) < 0.10)) {
+                t.kalman.x[2] = 0.0;
+            }
+            if (t.kalman.x[3] * prev_kvy <= 0.0 && (obs_vy * t.kalman.x[3] <= 0.0 || std::fabs(obs_vy) < 0.10)) {
+                t.kalman.x[3] = 0.0;
+            }
+            if (std::hypot(dx_raw, dy_raw) < 0.006) {
+                t.kalman.x[2] *= 0.20;
+                t.kalman.x[3] *= 0.20;
+            }
+        }
         t.uncertainty_mm = t.kalman.uncertainty_mm();
 
         // 3. Position estimation by filter_mode
         double fx = kx, fy = ky;
         if (c.filter_mode == 0) {
-            // ADAPTIVE_KALMAN_ONE_EURO: One-Euro on raw position for zero-lag fast swipes,
-            // coupled with NIS-Kalman velocity for prediction!
+            // ADAPTIVE_KALMAN_ONE_EURO: One-Euro on Kalman estimate for stationary jitter floor
+            // with zero-lag velocity tracking and NIS-Kalman velocity for propagation.
             t.euro_x.min_cutoff = c.one_euro_min_cutoff;
             t.euro_x.beta = c.one_euro_beta;
             t.euro_x.d_cutoff = c.one_euro_d_cutoff;
             t.euro_y.min_cutoff = c.one_euro_min_cutoff;
             t.euro_y.beta = c.one_euro_beta;
             t.euro_y.d_cutoff = c.one_euro_d_cutoff;
-            fx = t.euro_x.update(tgt_x, dt);
-            fy = t.euro_y.update(tgt_y, dt);
+            fx = t.euro_x.update(kx, dt, t.kalman.x[2]);
+            fy = t.euro_y.update(ky, dt, t.kalman.x[3]);
             t.vx = t.kalman.x[2];
             t.vy = t.kalman.x[3];
             t.speed = std::hypot(t.vx, t.vy);
@@ -2437,18 +2511,29 @@ private:
         t.last_beam_pass_ns = cl.hit_time_ns;
         t.confidence = std::min(1.0, 0.4 + 0.15 * t.confirm_count);
 
-        // Critically-damped blend residual from previous propagated position to new filtered position
-        double jump = std::hypot(prev_disp_x - fx, prev_disp_y - fy);
-        if (t.age_frames > 1 && jump < c.jump_threshold_m) {
-            t.blend_err_x = prev_disp_x - fx;
-            t.blend_err_y = prev_disp_y - fy;
+        // Smoothly clamp and store blend residual instead of snapping to zero across jump_threshold_m
+        if (t.age_frames > 1) {
+            double err_x = prev_disp_x - fx;
+            double err_y = prev_disp_y - fy;
+            double jump = std::hypot(err_x, err_y);
+            double max_blend = std::max(0.03, static_cast<double>(c.jump_threshold_m));
+            if (jump > max_blend && jump > 1e-9) {
+                double sc = max_blend / jump;
+                err_x *= sc;
+                err_y *= sc;
+            }
+            t.blend_err_0_x = err_x;
+            t.blend_err_0_y = err_y;
         } else {
-            t.blend_err_x = 0.0;
-            t.blend_err_y = 0.0;
+            t.blend_err_0_x = 0.0;
+            t.blend_err_0_y = 0.0;
         }
-        t.prop_x = fx + t.blend_err_x;
-        t.prop_y = fy + t.blend_err_y;
+        t.blend_err_x = t.blend_err_0_x;
+        t.blend_err_y = t.blend_err_0_y;
+        t.prop_x = fx + t.blend_err_0_x;
+        t.prop_y = fy + t.blend_err_0_y;
         t.last_prop_ns = now_ns;
+        t.last_update_ns = now_ns;
 
         // Project filtered position to calibrated screen space
         project_track_coords(t.x, t.y, c, t.norm_x, t.norm_y, t.mm_x, t.mm_y);
@@ -2513,6 +2598,50 @@ private:
         evs.push_back(ev);
     }
 
+    // Pure, cross-thread-safe kinematic propagation + residual blending
+    static void compute_propagated_pos_locked(const InternalTrack& t, const NativeEngineConfig& c,
+                                              uint64_t now_ns, double& out_x, double& out_y) {
+        double dt_since = (now_ns >= t.last_seen_ns)
+            ? std::clamp((now_ns - t.last_seen_ns) * 1e-9, 0.0, 0.14)
+            : 0.0;
+        uint64_t ref_upd = (t.last_update_ns > 0) ? t.last_update_ns : t.last_seen_ns;
+        double dt_blend = (now_ns >= ref_upd)
+            ? std::clamp((now_ns - ref_upd) * 1e-9, 0.0, 0.25)
+            : 0.0;
+
+        double blend_tau = std::max(0.042, static_cast<double>(c.correction_blend_ms) * 0.001);
+        double decay_err = std::exp(-dt_blend / blend_tau);
+        double blend_x = t.blend_err_0_x * decay_err;
+        double blend_y = t.blend_err_0_y * decay_err;
+
+        double comp_sec = 0.0;
+        if (c.latency_comp_enabled && c.measured_latency_ms > 0.0f) {
+            comp_sec = std::min(c.measured_latency_ms, c.max_extrapolation_ms) * 0.001;
+        } else if (c.prediction_enabled) {
+            comp_sec = std::clamp(static_cast<double>(c.prediction_horizon_ms) * 0.001, 0.0, 0.10);
+        }
+
+        double tau = dt_since + comp_sec;
+        double k_decay = std::max(0.1, static_cast<double>(c.kinematic_decay_rate));
+        double tau_eff = (t.speed > c.prediction_vel_deadband)
+            ? ((1.0 - std::exp(-k_decay * tau)) / k_decay)
+            : 0.0;
+
+        double disp_dx = t.vx * tau_eff;
+        double disp_dy = t.vy * tau_eff;
+        double max_disp = (c.prediction_enabled && c.max_predict_disp_mm > 0)
+            ? (static_cast<double>(c.max_predict_disp_mm) * 0.001)
+            : 0.25;
+        double disp_mag = std::hypot(disp_dx, disp_dy);
+        if (disp_mag > max_disp && disp_mag > 1e-9) {
+            double sc = max_disp / disp_mag;
+            disp_dx *= sc; disp_dy *= sc;
+        }
+
+        out_x = t.x + disp_dx + blend_x;
+        out_y = t.y + disp_dy + blend_y;
+    }
+
     // High-FPS smooth kinematic propagation + residual blending
     void fill_track_snapshots_locked(const NativeEngineConfig& c, uint64_t now_ns, bool propagate,
                                      std::vector<NativeTrackSnapshot>& out) {
@@ -2532,52 +2661,20 @@ private:
             double ommx = t.mm_x, ommy = t.mm_y;
 
             if (propagate) {
-                double dt_since = std::clamp((now_ns - t.last_seen_ns) * 1e-9, 0.0, 0.14);
-                double dt_tick = std::clamp((now_ns - t.last_prop_ns) * 1e-9, 0.0, 0.05);
-                t.last_prop_ns = now_ns;
-
-                // Smooth exponential decay on blend error so new scan corrections glide across ~16ms
-                double blend_tau = std::max(0.002, static_cast<double>(c.correction_blend_ms) * 0.001);
-                double decay_err = std::exp(-dt_tick / blend_tau);
-                t.blend_err_x *= decay_err;
-                t.blend_err_y *= decay_err;
-
-                // Damped velocity propagation (smoothly fills 10Hz->120/240Hz without 70ms freeze!)
-                double comp_sec = 0.0;
-                if (c.latency_comp_enabled && c.measured_latency_ms > 0.0f) {
-                    comp_sec = std::min(c.measured_latency_ms, c.max_extrapolation_ms) * 0.001;
-                } else if (c.prediction_enabled) {
-                    comp_sec = std::clamp(static_cast<double>(c.prediction_horizon_ms) * 0.001, 0.0, 0.10);
-                }
-
-                double tau = dt_since + comp_sec;
-                double k_decay = std::max(0.1, static_cast<double>(c.kinematic_decay_rate));
-                // Integral of exp(-k_decay * s) from 0..tau prevents runaway extrapolation if hand stops
-                double tau_eff = (t.speed > c.prediction_vel_deadband) ? ((1.0 - std::exp(-k_decay * tau)) / k_decay) : 0.0;
-
-                double disp_dx = t.vx * tau_eff;
-                double disp_dy = t.vy * tau_eff;
-                double max_disp = (c.prediction_enabled && c.max_predict_disp_mm > 0)
-                    ? std::max(0.05, static_cast<double>(c.max_predict_disp_mm) * 0.001 + 0.15)
-                    : 0.25;
-                double disp_mag = std::hypot(disp_dx, disp_dy);
-                if (disp_mag > max_disp) {
-                    double sc = max_disp / disp_mag;
-                    disp_dx *= sc; disp_dy *= sc;
-                }
-
-                ox_m = t.x + disp_dx + t.blend_err_x;
-                oy_m = t.y + disp_dy + t.blend_err_y;
-                t.prop_x = ox_m;
-                t.prop_y = oy_m;
-
+                compute_propagated_pos_locked(t, c, now_ns, ox_m, oy_m);
                 project_track_coords(ox_m, oy_m, c, onx, ony, ommx, ommy);
             }
 
-            int32_t sx_px = static_cast<int32_t>(std::llround(onx * (res_w - 1)));
-            int32_t sy_px = static_cast<int32_t>(std::llround(ony * (res_h - 1)));
+            int32_t sx_px = static_cast<int32_t>(std::llround(onx * std::max(1, res_w - 1)));
+            int32_t sy_px = static_cast<int32_t>(std::llround(ony * std::max(1, res_h - 1)));
             int32_t cx_px = ox + sx_px;
             int32_t cy_px = oy + sy_px;
+            double cnx = c.sub_region_enabled
+                ? std::clamp((ox + onx * std::max(1, res_w - 1)) / static_cast<double>(std::max(1, cw - 1)), 0.0, 1.0)
+                : onx;
+            double cny = c.sub_region_enabled
+                ? std::clamp((oy + ony * std::max(1, res_h - 1)) / static_cast<double>(std::max(1, ch - 1)), 0.0, 1.0)
+                : ony;
 
             NativeTrackSnapshot s{};
             s.id = t.id;
@@ -2604,8 +2701,8 @@ private:
             s.screen_y = sy_px;
             s.canvas_x = cx_px;
             s.canvas_y = cy_px;
-            s.canvas_norm_x = static_cast<float>(cx_px) / static_cast<float>(std::max(1, cw - 1));
-            s.canvas_norm_y = static_cast<float>(cy_px) / static_cast<float>(std::max(1, ch - 1));
+            s.canvas_norm_x = static_cast<float>(cnx);
+            s.canvas_norm_y = static_cast<float>(cny);
             s.vx = static_cast<float>(t.vx);
             s.vy = static_cast<float>(t.vy);
             s.speed = static_cast<float>(t.speed);

@@ -331,6 +331,38 @@ class TestTracker(unittest.TestCase):
         self.assertEqual(app_cfg.tracker.display_width_mm, 3500.0)
         self.assertEqual(app_cfg.tracker.display_height_mm, 2000.0)
 
+    def test_instant_confirm_touch_down_has_matching_touch_up(self):
+        """When confidence_instant_confirm is enabled, 1-frame clusters emit touch_down and guaranteed touch_up on ENDED."""
+        from backend.tracker import StageTracker, Cluster
+        cfg = TrackerConfig(
+            confirmation_frames=3,
+            confidence_instant_confirm=True,
+            max_missed_frames=1,
+            lost_timeout_sec=0.1
+        )
+        tracker = StageTracker(cfg)
+        cluster = Cluster(
+            x=0.5, y=0.5, norm_x=0.5, norm_y=0.5,
+            point_count=4, radius=0.05, confidence=0.9,
+            pre_manual_norm_x=0.5, pre_manual_norm_y=0.5,
+            mm_x=500.0, mm_y=500.0
+        )
+        # Frame 1: cluster appears with >=3 points -> immediate touch_down
+        tracks1, events1 = tracker.update([cluster])
+        down_events = [e for e in events1 if e["type"] == "touch_down"]
+        self.assertEqual(len(down_events), 1)
+        self.assertEqual(down_events[0]["track_id"], tracks1[0].id)
+
+        # Frame 2: cluster disappears -> track becomes LOST
+        tracks2, events2 = tracker.update([])
+        # Wait past lost_timeout_sec (0.05s)
+        time.sleep(0.06)
+        # Frame 3: missed_frames / timeout exceeded -> track becomes ENDED and emits touch_up
+        tracks3, events3 = tracker.update([])
+        up_events = [e for e in events3 if e["type"] == "touch_up"]
+        self.assertEqual(len(up_events), 1)
+        self.assertEqual(up_events[0]["track_id"], tracks1[0].id)
+
 
 if __name__ == "__main__":
     unittest.main()

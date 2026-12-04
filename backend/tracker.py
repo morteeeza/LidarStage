@@ -209,35 +209,68 @@ def extract_fingertip_coordinate(
 class FrameInterpolator:
     """
     Smoothly propagates & blends tracks between real LiDAR updates up to 240 Hz.
-    Uses velocity-damped exponential continuation (v * (1 - exp(-k*dt)) / k) instead of hard freezing,
-    eliminating 10 Hz staircase jitter while preventing runaway overshoot when fingers stop.
+    Uses velocity-damped exponential continuation (v * (1 - exp(-k*dt)) / k) plus
+    exponential correction residual blending so scan arrivals never cause sawtooth jumps,
+    and clamps normalized coordinates strictly inside [0.0, 1.0].
     """
-    def __init__(self, target_fps: float = 120.0, decay_rate: float = 4.0):
+    def __init__(self, target_fps: float = 120.0, decay_rate: float = 4.0, blend_ms: float = 20.0):
         self.target_fps = max(1.0, float(target_fps))
         self.target_interval = 1.0 / self.target_fps
         self.decay_rate = max(0.5, float(decay_rate))
+        self.blend_tau = max(0.002, float(blend_ms) * 0.001)
         self._prev: Dict[int, Tuple[float, ...]] = {}
         self._curr: Dict[int, Tuple[float, ...]] = {}
         self._vel: Dict[int, Tuple[float, ...]] = {}
+        self._blend_err: Dict[int, Tuple[float, ...]] = {}
         self._prev_time: float = 0.0
         self._curr_time: float = 0.0
         self._lock = threading.Lock()
+
+    def _eval_at_locked(self, tid: int, curr_vals: Tuple[float, ...], elapsed: float) -> Tuple[float, ...]:
+        vels = self._vel.get(tid)
+        errs = self._blend_err.get(tid)
+        k = self.decay_rate
+        dt_eff = (1.0 - math.exp(-k * elapsed)) / k
+        decay_err = math.exp(-elapsed / self.blend_tau)
+        out = []
+        for idx, cv in enumerate(curr_vals):
+            v = vels[idx] if (vels is not None and idx < len(vels)) else 0.0
+            be = errs[idx] if (errs is not None and idx < len(errs)) else 0.0
+            val = cv + v * dt_eff + be * decay_err
+            # Tuple layout in LidarStageCore: (x, y, norm_x, norm_y)
+            if len(curr_vals) == 4 and idx >= 2:
+                val = 0.0 if val < 0.0 else (1.0 if val > 1.0 else val)
+            out.append(val)
+        return tuple(out)
 
     def push_frame(self, tracks: Dict[int, Tuple[float, ...]]):
         """Called with each real LiDAR measurement update."""
         with self._lock:
             now = time.perf_counter()
+            elapsed = max(0.0, min(0.18, now - self._curr_time)) if self._curr_time > 0.0 else 0.0
             dt = max(1e-3, now - self._curr_time) if self._curr_time > 0.0 else 0.1
-            self._prev = self._curr.copy()
-            self._prev_time = self._curr_time
             new_vel: Dict[int, Tuple[float, ...]] = {}
+            new_blend: Dict[int, Tuple[float, ...]] = {}
             for tid, vals in tracks.items():
                 if tid in self._curr and dt < 0.35:
+                    prev_out = self._eval_at_locked(tid, self._curr[tid], elapsed) if tid in self._prev else self._curr[tid]
                     pv = self._curr[tid]
                     new_vel[tid] = tuple((cv - pval) / dt for pval, cv in zip(pv, vals))
+                    blend_list = []
+                    for idx, (p_out, cv) in enumerate(zip(prev_out, vals)):
+                        diff = p_out - cv
+                        max_b = 0.12 if (len(vals) != 4 or idx < 2) else 0.15
+                        if abs(diff) > max_b:
+                            diff = math.copysign(max_b, diff)
+                        blend_list.append(diff)
+                    new_blend[tid] = tuple(blend_list)
                 else:
                     new_vel[tid] = tuple(0.0 for _ in vals)
+                    new_blend[tid] = tuple(0.0 for _ in vals)
+            self._prev = self._curr.copy()
+            self._prev_time = self._curr_time
             self._vel = new_vel
+            self._blend_err = new_blend
             self._curr = tracks.copy()
             self._curr_time = now
 
@@ -250,13 +283,10 @@ class FrameInterpolator:
             if not self._prev or self._curr_time <= 0.0:
                 return self._curr.copy()
             elapsed = max(0.0, min(0.18, now - self._curr_time))
-            k = self.decay_rate
-            dt_eff = (1.0 - math.exp(-k * elapsed)) / k
             result = {}
             for tid, curr_vals in self._curr.items():
-                vels = self._vel.get(tid)
-                if vels is not None and tid in self._prev:
-                    result[tid] = tuple(cv + vv * dt_eff for cv, vv in zip(curr_vals, vels))
+                if tid in self._prev:
+                    result[tid] = self._eval_at_locked(tid, curr_vals, elapsed)
                 else:
                     result[tid] = curr_vals
             return result
@@ -266,6 +296,7 @@ class FrameInterpolator:
             self._prev.clear()
             self._curr.clear()
             self._vel.clear()
+            self._blend_err.clear()
             self._prev_time = 0.0
             self._curr_time = 0.0
 
@@ -540,6 +571,7 @@ class Track:
     missed_frames: int = 0
     dwell_time_sec: float = 0.0
     triggered: bool = False
+    down_emitted: bool = False
     trail: List[Tuple[float, float]] = field(default_factory=list)
     created_time: float = field(default_factory=time.time)
     last_seen_time: float = field(default_factory=time.time)
@@ -614,10 +646,10 @@ class Track:
             "raw_y": round(self.raw_y, 3),
             "raw_norm_x": round(self.raw_norm_x, 3),
             "raw_norm_y": round(self.raw_norm_y, 3),
-            "x": round(self.x, 3),
-            "y": round(self.y, 3),
-            "norm_x": round(self.norm_x, 3),
-            "norm_y": round(self.norm_y, 3),
+            "x": round(self.x, 4),
+            "y": round(self.y, 4),
+            "norm_x": round(self.norm_x, 5),
+            "norm_y": round(self.norm_y, 5),
             "mm_x": round(self.mm_x, 1),
             "mm_y": round(self.mm_y, 1),
             "vx": round(self.vx, 3),
@@ -631,10 +663,10 @@ class Track:
             "dwell_time_sec": round(self.dwell_time_sec, 2),
             "triggered": self.triggered,
             "trail": [[round(p[0], 3), round(p[1], 3)] for p in self.trail[-15:]],
-            "pred_x": round(self.pred_x, 3),
-            "pred_y": round(self.pred_y, 3),
-            "pred_norm_x": round(self.pred_norm_x, 3),
-            "pred_norm_y": round(self.pred_norm_y, 3),
+            "pred_x": round(self.pred_x, 4),
+            "pred_y": round(self.pred_y, 4),
+            "pred_norm_x": round(self.pred_norm_x, 5),
+            "pred_norm_y": round(self.pred_norm_y, 5),
             "pre_manual_norm_x": round(self.pre_manual_norm_x, 4),
             "pre_manual_norm_y": round(self.pre_manual_norm_y, 4),
         }
@@ -1438,6 +1470,7 @@ class StageTracker:
                     if track.state in ("NEW", "CONFIRMING"):
                         if track.confirm_count >= confirmation_frames:
                             track.state = "ACTIVE"
+                            track.down_emitted = True
                             events.append({
                                 "type": "touch_down",
                                 "track_id": track.id,
@@ -1519,7 +1552,7 @@ class StageTracker:
                 time_since_seen = now - track.last_seen_time
                 if track.missed_frames > self.config.max_missed_frames or time_since_seen > lost_timeout_sec:
                     track.state = "ENDED"
-                    if track.confirm_count >= confirmation_frames:
+                    if getattr(track, "down_emitted", False) or track.confirm_count >= confirmation_frames:
                         events.append({
                             "type": "touch_up",
                             "track_id": track.id,
@@ -1598,6 +1631,7 @@ class StageTracker:
                 self.tracks[new_id] = new_track
 
                 if init_state == "ACTIVE":
+                    new_track.down_emitted = True
                     events.append({
                         "type": "touch_down",
                         "track_id": new_id,
@@ -1615,16 +1649,6 @@ class StageTracker:
                     "x": c.x, "y": c.y,
                     "norm_x": c.norm_x, "norm_y": c.norm_y
                 })
-                if init_state == "ACTIVE":
-                    events.append({
-                        "type": "touch_down",
-                        "track_id": new_id,
-                        "x": c.x, "y": c.y,
-                        "norm_x": c.norm_x, "norm_y": c.norm_y,
-                        "mm_x": c.mm_x, "mm_y": c.mm_y,
-                        "confidence": 0.5,
-                        "timestamp": now
-                    })
 
         return list(self.tracks.values()), events
 

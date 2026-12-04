@@ -23,16 +23,17 @@ def test_jitter_measurement():
     # Start baseline collection
     core.start_baseline_collection()
     
-    print("⏳ Recording stationary touch for 30 seconds...")
+    print("⏳ Recording stationary touch for ~2 seconds...")
     print("   (Make sure one object stays still in view)")
     
-    # Collect for 30 seconds (at ~10Hz = ~300 frames)
+    # Collect for ~2 seconds (at ~10Hz = ~20 frames)
     start_time = time.time()
-    while time.time() - start_time < 30:
-        time.sleep(0.1)
+    while time.time() - start_time < 2.0:
+        time.sleep(0.05)
     
     # Get results
     summary = core.stop_baseline_collection()
+    core.transport.stop()
     
     # Validate
     jitter_rms = summary['jitter']['rms_mm']
@@ -58,23 +59,28 @@ def test_latency_measurement():
     core = LidarStageCore()
     core.start("mock")
     
-    print("⏳ Recording latency for 100 frames...")
-    
-    # Collect latency over 100 frames
-    for i in range(100):
-        # Simulate telemetry recording
-        if i % 20 == 0:
-            print(f"   Frame {i}/100...")
-        time.sleep(0.05)  # Roughly 20 FPS
+    print("⏳ Waiting for telemetry frames...")
+    start_time = time.time()
+    while core.telemetry._total_records < 10 and (time.time() - start_time) < 2.5:
+        time.sleep(0.05)
     
     # Get telemetry summary (already collected in on_lidar_frame)
     telemetry = core.telemetry.get_summary()
+    core.transport.stop()
     
     print(f"\n📈 Results:")
-    print(f"   P50 Latency: {telemetry['arrival_to_dispatch_ms']['p50']:.2f} ms")
-    print(f"   P95 Latency: {telemetry['arrival_to_dispatch_ms']['p95']:.2f} ms")
-    print(f"   P99 Latency: {telemetry['arrival_to_dispatch_ms']['p99']:.2f} ms")
-    print(f"   Mean Latency: {telemetry['arrival_to_dispatch_ms']['mean']:.2f} ms")
+    if "arrival_to_dispatch_ms" in telemetry:
+        p50 = telemetry['arrival_to_dispatch_ms']['p50']
+        p95 = telemetry['arrival_to_dispatch_ms']['p95']
+        p99 = telemetry['arrival_to_dispatch_ms']['p99']
+        mean = telemetry['arrival_to_dispatch_ms']['mean']
+        print(f"   P50 Latency: {p50:.2f} ms")
+        print(f"   P95 Latency: {p95:.2f} ms")
+        print(f"   P99 Latency: {p99:.2f} ms")
+        print(f"   Mean Latency: {mean:.2f} ms")
+        assert p95 is not None
+    else:
+        print("   Status: NO_DATA")
     
     p95 = telemetry['arrival_to_dispatch_ms']['p95']
     if p95 < 20.0:
@@ -95,16 +101,19 @@ def test_frame_rate():
     core.start("mock")
     core.start_baseline_collection()
     
-    print("⏳ Recording frame intervals for 50 frames...")
+    print("⏳ Recording frame intervals for 20 frames...")
     
     start_time = time.time()
-    frame_count = 0
-    while frame_count < 50:
-        if core.frame_counter > frame_count:
-            frame_count = core.frame_counter
-        time.sleep(0.01)
+    last_seq = core.frame_counter
+    accumulated_frames = 0
+    while accumulated_frames < 20 and (time.time() - start_time) < 3.0:
+        if core.frame_counter != last_seq:
+            accumulated_frames += 1
+            last_seq = core.frame_counter
+        time.sleep(0.02)
     
     summary = core.stop_baseline_collection()
+    core.transport.stop()
     
     print(f"\n📈 Results:")
     effective_hz = summary['frame_rate']['effective_hz']

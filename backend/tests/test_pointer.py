@@ -189,6 +189,113 @@ class TestPointerEngine(unittest.TestCase):
         self.assertFalse(self.engine.is_mouse_button_down)
         self.assertFalse(res_jump["is_button_down"])
 
+    def test_fresh_acquisition_snaps_without_smoothing_lag(self):
+        """Fresh track after RELEASED/STALE must snap immediately to calibrated coordinates."""
+        self.engine.config.smoothing_factor = 0.2
+        self.engine.pointer_filter.alpha = 0.2
+        t_corner = Track(id=1, x=-1.0, y=1.0, norm_x=0.05, norm_y=0.05, dwell_time_sec=0.1)
+        res = self.engine.process_tracks([t_corner], now=6000.0)
+        self.assertAlmostEqual(res["cursor_x"], round(0.05 * 1919), delta=1)
+        self.assertAlmostEqual(res["cursor_y"], round(0.05 * 1079), delta=1)
+
+    def test_stationary_dwell_click_auto_releases_and_does_not_repeat(self):
+        """Stationary dwell click presses LEFTDOWN, auto-releases LEFTUP after release_timeout_sec, and waits for movement."""
+        t0 = 7000.0
+        track = Track(id=1, x=0.0, y=0.0, norm_x=0.5, norm_y=0.5, dwell_time_sec=0.1)
+        self.engine.process_tracks([track], now=t0)
+        self.engine.process_tracks([track], now=t0 + 0.25)
+        self.assertTrue(self.engine.is_mouse_button_down)
+        self.assertEqual(self.engine.total_clicks, 1)
+
+        # Stay stationary past release_timeout_sec (0.3s)
+        res_rel = self.engine.process_tracks([track], now=t0 + 0.60)
+        self.assertFalse(res_rel["is_button_down"])
+        self.assertEqual(res_rel["interaction_state"], "HOVERING")
+
+        # Staying at the same spot should not trigger a second click
+        self.engine.process_tracks([track], now=t0 + 1.0)
+        self.assertEqual(self.engine.total_clicks, 1)
+
+        # Move to a new position (0.8, 0.8) and dwell again (PTR-01 verification)
+        track_moved = Track(id=1, x=0.5, y=0.5, norm_x=0.8, norm_y=0.8, dwell_time_sec=0.1)
+        self.engine.process_tracks([track_moved], now=t0 + 1.2)
+        res_second = self.engine.process_tracks([track_moved], now=t0 + 1.5)
+        self.assertTrue(res_second["is_button_down"])
+        self.assertEqual(self.engine.total_clicks, 2)
+
+    def test_continuous_fast_drag_does_not_drop_button(self):
+        """Continuous smooth drag with filter lag must not trigger jump-drop (PTR-02)."""
+        t0 = 8000.0
+        # Configure smoothing
+        self.engine.config.smoothing_factor = 0.2
+        self.engine.pointer_filter.alpha = 0.2
+        track = Track(id=1, x=0.0, y=0.0, norm_x=0.2, norm_y=0.2, dwell_time_sec=0.1)
+
+        # Start dwell and press
+        self.engine.process_tracks([track], now=t0)
+        self.engine.process_tracks([track], now=t0 + 0.25)
+        self.assertTrue(self.engine.is_mouse_button_down)
+
+        # Drag continuously across screen in ~10 frames (~100px per step raw)
+        for i in range(1, 10):
+            nx = 0.2 + i * 0.05
+            ny = 0.2 + i * 0.05
+            t_drag = Track(id=1, x=nx, y=ny, norm_x=nx, norm_y=ny, dwell_time_sec=0.1 + i * 0.05)
+            res = self.engine.process_tracks([t_drag], now=t0 + 0.25 + i * 0.02)
+            self.assertTrue(self.engine.is_mouse_button_down, f"Dropped button at frame {i}")
+            self.assertEqual(res["interaction_state"], "DRAGGING")
+
+    def test_watchdog_releases_button_on_stale_sensor(self):
+        """Background watchdog releases held mouse button when LiDAR frames stop arriving (SAF-01)."""
+        t0 = 9000.0
+        track = Track(id=1, x=0.0, y=0.0, norm_x=0.5, norm_y=0.5, dwell_time_sec=0.1)
+        self.engine.process_tracks([track], now=t0)
+        self.engine.process_tracks([track], now=t0 + 0.25)
+        self.assertTrue(self.engine.is_mouse_button_down)
+
+        # Sensor goes silent: no process_tracks call!
+        # Watchdog called after stale timeout
+        released = self.engine.check_watchdog(now=t0 + 1.0)
+        self.assertTrue(released)
+        self.assertFalse(self.engine.is_mouse_button_down)
+        self.assertEqual(self.engine.interaction_state, "STALE")
+
+    def test_disabled_pointer_clears_dwell_and_releases(self):
+        """Disabling pointer releases any held button and clears pending dwell."""
+        t0 = 9500.0
+        track = Track(id=1, x=0.0, y=0.0, norm_x=0.5, norm_y=0.5, dwell_time_sec=0.1)
+        self.engine.process_tracks([track], now=t0)
+        self.engine.process_tracks([track], now=t0 + 0.25)
+        self.assertTrue(self.engine.is_mouse_button_down)
+
+        # Disable pointer
+        self.engine.config.pointer_enabled = False
+        res = self.engine.process_tracks([track], now=t0 + 0.3)
+        self.assertFalse(self.engine.is_mouse_button_down)
+        self.assertFalse(res["is_button_down"])
+        self.assertEqual(res["interaction_state"], "RELEASED")
+        self.assertIsNone(self.engine.dwell_start_time)
+
+    def test_outputs_update_config_preserves_desktop_offsets_and_prediction(self):
+        """OutputDispatcher.update_config must not wipe desktop_offset_x/y or use_prediction."""
+        from backend.outputs import OutputDispatcher
+        from backend.config import OutputConfig
+
+        pe = PointerEngine(PointerConfig(
+            desktop_offset_x=1920,
+            desktop_offset_y=120,
+            use_prediction=True,
+            emergency_stop_active=True,
+        ))
+        disp = OutputDispatcher(OutputConfig(), pointer_engine=pe)
+        disp.update_config(OutputConfig(mouse_enabled=True, mouse_smoothing_factor=0.5))
+
+        self.assertEqual(pe.config.desktop_offset_x, 1920)
+        self.assertEqual(pe.config.desktop_offset_y, 120)
+        self.assertTrue(pe.config.use_prediction)
+        self.assertTrue(pe.config.emergency_stop_active)
+        self.assertTrue(pe.config.pointer_enabled)
+
 
 if __name__ == "__main__":
     unittest.main()

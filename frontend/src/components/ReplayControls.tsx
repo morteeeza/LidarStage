@@ -97,9 +97,9 @@ export const ReplayControls: React.FC<Props> = ({
               min={0}
               max={100}
               step={0.5}
-              value={rep.progress * 100}
+              value={Math.round(((rep.progress ?? (rep.total_frames ? rep.current_frame / rep.total_frames : 0)) * 100))}
               onChange={(e) =>
-                onSendCommand({ action: 'replay_seek', percent: parseFloat(e.target.value) })
+                onSendCommand({ action: 'replay_seek', percent: parseFloat(e.target.value) / 100 })
               }
               className="cad-slider"
             />

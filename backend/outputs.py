@@ -149,22 +149,24 @@ class OutputDispatcher:
             self._sync_screen_dimensions()
             self._init_transports()
 
-        self.pointer_engine.update_config(PointerConfig(
-            screen_width=self.screen_width,
-            screen_height=self.screen_height,
-            pointer_enabled=config.mouse_enabled,
-            click_enabled=config.mouse_click_on_dwell,
-            pointer_speed=config.mouse_pointer_speed,
-            smoothing_factor=config.mouse_smoothing_factor,
-            dwell_duration_sec=config.mouse_dwell_duration_sec,
-            edge_dead_zone_px=config.mouse_edge_dead_zone_px,
-            allow_edge_clicks=getattr(config, "allow_edge_clicks", False),
-            safe_test_mode=config.mouse_dry_run,
-            dry_run=config.mouse_dry_run,
-            max_jump_px=config.mouse_max_jump_px,
-            min_confidence=config.mouse_min_confidence,
-            stale_timeout_sec=config.stale_timeout_sec,
-        ))
+        # Update OutputConfig-owned fields in-place so display offsets,
+        # prediction flag, and emergency-stop state are preserved.
+        pcfg = self.pointer_engine.config
+        pcfg.screen_width = self.screen_width
+        pcfg.screen_height = self.screen_height
+        pcfg.pointer_enabled = config.mouse_enabled
+        pcfg.click_enabled = config.mouse_click_on_dwell
+        pcfg.pointer_speed = config.mouse_pointer_speed
+        pcfg.smoothing_factor = config.mouse_smoothing_factor
+        pcfg.dwell_duration_sec = config.mouse_dwell_duration_sec
+        pcfg.edge_dead_zone_px = config.mouse_edge_dead_zone_px
+        pcfg.allow_edge_clicks = getattr(config, "allow_edge_clicks", False)
+        pcfg.safe_test_mode = config.mouse_dry_run
+        pcfg.dry_run = config.mouse_dry_run
+        pcfg.max_jump_px = config.mouse_max_jump_px
+        pcfg.min_confidence = config.mouse_min_confidence
+        pcfg.stale_timeout_sec = config.stale_timeout_sec
+        self.pointer_engine.pointer_filter.alpha = max(0.01, min(1.0, pcfg.smoothing_factor))
 
     def _next_seq(self) -> int:
         self._udp_seq = (self._udp_seq + 1) & 0xFFFFFFFF
@@ -250,16 +252,18 @@ class OutputDispatcher:
             )
             offset += LSTP_TOUCH_STRUCT.size
 
-        inv_cw = 1.0 / max(1, self.canvas_width)
-        inv_ch = 1.0 / max(1, self.canvas_height)
+        inv_cw = 1.0 / max(1, self.canvas_width - 1)
+        inv_ch = 1.0 / max(1, self.canvas_height - 1)
         for ev in up_extras:
             tid = int(ev.get("track_id", 0))
-            nx = float(ev.get("norm_x", 0.5))
-            ny = float(ev.get("norm_y", 0.5))
+            nx = max(0.0, min(1.0, float(ev.get("norm_x", 0.5))))
+            ny = max(0.0, min(1.0, float(ev.get("norm_y", 0.5))))
             sx = int(round(nx * max(1, self.screen_width - 1)))
             sy = int(round(ny * max(1, self.screen_height - 1)))
             cx = self.touch_offset_x + sx
             cy = self.touch_offset_y + sy
+            cnx = max(0.0, min(1.0, (self.touch_offset_x + nx * max(1, self.screen_width - 1)) * inv_cw)) if self.sub_region_enabled else nx
+            cny = max(0.0, min(1.0, (self.touch_offset_y + ny * max(1, self.screen_height - 1)) * inv_ch)) if self.sub_region_enabled else ny
             LSTP_TOUCH_STRUCT.pack_into(
                 buf,
                 offset,
@@ -269,8 +273,8 @@ class OutputDispatcher:
                 3,  # UP
                 nx,
                 ny,
-                max(0.0, min(1.0, cx * inv_cw)),
-                max(0.0, min(1.0, cy * inv_ch)),
+                cnx,
+                cny,
                 float(ev.get("x", 0.0)),
                 float(ev.get("y", 0.0)),
                 float(ev.get("mm_x", nx * self.disp_w_mm)),
@@ -291,27 +295,35 @@ class OutputDispatcher:
         return bytes(buf)
 
     def _build_touch_record_from_track(self, t: Any) -> Dict[str, Any]:
-        norm_x = round(float(t.norm_x), 4)
-        norm_y = round(float(t.norm_y), 4)
-        mm_x = round(float(getattr(t, "mm_x", norm_x * self.disp_w_mm)), 1)
-        mm_y = round(float(getattr(t, "mm_y", norm_y * self.disp_h_mm)), 1)
-        scr_x = int(round(norm_x * max(1, self.screen_width - 1)))
-        scr_y = int(round(norm_y * max(1, self.screen_height - 1)))
+        raw_nx = max(0.0, min(1.0, float(t.norm_x)))
+        raw_ny = max(0.0, min(1.0, float(t.norm_y)))
+        norm_x = round(raw_nx, 5)
+        norm_y = round(raw_ny, 5)
+        mm_x = round(float(getattr(t, "mm_x", raw_nx * self.disp_w_mm)), 1)
+        mm_y = round(float(getattr(t, "mm_y", raw_ny * self.disp_h_mm)), 1)
+        scr_x = int(round(raw_nx * max(1, self.screen_width - 1)))
+        scr_y = int(round(raw_ny * max(1, self.screen_height - 1)))
         canvas_x = self.touch_offset_x + scr_x
         canvas_y = self.touch_offset_y + scr_y
-        canvas_norm_x = round(canvas_x / max(1, self.canvas_width - 1), 4)
-        canvas_norm_y = round(canvas_y / max(1, self.canvas_height - 1), 4)
-        st_x = round(float(t.x), 3)
-        st_y = round(float(t.y), 3)
+        if self.sub_region_enabled:
+            cnx_f = (self.touch_offset_x + raw_nx * max(1, self.screen_width - 1)) / max(1, self.canvas_width - 1)
+            cny_f = (self.touch_offset_y + raw_ny * max(1, self.screen_height - 1)) / max(1, self.canvas_height - 1)
+            canvas_norm_x = round(max(0.0, min(1.0, cnx_f)), 5)
+            canvas_norm_y = round(max(0.0, min(1.0, cny_f)), 5)
+        else:
+            canvas_norm_x = norm_x
+            canvas_norm_y = norm_y
+        st_x = round(float(t.x), 4)
+        st_y = round(float(t.y), 4)
         return {
             "id": int(t.id),
             "logical_id": int(getattr(t, "logical_id", t.id)),
             "norm_x": norm_x,
             "norm_y": norm_y,
-            "pred_norm_x": round(float(getattr(t, "pred_norm_x", norm_x)), 4),
-            "pred_norm_y": round(float(getattr(t, "pred_norm_y", norm_y)), 4),
-            "pred_x": round(float(getattr(t, "pred_x", st_x)), 3),
-            "pred_y": round(float(getattr(t, "pred_y", st_y)), 3),
+            "pred_norm_x": round(max(0.0, min(1.0, float(getattr(t, "pred_norm_x", norm_x)))), 5),
+            "pred_norm_y": round(max(0.0, min(1.0, float(getattr(t, "pred_norm_y", norm_y)))), 5),
+            "pred_x": round(float(getattr(t, "pred_x", st_x)), 4),
+            "pred_y": round(float(getattr(t, "pred_y", st_y)), 4),
             "mm_x": mm_x,
             "mm_y": mm_y,
             "screen_x": scr_x,
@@ -333,7 +345,7 @@ class OutputDispatcher:
             "state": str(t.state),
         }
 
-    def dispatch_frame(self, tracks: List[Track], events: List[dict], diagnostics: dict):
+    def dispatch_frame(self, tracks: List[Track], events: List[dict], diagnostics: dict, is_calibrating: bool = False):
         """Dispatches unified UDP frame when interpolated/native TX loop is inactive."""
         now = time.time()
 
@@ -347,8 +359,7 @@ class OutputDispatcher:
             if udp_enabled and udp_sock and (now - self.last_interpolated_dispatch_time > 0.2):
                 try:
                     clean_touches = [self._build_touch_record_from_track(t) for t in tracks]
-                    active_touches = [t for t in clean_touches if t["state"] in ("CONFIRMING", "ACTIVE", "PREDICTED")]
-                    emit_list = active_touches if active_touches else clean_touches
+                    emit_list = [t for t in clean_touches if t["state"] in ("CONFIRMING", "ACTIVE", "PREDICTED")]
                     if udp_fmt in ("BINARY", "LSTP"):
                         raw_bytes = self._pack_lstp_binary(
                             emit_list,
@@ -382,8 +393,13 @@ class OutputDispatcher:
                 except Exception as e:
                     self.last_udp_error = str(e)
 
-        self.pointer_engine.process_tracks(tracks, now=now)
-        self.mouse_moves_count = self.pointer_engine.total_moves
+        if not is_calibrating and self.config.mouse_enabled:
+            pointer_tracks = [
+                t for t in tracks
+                if getattr(t, "state", "ACTIVE") in ("CONFIRMING", "ACTIVE", "PREDICTED")
+            ]
+            self.pointer_engine.process_tracks(pointer_tracks, now=now)
+            self.mouse_moves_count = self.pointer_engine.total_moves
 
     def send_test_udp(self) -> bool:
         try:
@@ -469,18 +485,26 @@ class OutputDispatcher:
                     if isinstance(t, dict):
                         t_state = t.get("state", "ACTIVE")
                         if t_state in ("CONFIRMING", "ACTIVE", "PREDICTED"):
-                            norm_x = round(float(t.get("norm_x", 0.0)), 4)
-                            norm_y = round(float(t.get("norm_y", 0.0)), 4)
-                            st_x = round(float(t.get("x", 0.0)), 3)
-                            st_y = round(float(t.get("y", 0.0)), 3)
-                            mm_x = round(float(t.get("mm_x", norm_x * self.disp_w_mm)), 1)
-                            mm_y = round(float(t.get("mm_y", norm_y * self.disp_h_mm)), 1)
-                            scr_x = int(round(norm_x * max(1, self.screen_width - 1)))
-                            scr_y = int(round(norm_y * max(1, self.screen_height - 1)))
+                            raw_nx = max(0.0, min(1.0, float(t.get("norm_x", 0.0))))
+                            raw_ny = max(0.0, min(1.0, float(t.get("norm_y", 0.0))))
+                            norm_x = round(raw_nx, 5)
+                            norm_y = round(raw_ny, 5)
+                            st_x = round(float(t.get("x", 0.0)), 4)
+                            st_y = round(float(t.get("y", 0.0)), 4)
+                            mm_x = round(float(t.get("mm_x", raw_nx * self.disp_w_mm)), 1)
+                            mm_y = round(float(t.get("mm_y", raw_ny * self.disp_h_mm)), 1)
+                            scr_x = int(round(raw_nx * max(1, self.screen_width - 1)))
+                            scr_y = int(round(raw_ny * max(1, self.screen_height - 1)))
                             canvas_x = self.touch_offset_x + scr_x
                             canvas_y = self.touch_offset_y + scr_y
-                            canvas_norm_x = round(canvas_x / max(1, self.canvas_width - 1), 4)
-                            canvas_norm_y = round(canvas_y / max(1, self.canvas_height - 1), 4)
+                            if self.sub_region_enabled:
+                                cnx_f = (self.touch_offset_x + raw_nx * max(1, self.screen_width - 1)) / max(1, self.canvas_width - 1)
+                                cny_f = (self.touch_offset_y + raw_ny * max(1, self.screen_height - 1)) / max(1, self.canvas_height - 1)
+                                canvas_norm_x = round(max(0.0, min(1.0, cnx_f)), 5)
+                                canvas_norm_y = round(max(0.0, min(1.0, cny_f)), 5)
+                            else:
+                                canvas_norm_x = norm_x
+                                canvas_norm_y = norm_y
                             active_touches.append({
                                 "id": int(t.get("id", 0)),
                                 "logical_id": int(t.get("logical_id", max(1, int(t.get("id", 1))))),

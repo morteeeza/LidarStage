@@ -42,7 +42,7 @@ class OneEuroFilter1D:
         a_d = self._alpha(self.d_cutoff, dt)
         edx = a_d * dx + (1.0 - a_d) * self.dx_prev
         self.dx_prev = edx
-        cutoff = self.min_cutoff + self.beta * abs(edx)
+        cutoff = self.min_cutoff + (self.beta * 100.0) * abs(edx)
         a_x = self._alpha(cutoff, dt)
         out = a_x * x + (1.0 - a_x) * self.x_prev
         self.x_prev = out

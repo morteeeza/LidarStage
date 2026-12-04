@@ -272,8 +272,8 @@ class StagePipeline:
                 r = max(0.001, self.cal.circle_radius)
                 u = (stage_x - (self.cal.circle_center_x - r)) / (2.0 * r)
                 v = ((self.cal.circle_center_y + r) - stage_y) / (2.0 * r)
-        nx = 0.0 if u < 0.0 else (1.0 if u > 1.0 else float(u))
-        ny = 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+        nx = -0.25 if u < -0.25 else (1.25 if u > 1.25 else float(u))
+        ny = -0.25 if v < -0.25 else (1.25 if v > 1.25 else float(v))
         return nx, ny
 
     def process_frame(
@@ -452,8 +452,8 @@ class StagePipeline:
                     norm_x = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
                     norm_y = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
                     if manual_apply is not None or has_cal_offset:
-                        pre_manual_norm_x = 0.0 if pre_u < 0.0 else (1.0 if pre_u > 1.0 else pre_u)
-                        pre_manual_norm_y = 0.0 if pre_v < 0.0 else (1.0 if pre_v > 1.0 else pre_v)
+                        pre_manual_norm_x = -0.25 if pre_u < -0.25 else (1.25 if pre_u > 1.25 else pre_u)
+                        pre_manual_norm_y = -0.25 if pre_v < -0.25 else (1.25 if pre_v > 1.25 else pre_v)
                     else:
                         pre_manual_norm_x = norm_x
                         pre_manual_norm_y = norm_y
@@ -478,8 +478,8 @@ class StagePipeline:
                 norm_x = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
                 norm_y = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
                 if manual_apply is not None or has_cal_offset:
-                    pre_manual_norm_x = 0.0 if pre_u < 0.0 else (1.0 if pre_u > 1.0 else pre_u)
-                    pre_manual_norm_y = 0.0 if pre_v < 0.0 else (1.0 if pre_v > 1.0 else pre_v)
+                    pre_manual_norm_x = -0.25 if pre_u < -0.25 else (1.25 if pre_u > 1.25 else pre_u)
+                    pre_manual_norm_y = -0.25 if pre_v < -0.25 else (1.25 if pre_v > 1.25 else pre_v)
                 else:
                     pre_manual_norm_x = norm_x
                     pre_manual_norm_y = norm_y

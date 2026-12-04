@@ -250,8 +250,7 @@ class LidarStageCore:
         try:
             disp = self.config.display
             tw, th = disp.get_effective_touch_res()
-            self.pointer_engine.config.screen_width = tw
-            self.pointer_engine.config.screen_height = th
+            sub_enabled = bool(getattr(disp, "sub_region_enabled", False))
 
             # Enumerate monitors to locate target monitor desktop coordinates
             monitors = enumerate_monitors()
@@ -261,11 +260,31 @@ class LidarStageCore:
                 target_mon = monitors[0]
 
             if target_mon:
-                sub_off_x = getattr(disp, "touch_offset_x", 0) if getattr(disp, "sub_region_enabled", False) else 0
-                sub_off_y = getattr(disp, "touch_offset_y", 0) if getattr(disp, "sub_region_enabled", False) else 0
-                self.pointer_engine.config.desktop_offset_x = target_mon.left + sub_off_x
-                self.pointer_engine.config.desktop_offset_y = target_mon.top + sub_off_y
+                if not sub_enabled:
+                    # Map full calibrated [0..1] directly to the target Windows monitor's physical pixels
+                    self.pointer_engine.config.screen_width = max(1, int(target_mon.width))
+                    self.pointer_engine.config.screen_height = max(1, int(target_mon.height))
+                    self.pointer_engine.config.desktop_offset_x = int(target_mon.left)
+                    self.pointer_engine.config.desktop_offset_y = int(target_mon.top)
+                else:
+                    sub_off_x = int(getattr(disp, "touch_offset_x", 0))
+                    sub_off_y = int(getattr(disp, "touch_offset_y", 0))
+                    cw = int(getattr(disp, "canvas_width", 0))
+                    ch = int(getattr(disp, "canvas_height", 0))
+                    if cw > 0 and ch > 0 and (cw != target_mon.width or ch != target_mon.height):
+                        sx = target_mon.width / float(cw)
+                        sy = target_mon.height / float(ch)
+                        tw = max(1, int(round(tw * sx)))
+                        th = max(1, int(round(th * sy)))
+                        sub_off_x = int(round(sub_off_x * sx))
+                        sub_off_y = int(round(sub_off_y * sy))
+                    self.pointer_engine.config.screen_width = max(1, int(tw))
+                    self.pointer_engine.config.screen_height = max(1, int(th))
+                    self.pointer_engine.config.desktop_offset_x = int(target_mon.left) + sub_off_x
+                    self.pointer_engine.config.desktop_offset_y = int(target_mon.top) + sub_off_y
             else:
+                self.pointer_engine.config.screen_width = max(1, int(tw))
+                self.pointer_engine.config.screen_height = max(1, int(th))
                 self.pointer_engine.config.desktop_offset_x = 0
                 self.pointer_engine.config.desktop_offset_y = 0
         except Exception as e:
@@ -284,6 +303,9 @@ class LidarStageCore:
         self.set_source(source)
 
     def set_source(self, source: str, file_path: str = ""):
+        self.pointer_engine.release_all()
+        self.interpolator.reset()
+        self.tracker.reset()
         self.transport.stop()
         self.replay.stop()
         if self.native_engine is not None:
@@ -562,7 +584,7 @@ class LidarStageCore:
 
         # 4. Output Dispatch (Single High-Speed UDP + Optional Pointer)
         diag_dict = self.framer.diagnostics.to_dict()
-        self.outputs.dispatch_frame(tracks, events, diag_dict)
+        self.outputs.dispatch_frame(tracks, events, diag_dict, is_calibrating=is_cal)
         t_dispatch = time.perf_counter()
 
         # Calculate Latency & FPS
@@ -848,6 +870,8 @@ class LidarStageCore:
                     norm_y=t["norm_y"],
                     pre_manual_norm_x=t["pre_manual_norm_x"],
                     pre_manual_norm_y=t["pre_manual_norm_y"],
+                    pred_norm_x=t.get("pred_norm_x", t["norm_x"]),
+                    pred_norm_y=t.get("pred_norm_y", t["norm_y"]),
                     mm_x=t["mm_x"],
                     mm_y=t["mm_y"],
                     vx=t["vx"],
@@ -862,7 +886,7 @@ class LidarStageCore:
                     pointer_tracks.append(tr_obj)
         if not is_cal:
             self._handle_calibration_and_manual_grid(False, [], py_tracks_for_helper, None, 0)
-        if self.config.outputs.mouse_enabled:
+        if self.config.outputs.mouse_enabled and not is_cal:
             self.outputs.pointer_engine.process_tracks(pointer_tracks, now=now)
             self.outputs.mouse_moves_count = self.outputs.pointer_engine.total_moves
 
@@ -1118,13 +1142,15 @@ class LidarStageCore:
                 tid = trk.get("id")
                 if tid in interpolated:
                     vals = interpolated[tid]
+                    nx = max(0.0, min(1.0, float(vals[2])))
+                    ny = max(0.0, min(1.0, float(vals[3])))
                     t_copy = dict(trk)
-                    t_copy["x"] = round(vals[0], 3)
-                    t_copy["y"] = round(vals[1], 3)
-                    t_copy["norm_x"] = round(vals[2], 4)
-                    t_copy["norm_y"] = round(vals[3], 4)
-                    t_copy["mm_x"] = round(vals[2] * disp_w, 1)
-                    t_copy["mm_y"] = round(vals[3] * disp_h, 1)
+                    t_copy["x"] = round(vals[0], 4)
+                    t_copy["y"] = round(vals[1], 4)
+                    t_copy["norm_x"] = round(nx, 5)
+                    t_copy["norm_y"] = round(ny, 5)
+                    t_copy["mm_x"] = round(nx * disp_w, 1)
+                    t_copy["mm_y"] = round(ny * disp_h, 1)
                     updated_tracks.append(t_copy)
                 else:
                     updated_tracks.append(trk)
@@ -1136,11 +1162,13 @@ class LidarStageCore:
                     tid = tch.get("id")
                     if tid in interpolated:
                         vals = interpolated[tid]
+                        nx = max(0.0, min(1.0, float(vals[2])))
+                        ny = max(0.0, min(1.0, float(vals[3])))
                         tch_copy = dict(tch)
-                        tch_copy["norm_x"] = round(vals[2], 4)
-                        tch_copy["norm_y"] = round(vals[3], 4)
-                        tch_copy["mm_x"] = round(vals[2] * disp_w, 1)
-                        tch_copy["mm_y"] = round(vals[3] * disp_h, 1)
+                        tch_copy["norm_x"] = round(nx, 5)
+                        tch_copy["norm_y"] = round(ny, 5)
+                        tch_copy["mm_x"] = round(nx * disp_w, 1)
+                        tch_copy["mm_y"] = round(ny * disp_h, 1)
                         updated_touches.append(tch_copy)
                     else:
                         updated_touches.append(tch)
@@ -1474,6 +1502,7 @@ class LidarStageCore:
 
         elif action == "cal_cancel":
             self.pointer_engine.release_all()
+            self._sync_pointer_to_display()
             self.hand_tracker.reset()
             self.tracker.reset()
             with self._calib_lock:
@@ -1544,6 +1573,7 @@ class LidarStageCore:
             )
 
             self.pointer_engine.release_all()
+            self._sync_pointer_to_display()
             self.hand_tracker.reset()
             self.tracker.reset()
             self.interpolator.reset()
@@ -1972,6 +2002,9 @@ class LidarStageCore:
                 self.config.outputs.stale_timeout_sec = cfg.stale_timeout_sec
 
             self.outputs.update_config(self.config.outputs, display_config=self.config.display)
+            self._sync_pointer_to_display()
+            if not cfg.pointer_enabled:
+                self.pointer_engine.release_all()
 
             save_config(self.config, self.config_path)
 
@@ -2044,11 +2077,15 @@ class LidarStageCore:
 
         elif action == "replay_load":
             fn = cmd.get("filename", "")
-            path = os.path.join("recordings", fn) if not os.path.isabs(fn) else fn
+            safe_fn = os.path.basename(fn)
+            rec_dir = os.path.join(os.path.dirname(os.path.abspath(self.config_path)), "recordings")
+            path = os.path.join(rec_dir, safe_fn)
             ok = self.replay.load_recording(path)
-            return {"status": "ok" if ok else "error", "filename": fn}
+            return {"status": "ok" if ok else "error", "filename": safe_fn}
 
         elif action == "replay_play":
+            if not getattr(self.replay, "frames", None):
+                return {"status": "error", "error": "No recording file loaded. Select or load a recording first."}
             self.set_source("replay")
             self.replay.play()
             return {"status": "ok"}
@@ -2066,9 +2103,11 @@ class LidarStageCore:
             return {"status": "ok"}
 
         elif action == "replay_seek":
-            pct = float(cmd.get("percent", 0.0))
+            raw_val = float(cmd.get("percent", 0.0))
+            pct = raw_val / 100.0 if raw_val > 1.0 else raw_val
+            pct = max(0.0, min(1.0, pct))
             self.replay.seek_percent(pct)
-            return {"status": "ok"}
+            return {"status": "ok", "current_frame": self.replay.current_index}
 
         elif action == "replay_speed":
             speed = float(cmd.get("speed", 1.0))
@@ -2080,9 +2119,10 @@ class LidarStageCore:
 
         elif action == "export_telemetry":
             fn = cmd.get("filename", f"telemetry_{int(time.time())}.json")
-            rec_dir = os.path.join(os.path.dirname(self.config_path), "recordings")
+            safe_fn = os.path.basename(fn)
+            rec_dir = os.path.join(os.path.dirname(os.path.abspath(self.config_path)), "recordings")
             os.makedirs(rec_dir, exist_ok=True)
-            path = os.path.join(rec_dir, fn) if not os.path.isabs(fn) else fn
+            path = os.path.join(rec_dir, safe_fn)
             ok = self.telemetry.export_json(path)
             return {"status": "ok" if ok else "error", "path": path}
 
@@ -2222,7 +2262,7 @@ class WebSocketClientHandler:
 
 
 class LidarStageServer:
-    def __init__(self, core: LidarStageCore, host: str = "0.0.0.0", port: int = 8080, static_dir: str = "frontend/dist"):
+    def __init__(self, core: LidarStageCore, host: str = "127.0.0.1", port: int = 8080, static_dir: str = "frontend/dist"):
         self.core = core
         self.core.port = port
         self.host = host
@@ -2347,20 +2387,25 @@ class LidarStageServer:
         ui_tick = 0
         while True:
             try:
+                self.core.pointer_engine.check_watchdog()
                 if self.core._native_serial_active:
-                    await asyncio.sleep(0.04)  # 25 Hz light UI/calibration poll
+                    mouse_active = bool(self.core.config.outputs.mouse_enabled)
+                    await asyncio.sleep(0.016 if mouse_active else 0.04)
+                    ui_tick += 1
                     need_poll = bool(
                         self.clients
                         or self.core.calibration_session.is_active
                         or self.core.background_model.is_capturing
                         or self.core.recorder.is_recording
-                        or self.core.config.outputs.mouse_enabled
+                        or mouse_active
                         or getattr(self.core.manual_grid_session, "is_active", False)
                     )
                     if not need_poll:
                         continue
                     state = self.core.poll_native_state()
-                    if state and self.clients:
+                    # At 60Hz mouse polling, throttle UI WebSocket broadcast to ~25-30Hz
+                    should_broadcast = (not mouse_active) or (ui_tick % 2 == 0)
+                    if state and self.clients and should_broadcast:
                         msg = json.dumps(state)
                         await self._async_broadcast(msg)
                 else:
@@ -2443,6 +2488,10 @@ class LidarStageServer:
         return t
 
     def stop(self):
+        try:
+            self.core.pointer_engine.release_all()
+        except Exception:
+            pass
         if hasattr(self, "_broadcast_task") and self._broadcast_task and not self._broadcast_task.done():
             self.loop.call_soon_threadsafe(self._broadcast_task.cancel)
         try:

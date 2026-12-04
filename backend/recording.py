@@ -159,20 +159,33 @@ class ReplayEngine:
                     is_valid=p.get("d", 0) > 0
                 ))
 
+            t_start = time.perf_counter()
             self.on_frame(pts, speed_hz)
             self.current_index += 1
 
-            # Dynamic delay between frames based on scan frequency and playback speed
-            target_delay = (1.0 / max(1.0, speed_hz)) / self.speed_multiplier
-            time.sleep(target_delay)
+            # Dynamic delay between frames based on recorded timestamps or scan frequency
+            if self.current_index < len(self.frames) and "t" in self.frames[self.current_index] and "t" in frame_data:
+                dt_rec = float(self.frames[self.current_index]["t"]) - float(frame_data["t"])
+                target_delay = (dt_rec / self.speed_multiplier) if 0.0005 <= dt_rec <= 5.0 else ((1.0 / max(1.0, speed_hz)) / self.speed_multiplier)
+            else:
+                target_delay = (1.0 / max(1.0, speed_hz)) / self.speed_multiplier
+
+            # Subtract callback processing duration to prevent timing drift
+            elapsed = time.perf_counter() - t_start
+            sleep_time = max(0.0005, target_delay - elapsed)
+            time.sleep(sleep_time)
 
     def get_state(self) -> dict:
         total = len(self.frames)
         pct = (self.current_index / total) if total > 0 else 0.0
+        is_loaded = total > 0 and bool(self.loaded_filename)
         return {
-            "loaded_file": self.loaded_filename,
+            "is_loaded": is_loaded,
+            "filename": self.loaded_filename or "",
+            "loaded_file": self.loaded_filename or "",
             "total_frames": total,
             "current_frame": self.current_index,
+            "progress": round(pct, 4),
             "progress_percent": round(pct * 100, 1),
             "is_playing": self.is_playing,
             "is_paused": self.is_paused,

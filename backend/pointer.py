@@ -81,12 +81,14 @@ class PointerEventLog:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "time": round(self.time, 3),
+            "timestamp": round(self.time, 3),
             "target_id": self.target_id,
             "state": self.state,
             "screen_x": self.screen_x,
             "screen_y": self.screen_y,
             "event_type": self.event_type,
             "reason": self.reason,
+            "detail": self.reason,
         }
 
 
@@ -124,17 +126,23 @@ class PointerEngine:
         self.total_clicks: int = 0
         self.total_double_clicks: int = 0
         self.total_drags: int = 0
+        self.total_suppressed: int = 0
+        self.dry_run_moves: int = 0
+        self.emergency_reason: str = ""
+        self._dwell_completed_at_anchor: bool = False
         self.event_logs: List[PointerEventLog] = []
 
     def update_config(self, config: PointerConfig):
         self.config = config
         self.pointer_filter = DEMAFilter(alpha=self.config.smoothing_factor)
+        self.pointer_filter.update(self.current_screen_x, self.current_screen_y)
 
     def emergency_stop(self, reason: str = "Operator Emergency Stop"):
         """Instantly releases any held mouse button, freezes cursor, and locks pointer engine."""
         self.config.emergency_stop_active = True
         self.config.pointer_enabled = False
         self.config.click_enabled = False
+        self.emergency_reason = reason
 
         if self.is_mouse_button_down:
             self._dispatch_os_mouse_button(False)
@@ -143,6 +151,7 @@ class PointerEngine:
         self.prev_raw_x = None
         self.prev_raw_y = None
         self.dwell_start_time = None
+        self._dwell_completed_at_anchor = False
         self.active_track_id = None
         self.interaction_state = "BLOCKED"
         self._log_event("EMERGENCY_STOP", reason)
@@ -150,6 +159,7 @@ class PointerEngine:
     def reset_emergency_stop(self):
         """Clears the emergency stop latch (pointer remains disabled until explicitly turned on)."""
         self.config.emergency_stop_active = False
+        self.emergency_reason = ""
         self.interaction_state = "RELEASED"
         self._log_event("EMERGENCY_RESET", "Emergency stop reset by operator")
 
@@ -172,10 +182,11 @@ class PointerEngine:
 
     def _dispatch_os_cursor_pos(self, x: int, y: int):
         if self._is_dry_run():
+            self.dry_run_moves += 1
             return
         try:
-            target_x = x + self.config.desktop_offset_x
-            target_y = y + self.config.desktop_offset_y
+            target_x = int(round(x + self.config.desktop_offset_x))
+            target_y = int(round(y + self.config.desktop_offset_y))
             ctypes.windll.user32.SetCursorPos(target_x, target_y)
         except Exception as e:
             print(f"[Pointer] SetCursorPos error: {e}")
@@ -235,6 +246,30 @@ class PointerEngine:
             self.interaction_state = "BLOCKED"
             return self.get_state_dict()
 
+        # Check Disabled Pointer
+        if not self.config.pointer_enabled:
+            if self.is_mouse_button_down:
+                self._dispatch_os_mouse_button(False)
+                self.is_mouse_button_down = False
+            self.dwell_start_time = None
+            self._dwell_completed_at_anchor = False
+            self.interaction_state = "RELEASED"
+            self.active_track_id = None
+            self.prev_raw_x = None
+            self.prev_raw_y = None
+            return self.get_state_dict()
+
+        # Filter out tracks below minimum confidence
+        min_conf = float(getattr(self.config, "min_confidence", 0.0))
+        if tracks and min_conf > 0.0:
+            confident_tracks = [trk for trk in tracks if getattr(trk, "confidence", 1.0) >= min_conf]
+            if not confident_tracks:
+                if self.config.pointer_enabled:
+                    self.total_suppressed += 1
+                tracks = []
+            else:
+                tracks = confident_tracks
+
         # Check Stale Data Timeout
         if not tracks:
             if t - self.last_valid_tracking_time > self.config.stale_timeout_sec:
@@ -244,6 +279,7 @@ class PointerEngine:
                     self._log_event("RELEASE", "Stale tracking timeout - released button")
                 self.interaction_state = "STALE"
                 self.dwell_start_time = None
+                self._dwell_completed_at_anchor = False
                 self.active_track_id = None
                 self.prev_raw_x = None
                 self.prev_raw_y = None
@@ -260,6 +296,8 @@ class PointerEngine:
                 if self.is_mouse_button_down:
                     self._dispatch_os_mouse_button(False)
                     self.is_mouse_button_down = False
+                if self.config.pointer_enabled:
+                    self.total_suppressed += 1
                 self._log_event("BLOCKED", "Multiple ambiguous targets detected")
                 return self.get_state_dict()
 
@@ -294,13 +332,22 @@ class PointerEngine:
         # Calculate raw screen coordinates
         raw_x, raw_y = self._map_norm_to_screen(target_norm_x, target_norm_y)
 
+        # Snap filter on fresh acquisition (after RELEASED / STALE / reset) so cursor
+        # immediately starts at the exact calibrated coordinate instead of sliding from center.
+        is_fresh_acquisition = (
+            self.interaction_state in ("RELEASED", "STALE")
+            or self.prev_raw_x is None
+            or self.prev_raw_y is None
+        )
+
         # Race Condition Protection 1: Target Track Switch
-        if track_switched:
-            if self.is_mouse_button_down:
+        if track_switched or is_fresh_acquisition:
+            if track_switched and self.is_mouse_button_down:
                 self._dispatch_os_mouse_button(False)
                 self.is_mouse_button_down = False
                 self._log_event("SWITCH_RELEASE", f"Target switched to Track {target_track.id} - released button")
             self.dwell_start_time = None
+            self._dwell_completed_at_anchor = False
             self.dwell_anchor_x = int(round(raw_x))
             self.dwell_anchor_y = int(round(raw_y))
             self.current_screen_x = raw_x
@@ -313,13 +360,16 @@ class PointerEngine:
         # Race Condition Protection 2: Discontinuous Position Jump
         # (suppressed if target is in temporary PREDICTED / LOST state to prevent false button drop)
         max_jump = float(getattr(self.config, "max_jump_px", 600.0))
-        jump_dist = math.hypot(raw_x - self.current_screen_x, raw_y - self.current_screen_y)
+        ref_x = self.prev_raw_x if self.prev_raw_x is not None else self.current_screen_x
+        ref_y = self.prev_raw_y if self.prev_raw_y is not None else self.current_screen_y
+        jump_dist = math.hypot(raw_x - ref_x, raw_y - ref_y)
         if jump_dist > max_jump and self.interaction_state not in ("HOVERING", "RELEASED", "STALE") and not is_temporarily_missing:
             if self.is_mouse_button_down:
                 self._dispatch_os_mouse_button(False)
                 self.is_mouse_button_down = False
                 self._log_event("JUMP_RELEASE", f"Position jump of {int(jump_dist)}px detected (limit {int(max_jump)}px) - released button")
             self.dwell_start_time = None
+            self._dwell_completed_at_anchor = False
             self.current_screen_x = raw_x
             self.current_screen_y = raw_y
             self.prev_raw_x = raw_x
@@ -371,8 +421,19 @@ class PointerEngine:
 
         # Gesture Detection: Dwell Click & Drag
         if self.config.click_enabled and not in_dead_zone:
-            # Initialize Dwell Anchor
-            if self.dwell_start_time is None:
+            # If dwell was completed at anchor and button is released, monitor for movement beyond tolerance
+            if self._dwell_completed_at_anchor and not self.is_mouse_button_down:
+                dist_from_anchor = math.hypot(cur_x - self.dwell_anchor_x, cur_y - self.dwell_anchor_y)
+                if dist_from_anchor > self.config.movement_tolerance_px:
+                    # User moved away from finished dwell point: start fresh dwell cycle
+                    self._dwell_completed_at_anchor = False
+                    self.dwell_start_time = t
+                    self.dwell_anchor_x = cur_x
+                    self.dwell_anchor_y = cur_y
+                    self.interaction_state = "HOVERING"
+                else:
+                    self.interaction_state = "HOVERING"
+            elif self.dwell_start_time is None:
                 self.dwell_start_time = t
                 self.dwell_anchor_x = cur_x
                 self.dwell_anchor_y = cur_y
@@ -381,28 +442,43 @@ class PointerEngine:
                 dist_from_anchor = math.hypot(cur_x - self.dwell_anchor_x, cur_y - self.dwell_anchor_y)
 
                 if dist_from_anchor <= self.config.movement_tolerance_px:
-                    dwell_elapsed = t - self.dwell_start_time
-                    if dwell_elapsed >= self.config.dwell_duration_sec:
-                        # Dwell trigger!
-                        if not self.is_mouse_button_down:
-                            self.interaction_state = "PRESSED"
-                            self.is_mouse_button_down = True
-                            self.press_start_time = t
-                            self._dispatch_os_mouse_button(True)
-
-                            # Check double-click
-                            if t - self.last_click_time <= self.config.double_click_interval_sec:
-                                self.total_double_clicks += 1
-                                self._log_event("DOUBLE_CLICK", f"Dwell double click at ({cur_x}, {cur_y})")
-                            else:
-                                self.total_clicks += 1
-                                self._log_event("CLICK_DOWN", f"Dwell click pressed at ({cur_x}, {cur_y})")
-
-                            self.last_click_time = t
-                        else:
-                            self.interaction_state = "PRESSED"
+                    if self._dwell_completed_at_anchor and not self.is_mouse_button_down:
+                        self.interaction_state = "HOVERING"
                     else:
-                        self.interaction_state = "CANDIDATE"
+                        dwell_elapsed = t - self.dwell_start_time
+                        if dwell_elapsed >= self.config.dwell_duration_sec:
+                            # Dwell trigger!
+                            if not self.is_mouse_button_down:
+                                self.interaction_state = "PRESSED"
+                                self.is_mouse_button_down = True
+                                self.press_start_time = t
+                                self._dispatch_os_mouse_button(True)
+
+                                # Check double-click
+                                if t - self.last_click_time <= self.config.double_click_interval_sec:
+                                    self.total_double_clicks += 1
+                                    self._log_event("DOUBLE_CLICK", f"Dwell double click at ({cur_x}, {cur_y})")
+                                else:
+                                    self.total_clicks += 1
+                                    self._log_event("CLICK_DOWN", f"Dwell click pressed at ({cur_x}, {cur_y})")
+
+                                self.last_click_time = t
+                            else:
+                                # Auto-release stationary click after release_timeout_sec so Windows receives Click Up
+                                release_timeout = max(0.05, float(getattr(self.config, "release_timeout_sec", 0.3)))
+                                if (self.interaction_state == "PRESSED"
+                                        and self.press_start_time is not None
+                                        and (t - self.press_start_time) >= release_timeout):
+                                    self._dispatch_os_mouse_button(False)
+                                    self.is_mouse_button_down = False
+                                    self.interaction_state = "HOVERING"
+                                    self.dwell_start_time = None
+                                    self._dwell_completed_at_anchor = True
+                                    self._log_event("CLICK_UP", f"Dwell click released at ({cur_x}, {cur_y})")
+                                else:
+                                    self.interaction_state = "PRESSED"
+                        else:
+                            self.interaction_state = "CANDIDATE"
                 else:
                     # Movement exceeded anchor tolerance
                     if self.is_mouse_button_down:
@@ -414,6 +490,7 @@ class PointerEngine:
                             self.interaction_state = "PRESSED"
                     else:
                         # Reset dwell anchor to current position
+                        self._dwell_completed_at_anchor = False
                         self.dwell_start_time = t
                         self.dwell_anchor_x = cur_x
                         self.dwell_anchor_y = cur_y
@@ -427,9 +504,12 @@ class PointerEngine:
                 self._log_event("RELEASE", "Released button due to click disable or dead-zone")
             elif in_dead_zone:
                 self.interaction_state = "BLOCKED"
+                if self.config.pointer_enabled and self.config.click_enabled:
+                    self.total_suppressed += 1
             else:
                 self.interaction_state = "HOVERING"
             self.dwell_start_time = None
+            self._dwell_completed_at_anchor = False
 
         return self.get_state_dict()
 
@@ -440,8 +520,30 @@ class PointerEngine:
             self.is_mouse_button_down = False
         self.interaction_state = "RELEASED"
         self.dwell_start_time = None
+        self._dwell_completed_at_anchor = False
         self.prev_raw_x = None
         self.prev_raw_y = None
+
+    def check_watchdog(self, now: Optional[float] = None) -> bool:
+        """
+        Background watchdog called independently of frame callbacks.
+        Releases any held button if data stream goes stale or silent.
+        """
+        t = now if now is not None else time.time()
+        if self.is_mouse_button_down:
+            stale_timeout = max(0.05, float(getattr(self.config, "stale_timeout_sec", 0.5)))
+            if (t - self.last_valid_tracking_time) > stale_timeout:
+                self._dispatch_os_mouse_button(False)
+                self.is_mouse_button_down = False
+                self.interaction_state = "STALE"
+                self.dwell_start_time = None
+                self._dwell_completed_at_anchor = False
+                self.active_track_id = None
+                self.prev_raw_x = None
+                self.prev_raw_y = None
+                self._log_event("RELEASE", "Watchdog stale tracking timeout - released button")
+                return True
+        return False
 
     def get_state_dict(self) -> Dict[str, Any]:
         dwell_pct = 0.0
@@ -455,12 +557,29 @@ class PointerEngine:
             "safe_test_mode": self._is_dry_run(),
             "dry_run": self._is_dry_run(),
             "emergency_stop": self.config.emergency_stop_active,
+            "emergency_reason": self.emergency_reason,
             "interaction_state": self.interaction_state,
             "cursor_x": int(round(self.current_screen_x)),
             "cursor_y": int(round(self.current_screen_y)),
+            "screen_width": self.config.screen_width,
+            "screen_height": self.config.screen_height,
+            "desktop_offset_x": self.config.desktop_offset_x,
+            "desktop_offset_y": self.config.desktop_offset_y,
+            "pointer_speed": self.config.pointer_speed,
+            "smoothing_factor": self.config.smoothing_factor,
+            "dwell_duration_sec": self.config.dwell_duration_sec,
+            "edge_dead_zone_px": self.config.edge_dead_zone_px,
+            "allow_edge_clicks": self.config.allow_edge_clicks,
+            "max_jump_px": self.config.max_jump_px,
+            "min_confidence": self.config.min_confidence,
+            "stale_timeout_sec": self.config.stale_timeout_sec,
             "dwell_progress": round(dwell_pct, 2),
             "is_button_down": self.is_mouse_button_down,
             "active_track_id": self.active_track_id,
+            "moves_dispatched": self.total_moves,
+            "clicks_dispatched": self.total_clicks,
+            "total_suppressed": self.total_suppressed,
+            "dry_run_moves": self.dry_run_moves,
             "stats": {
                 "moves": self.total_moves,
                 "clicks": self.total_clicks,
