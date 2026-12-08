@@ -21,6 +21,10 @@ yarn-error.log*
 *.rar
 *.7z
 
+# Internal notes and reports
+md/
+LidarStage_System_Report.*
+
 # Recordings (keep directory structure via .gitkeep)
 recordings/*.ldf
 recordings/*.bin
